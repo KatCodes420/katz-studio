@@ -3,7 +3,7 @@ import type { DragEvent, PointerEvent as ReactPointerEvent } from "react";
 import {
   Video, Music, Image as ImageIcon, Upload, Download,
   Trash2, Play, Pause, Scissors, Copy, FolderOpen,
-  Volume2, Film, Loader2, Plus, RefreshCw, Save, Lock, Unlock
+  Volume2, Film, Loader2, Plus, RefreshCw, Save, Lock, Unlock, Flag
 } from "lucide-react";
 import "./VideoStudio.css";
 
@@ -53,7 +53,17 @@ type AnimationValues = {
 
 type AnimationProperty = keyof AnimationValues;
 
+type KeyframeEasing = "linear" | "ease-in" | "ease-out" | "ease-in-out";
+
+const KEYFRAME_EASINGS: { value: KeyframeEasing; label: string }[] = [
+  { value: "linear", label: "Linear" },
+  { value: "ease-in", label: "Ease In" },
+  { value: "ease-out", label: "Ease Out" },
+  { value: "ease-in-out", label: "Ease In-Out" }
+];
+
 type Keyframe = AnimationValues & {
+  easing?: KeyframeEasing;
   id: string;
   time: number;
 };
@@ -95,8 +105,295 @@ type TimelineTrack = {
   locked?: boolean;
 };
 
+type TimelineMarker = {
+  id: string;
+  time: number;
+  name: string;
+  color: string;
+};
+
+const TIMELINE_MARKER_COLORS = [
+  { name: "Gold", value: "#f5c451" },
+  { name: "Mint", value: "#61c9a8" },
+  { name: "Sky Blue", value: "#69a9ff" },
+  { name: "Lavender", value: "#d58cff" },
+  { name: "Coral", value: "#ff8b8b" }
+] as const;
+
+function findAdjacentTimelineMarker(
+  markers: TimelineMarker[],
+  playhead: number,
+  direction: number
+): TimelineMarker | undefined {
+  const ordered = [...markers].sort((a, b) => a.time - b.time);
+  if (direction >= 0) {
+    return ordered.find(marker => marker.time > playhead + 0.001);
+  }
+  return [...ordered].reverse().find(marker => marker.time < playhead - 0.001);
+}
+
 function trackIsLocked(trackId: number, tracks: TimelineTrack[]): boolean {
   return tracks.some(track => track.id === trackId && track.locked === true);
+}
+
+function findAdjacentClipPairs(
+  clips: Clip[],
+  tolerance = 0.001
+): { left: Clip; right: Clip }[] {
+  const ordered = [...clips].sort(
+    (a, b) =>
+      a.track - b.track ||
+      a.start - b.start ||
+      (a.start + a.duration) - (b.start + b.duration)
+  );
+  const pairs: { left: Clip; right: Clip }[] = [];
+
+  for (let index = 0; index < ordered.length - 1; index++) {
+    const left = ordered[index];
+    const right = ordered[index + 1];
+
+    if (
+      left.track === right.track &&
+      Math.abs(left.start + left.duration - right.start) <= tolerance
+    ) {
+      pairs.push({ left, right });
+    }
+  }
+
+  return pairs;
+}
+
+function applyRollEdit(
+  clips: Clip[],
+  leftClipId: string,
+  rightClipId: string,
+  requestedDelta: number,
+  leftSourceDuration: number,
+  rightSourceDuration: number,
+  minimumDuration = 0.1
+): Clip[] | null {
+  const left = clips.find(clip => clip.id === leftClipId);
+  const right = clips.find(clip => clip.id === rightClipId);
+  const epsilon = 0.000001;
+
+  if (
+    !left ||
+    !right ||
+    left.id === right.id ||
+    left.track !== right.track ||
+    !Number.isFinite(requestedDelta) ||
+    !Number.isFinite(minimumDuration) ||
+    minimumDuration <= 0 ||
+    Math.abs(left.start + left.duration - right.start) > 0.001
+  ) {
+    return null;
+  }
+
+  const leftSourceEnd = left.sourceStart + left.duration;
+  const rightSourceEnd = right.sourceStart + right.duration;
+
+  if (
+    left.duration < minimumDuration - epsilon ||
+    right.duration < minimumDuration - epsilon ||
+    left.sourceStart < -epsilon ||
+    right.sourceStart < -epsilon ||
+    (leftSourceDuration > 0 &&
+      leftSourceEnd > leftSourceDuration + epsilon) ||
+    (rightSourceDuration > 0 &&
+      rightSourceEnd > rightSourceDuration + epsilon)
+  ) {
+    return null;
+  }
+
+  const minimumDelta = Math.max(
+    minimumDuration - left.duration,
+    -right.sourceStart
+  );
+  const maximumDelta = Math.min(
+    right.duration - minimumDuration,
+    leftSourceDuration > 0
+      ? leftSourceDuration - left.sourceStart - left.duration
+      : Infinity
+  );
+
+  if (maximumDelta < minimumDelta - epsilon) return null;
+
+  const delta = Math.max(
+    minimumDelta,
+    Math.min(maximumDelta, requestedDelta)
+  );
+
+  if (Math.abs(delta) <= epsilon) return null;
+
+  const updatedLeft: Clip = {
+    ...left,
+    duration: left.duration + delta
+  };
+  const updatedRight: Clip = {
+    ...right,
+    start: right.start + delta,
+    sourceStart: right.sourceStart + delta,
+    duration: right.duration - delta
+  };
+
+  return clips.map(clip => {
+    if (clip.id === leftClipId) return updatedLeft;
+    if (clip.id === rightClipId) return updatedRight;
+    return clip;
+  });
+}
+
+function findAdjacentSlideTriplet(
+  clips: Clip[],
+  middleClipId: string,
+  tolerance = 0.001
+): { left: Clip; middle: Clip; right: Clip } | null {
+  const middle = clips.find(clip => clip.id === middleClipId);
+  if (!middle) return null;
+
+  const sameTrack = clips.filter(
+    clip => clip.track === middle.track && clip.id !== middle.id
+  );
+  const leftCandidates = sameTrack.filter(
+    clip => Math.abs(clip.start + clip.duration - middle.start) <= tolerance
+  );
+  const rightCandidates = sameTrack.filter(
+    clip =>
+      Math.abs(middle.start + middle.duration - clip.start) <= tolerance
+  );
+
+  if (leftCandidates.length !== 1 || rightCandidates.length !== 1) {
+    return null;
+  }
+
+  return {
+    left: leftCandidates[0],
+    middle,
+    right: rightCandidates[0]
+  };
+}
+
+function applySlipEdit(
+  clips: Clip[],
+  clipId: string,
+  requestedDelta: number,
+  sourceDuration: number
+): Clip[] | null {
+  const clip = clips.find(item => item.id === clipId);
+  const epsilon = 0.000001;
+
+  if (
+    !clip ||
+    !Number.isFinite(requestedDelta) ||
+    !Number.isFinite(sourceDuration) ||
+    clip.duration <= 0 ||
+    clip.sourceStart < 0 ||
+    (sourceDuration > 0 &&
+      clip.sourceStart + clip.duration > sourceDuration + epsilon)
+  ) {
+    return null;
+  }
+
+  const maximumSourceStart = sourceDuration > 0
+    ? Math.max(0, sourceDuration - clip.duration)
+    : Infinity;
+
+  const nextSourceStart = Math.max(
+    0,
+    Math.min(maximumSourceStart, clip.sourceStart + requestedDelta)
+  );
+
+  if (Math.abs(nextSourceStart - clip.sourceStart) <= epsilon) {
+    return null;
+  }
+
+  return clips.map(item =>
+    item.id === clipId
+      ? { ...item, sourceStart: nextSourceStart }
+      : item
+  );
+}
+
+function applySlideEdit(
+  clips: Clip[],
+  middleClipId: string,
+  requestedDelta: number,
+  leftSourceDuration: number,
+  rightSourceDuration: number,
+  minimumDuration = 0.1
+): Clip[] | null {
+  const triplet = findAdjacentSlideTriplet(clips, middleClipId);
+  const epsilon = 0.000001;
+
+  if (
+    !triplet ||
+    !Number.isFinite(requestedDelta) ||
+    !Number.isFinite(leftSourceDuration) ||
+    !Number.isFinite(rightSourceDuration) ||
+    !Number.isFinite(minimumDuration) ||
+    minimumDuration <= 0
+  ) {
+    return null;
+  }
+
+  const { left, middle, right } = triplet;
+  const leftSourceEnd = left.sourceStart + left.duration;
+  const rightSourceEnd = right.sourceStart + right.duration;
+
+  if (
+    left.duration < minimumDuration - epsilon ||
+    right.duration < minimumDuration - epsilon ||
+    left.sourceStart < 0 ||
+    right.sourceStart < 0 ||
+    (leftSourceDuration > 0 &&
+      leftSourceEnd > leftSourceDuration + epsilon) ||
+    (rightSourceDuration > 0 &&
+      rightSourceEnd > rightSourceDuration + epsilon)
+  ) {
+    return null;
+  }
+
+  const minimumDelta = Math.max(
+    minimumDuration - left.duration,
+    -right.sourceStart
+  );
+  const maximumDelta = Math.min(
+    right.duration - minimumDuration,
+    leftSourceDuration > 0
+      ? leftSourceDuration - left.sourceStart - left.duration
+      : Infinity
+  );
+
+  if (maximumDelta < minimumDelta - epsilon) return null;
+
+  const delta = Math.max(
+    minimumDelta,
+    Math.min(maximumDelta, requestedDelta)
+  );
+
+  if (Math.abs(delta) <= epsilon) return null;
+
+  const updatedLeft: Clip = {
+    ...left,
+    duration: left.duration + delta
+  };
+  const updatedMiddle: Clip = {
+    ...middle,
+    start: middle.start + delta
+  };
+  const updatedRight: Clip = {
+    ...right,
+    start: right.start + delta,
+    sourceStart: right.sourceStart + delta,
+    duration: right.duration - delta
+  };
+
+  return clips.map(clip => {
+    if (clip.id === left.id) return updatedLeft;
+    if (clip.id === middle.id) return updatedMiddle;
+    if (clip.id === right.id) return updatedRight;
+    return clip;
+  });
 }
 
 function preserveLockedTrackClips(
@@ -123,6 +420,7 @@ type ProjectDocument = {
   assetRefs?: ProjectAssetReference[];
   clips: Clip[];
   tracks: TimelineTrack[];
+  markers?: TimelineMarker[];
   activeTrackId: number;
   selectedClipId: string;
   selectedAssetId: string;
@@ -176,6 +474,26 @@ const DEFAULT_ANIMATION: AnimationValues = {
   x: 0, y: 0, scale: 1, opacity: 1, volume: 1
 };
 
+function applyKeyframeEasing(
+  progress: number,
+  easing: KeyframeEasing = "linear"
+): number {
+  const t = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
+
+  switch (easing) {
+    case "ease-in":
+      return t * t * t;
+    case "ease-out":
+      return 1 - Math.pow(1 - t, 3);
+    case "ease-in-out":
+      return t < 0.5
+        ? 4 * t * t * t
+        : 1 - Math.pow(-2 * t + 2, 3) / 2;
+    default:
+      return t;
+  }
+}
+
 function evaluateClipAnimation(clip: Clip, localTime: number): AnimationValues {
   const frames = [...(clip.keyframes || [])].sort((a, b) => a.time - b.time);
 
@@ -199,7 +517,11 @@ function evaluateClipAnimation(clip: Clip, localTime: number): AnimationValues {
     const b = frames[i + 1];
 
     if (time <= b.time) {
-      const ratio = Math.max(0, Math.min(1, (time - a.time) / Math.max(0.0001, b.time - a.time)));
+      const linearRatio = Math.max(
+        0,
+        Math.min(1, (time - a.time) / Math.max(0.0001, b.time - a.time))
+      );
+      const ratio = applyKeyframeEasing(linearRatio, a.easing);
       return {
         x: a.x + (b.x - a.x) * ratio,
         y: a.y + (b.y - a.y) * ratio,
@@ -235,11 +557,67 @@ export default function VideoStudio() {
   const [selectedClipId, setSelectedClipId] = useState("");
   const [hasCopiedClip, setHasCopiedClip] = useState(false);
   const [playhead, setPlayhead] = useState(0);
+  const [markers, setMarkers] = useState<TimelineMarker[]>([]);
+  const [selectedMarkerId, setSelectedMarkerId] = useState("");
   const [playing, setPlaying] = useState(false);
   const [snapEnabled, setSnapEnabled] = useState(true);
+  const [timelineEditMode, setTimelineEditMode] =
+    useState<"select" | "slip" | "slide">("select");
   const [rippleEnabled, setRippleEnabled] = useState(false);
   const [rippleScope, setRippleScope] = useState<RippleScope>("track");
   const [previewVolume, setPreviewVolume] = useState(1);
+
+  const [timelineHeight, setTimelineHeight] = useState(280);
+  const timelineResizeRef = useRef<{
+    pointerId: number;
+    startY: number;
+    startHeight: number;
+  } | null>(null);
+
+  const beginTimelineResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+
+    timelineResizeRef.current = {
+      pointerId: event.pointerId,
+      startY: event.clientY,
+      startHeight: timelineHeight,
+    };
+
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  const updateTimelineResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = timelineResizeRef.current;
+    if (!drag) return;
+
+    // WSLg/Electron can report captured mouse movement as a pen pointer.
+    const isPrimaryPenFallback =
+      event.pointerType === "pen" && (event.buttons & 1) === 1;
+    if (drag.pointerId !== event.pointerId && !isPrimaryPenFallback) return;
+
+    event.preventDefault();
+
+    const availableHeight =
+      event.currentTarget.parentElement?.clientHeight ?? window.innerHeight;
+    const maxHeight = Math.max(190, availableHeight - 188);
+    const nextHeight = drag.startHeight - (event.clientY - drag.startY);
+
+    setTimelineHeight(Math.min(maxHeight, Math.max(190, nextHeight)));
+  };
+
+  const endTimelineResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = timelineResizeRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+
+    timelineResizeRef.current = null;
+
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
   const [health, setHealth] = useState<Health | null>(null);
   const [status, setStatus] = useState("Connecting to local video service…");
   const [busy, setBusy] = useState(false);
@@ -271,7 +649,10 @@ export default function VideoStudio() {
   const gestureRef = useRef<{
     pointerId: number;
     clipId: string;
-    mode: "move" | "trim-start" | "trim-end" | "volume";
+    mode: "move" | "trim-start" | "trim-end" | "volume" | "roll" | "slip" | "slide";
+    rollRightClipId?: string;
+    slideLeftClipId?: string;
+    slideRightClipId?: string;
     startX: number;
     startY: number;
     original: Clip;
@@ -389,9 +770,12 @@ export default function VideoStudio() {
 
   const totalDuration = Math.max(
     15,
-    ...clips.map(clip => clip.start + clip.duration)
+    ...clips.map(clip => clip.start + clip.duration),
+    ...markers.map(marker => marker.time)
   );
   const timelineWidth = Math.max(900, totalDuration * 48);
+  const selectedTimelineMarker =
+    markers.find(marker => marker.id === selectedMarkerId) || null;
   const tickStep = totalDuration > 600 ? 60 : totalDuration > 180 ? 15 : 5;
   const ticks = Array.from(
     { length: Math.floor(totalDuration / tickStep) + 1 },
@@ -534,6 +918,7 @@ export default function VideoStudio() {
     projectAssetRefs,
     clips,
     tracks,
+    markers,
     activeTrackId,
     selectedClipId,
     selectedAssetId,
@@ -1251,7 +1636,21 @@ export default function VideoStudio() {
       let keyframes: Keyframe[] | undefined;
 
       if (original.keyframes?.length) {
-        const interior = original.keyframes
+        const orderedFrames = [...original.keyframes].sort(
+          (a, b) => a.time - b.time
+        );
+        const easingAt = (time: number): KeyframeEasing => {
+          let easing: KeyframeEasing = "linear";
+          for (const frame of orderedFrames) {
+            if (frame.time <= time + epsilon) {
+              easing = frame.easing ?? "linear";
+            } else {
+              break;
+            }
+          }
+          return easing;
+        };
+        const interior = orderedFrames
           .filter(frame =>
             frame.time > offset + epsilon &&
             frame.time < offset + duration - epsilon
@@ -1263,12 +1662,18 @@ export default function VideoStudio() {
           }));
 
         keyframes = [
-          { ...evaluateClipAnimation(original, offset), id: uid(), time: 0 },
+          {
+            ...evaluateClipAnimation(original, offset),
+            id: uid(),
+            time: 0,
+            easing: easingAt(offset)
+          },
           ...interior,
           {
             ...evaluateClipAnimation(original, offset + duration),
             id: uid(),
-            time: duration
+            time: duration,
+            easing: easingAt(offset + duration)
           }
         ];
       }
@@ -1541,6 +1946,27 @@ export default function VideoStudio() {
     upsertSelectedKeyframe(changes);
   }
 
+  function updateSelectedKeyframeEasing(easing: KeyframeEasing) {
+    if (!selectedClip || !selectedKeyframe) return;
+    if (trackIsLocked(selectedClip.track, tracks)) {
+      setStatus("This track is locked. Unlock it before editing keyframes.");
+      return;
+    }
+
+    if (!KEYFRAME_EASINGS.some(option => option.value === easing)) return;
+
+    const frames = (selectedClip.keyframes || []).map(frame =>
+      frame.id === selectedKeyframe.id ? { ...frame, easing } : frame
+    );
+
+    commitClips(clipsRef.current.map(clip =>
+      clip.id === selectedClip.id ? { ...clip, keyframes: frames } : clip
+    ));
+
+    const label = KEYFRAME_EASINGS.find(option => option.value === easing)?.label;
+    setStatus(`${label} easing set for the segment after this keyframe.`);
+  }
+
   function removeKeyframe(clipId: string, keyframeId: string) {
     const clip = clipsRef.current.find(item => item.id === clipId);
     if (!clip) return;
@@ -1574,6 +2000,7 @@ export default function VideoStudio() {
         keyframes: clip.keyframes?.map(frame => ({ ...frame }))
       })),
       tracks: tracks.map(track => ({ ...track })),
+      markers: markers.map(marker => ({ ...marker })),
       activeTrackId,
       selectedClipId,
       selectedAssetId,
@@ -1606,6 +2033,8 @@ export default function VideoStudio() {
       ...track,
       locked: track.locked === true
     })));
+    setMarkers(Array.isArray(document.markers) ? document.markers : []);
+    setSelectedMarkerId("");
     setActiveTrackId(document.activeTrackId ?? document.tracks[0]?.id ?? 0);
     setSelectedClipId(document.selectedClipId || "");
     setSelectedAssetId(document.selectedAssetId || "");
@@ -1848,6 +2277,8 @@ export default function VideoStudio() {
     setActiveTrackId(0);
     setSelectedClipId("");
     setSelectedAssetId("");
+    setMarkers([]);
+    setSelectedMarkerId("");
     setPlayhead(0);
     setPlaying(false);
     setPreset("youtube");
@@ -1859,6 +2290,82 @@ export default function VideoStudio() {
     setProjectAssetRefs([]);
     setProjectSaveState("New project · Autosaving");
     setStatus("New local project created.");
+  }
+
+  function addTimelineMarker() {
+    const time = Number(Math.max(0, Math.min(totalDuration, playhead)).toFixed(3));
+    const existing = markers.find(marker => Math.abs(marker.time - time) <= 0.01);
+
+    if (existing) {
+      setSelectedMarkerId(existing.id);
+      setStatus(`Marker "${existing.name}" already exists at ${timeLabel(time)}.`);
+      return;
+    }
+
+    const marker: TimelineMarker = {
+      id: crypto.randomUUID(),
+      time,
+      name: `Marker ${markers.length + 1}`,
+      color: TIMELINE_MARKER_COLORS[markers.length % TIMELINE_MARKER_COLORS.length].value
+    };
+
+    setMarkers(current =>
+      [...current, marker].sort((a, b) => a.time - b.time)
+    );
+    setSelectedMarkerId(marker.id);
+    setStatus(`Added ${marker.name} at ${timeLabel(time)}.`);
+  }
+
+  function navigateTimelineMarker(direction: -1 | 1) {
+    const marker = findAdjacentTimelineMarker(markers, playhead, direction);
+    if (!marker) {
+      setStatus(direction > 0 ? "No next timeline marker." : "No previous timeline marker.");
+      return;
+    }
+
+    setPlaying(false);
+    setPlayhead(marker.time);
+    setSelectedMarkerId(marker.id);
+    setStatus(`Moved to "${marker.name}" at ${timeLabel(marker.time)}.`);
+  }
+
+  function renameSelectedTimelineMarker() {
+    if (!selectedTimelineMarker) return;
+
+    const entered = window.prompt("Marker name:", selectedTimelineMarker.name);
+    if (entered === null) return;
+
+    const name = entered.trim().slice(0, 80);
+    if (!name) {
+      setStatus("Marker name cannot be empty.");
+      return;
+    }
+
+    setMarkers(current => current.map(marker =>
+      marker.id === selectedTimelineMarker.id ? { ...marker, name } : marker
+    ));
+    setStatus(`Marker renamed to "${name}".`);
+  }
+
+  function changeSelectedTimelineMarkerColor(color: string) {
+    if (!TIMELINE_MARKER_COLORS.some(option => option.value === color)) return;
+    if (!selectedTimelineMarker) return;
+
+    setMarkers(current => current.map(marker =>
+      marker.id === selectedTimelineMarker.id ? { ...marker, color } : marker
+    ));
+    setStatus(`Marker "${selectedTimelineMarker.name}" colour updated.`);
+  }
+
+  function deleteSelectedTimelineMarker() {
+    if (!selectedTimelineMarker) return;
+
+    const name = selectedTimelineMarker.name;
+    setMarkers(current =>
+      current.filter(marker => marker.id !== selectedTimelineMarker.id)
+    );
+    setSelectedMarkerId("");
+    setStatus(`Removed marker "${name}".`);
   }
 
   function choosePreset(value: Preset) {
@@ -1935,14 +2442,23 @@ export default function VideoStudio() {
     }
   }
 
-  function snapTimelineTime(value: number, trackId: number, excludeClipId: string) {
+  function snapTimelineTime(
+    value: number,
+    trackId: number,
+    excludeClipId: string,
+    additionallyExcludeClipId?: string,
+    thirdExcludeClipId?: string
+  ) {
     if (!snapEnabled) return value;
 
     const frameRate = Math.max(1, Number(settings.fps) || 30);
     const frameAligned = Math.round(value * frameRate) / frameRate;
 
     const otherClips = clipsRef.current.filter(
-      clip => clip.id !== excludeClipId
+      clip =>
+        clip.id !== excludeClipId &&
+        clip.id !== additionallyExcludeClipId &&
+        clip.id !== thirdExcludeClipId
     );
     const sameTrackEdges = otherClips
       .filter(clip => clip.track === trackId)
@@ -1986,7 +2502,23 @@ export default function VideoStudio() {
         ? "trim-start"
         : edge?.dataset.trimEdge === "end"
           ? "trim-end"
-          : "move";
+          : timelineEditMode === "slip"
+            ? "slip"
+            : timelineEditMode === "slide"
+              ? "slide"
+              : "move";
+
+    const before = clipsRef.current.map(item => ({ ...item }));
+    const slideTriplet = mode === "slide"
+      ? findAdjacentSlideTriplet(before, clip.id)
+      : null;
+
+    if (mode === "slide" && !slideTriplet) {
+      setStatus(
+        "Slide Edit needs a clip with adjacent clips on both sides of the same track."
+      );
+      return;
+    }
 
     const bounds = event.currentTarget.getBoundingClientRect();
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -1998,7 +2530,9 @@ export default function VideoStudio() {
       startX: event.clientX,
       startY: event.clientY,
       original: { ...clip },
-      before: clipsRef.current.map(item => ({ ...item })),
+      before,
+      slideLeftClipId: slideTriplet?.left.id,
+      slideRightClipId: slideTriplet?.right.id,
       didMove: false,
       volumeLineTop: bounds.top,
       volumeLineHeight: Math.max(1, bounds.height)
@@ -2009,9 +2543,64 @@ export default function VideoStudio() {
     setActiveTrackId(clip.track);
   }
 
+  function beginRollGesture(
+    event: ReactPointerEvent<HTMLButtonElement>,
+    left: Clip,
+    right: Clip
+  ) {
+    if (event.button !== 0) return;
+
+    if (
+      left.track !== right.track ||
+      Math.abs(left.start + left.duration - right.start) > 0.001
+    ) {
+      setStatus("These clips no longer share an editable cut.");
+      return;
+    }
+
+    if (
+      trackIsLocked(left.track, tracks) ||
+      trackIsLocked(right.track, tracks)
+    ) {
+      setStatus("This track is locked. Unlock it before editing its clips.");
+      return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+
+    const bounds = event.currentTarget.getBoundingClientRect();
+    event.currentTarget.setPointerCapture(event.pointerId);
+
+    gestureRef.current = {
+      pointerId: event.pointerId,
+      clipId: left.id,
+      mode: "roll",
+      rollRightClipId: right.id,
+      startX: event.clientX,
+      startY: event.clientY,
+      original: { ...left },
+      before: clipsRef.current.map(item => ({ ...item })),
+      didMove: false,
+      volumeLineTop: bounds.top,
+      volumeLineHeight: Math.max(1, bounds.height)
+    };
+
+    setSelectedClipId(left.id);
+    setSelectedAssetId(left.assetId);
+    setActiveTrackId(left.track);
+  }
+
   function handleTimelinePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
     const gesture = gestureRef.current;
-    if (!gesture || gesture.pointerId !== event.pointerId) return;
+    if (!gesture) return;
+
+    // WSLg/Electron can report captured mouse movement as a pen pointer.
+    // Accept that fallback only while the primary button remains held.
+    const isPrimaryPenFallback =
+      event.pointerType === "pen" && (event.buttons & 1) === 1;
+    if (gesture.pointerId !== event.pointerId && !isPrimaryPenFallback) return;
+
     if (trackIsLocked(gesture.original.track, tracks)) {
       gestureRef.current = null;
       clipsRef.current = gesture.before;
@@ -2028,6 +2617,91 @@ export default function VideoStudio() {
 
     const original = gesture.original;
     const deltaSeconds = deltaX / 48;
+
+    if (gesture.mode === "roll") {
+      const rightOriginal = gesture.before.find(
+        clip => clip.id === gesture.rollRightClipId
+      );
+      if (!rightOriginal) return;
+
+      const leftAsset = assets.find(item => item.id === original.assetId);
+      const rightAsset = assets.find(item => item.id === rightOriginal.assetId);
+      const originalCut = original.start + original.duration;
+      const snappedCut = snapTimelineTime(
+        originalCut + deltaSeconds,
+        original.track,
+        original.id,
+        rightOriginal.id
+      );
+
+      const rolled = applyRollEdit(
+        gesture.before,
+        original.id,
+        rightOriginal.id,
+        snappedCut - originalCut,
+        leftAsset?.duration ?? 0,
+        rightAsset?.duration ?? 0
+      );
+
+      const next = rolled ?? gesture.before;
+      clipsRef.current = next;
+      setClips(next);
+      return;
+    }
+
+    if (gesture.mode === "slip") {
+      const asset = assets.find(item => item.id === original.assetId);
+      const frameRate = Math.max(1, Number(settings.fps) || 30);
+      const sourceDelta = snapEnabled
+        ? Math.round(deltaSeconds * frameRate) / frameRate
+        : deltaSeconds;
+
+      const slipped = applySlipEdit(
+        gesture.before,
+        original.id,
+        sourceDelta,
+        asset?.duration ?? 0
+      );
+
+      const next = slipped ?? gesture.before;
+      clipsRef.current = next;
+      setClips(next);
+      return;
+    }
+
+    if (gesture.mode === "slide") {
+      const leftOriginal = gesture.before.find(
+        clip => clip.id === gesture.slideLeftClipId
+      );
+      const rightOriginal = gesture.before.find(
+        clip => clip.id === gesture.slideRightClipId
+      );
+      if (!leftOriginal || !rightOriginal) return;
+
+      const leftAsset = assets.find(item => item.id === leftOriginal.assetId);
+      const rightAsset = assets.find(item => item.id === rightOriginal.assetId);
+      const snappedStart = snapTimelineTime(
+        original.start + deltaSeconds,
+        original.track,
+        original.id,
+        leftOriginal.id,
+        rightOriginal.id
+      );
+
+      const slided = applySlideEdit(
+        gesture.before,
+        original.id,
+        snappedStart - original.start,
+        leftAsset?.duration ?? 0,
+        rightAsset?.duration ?? 0
+      );
+
+      const next = slided ?? gesture.before;
+      clipsRef.current = next;
+      setClips(next);
+      return;
+    }
+
     let updated: Clip = { ...original };
 
     if (gesture.mode === "volume") {
@@ -2149,16 +2823,44 @@ export default function VideoStudio() {
     gestureRef.current = null;
 
     if (gesture.didMove) {
+      const constrainedEditChanged =
+        !["roll", "slip", "slide"].includes(gesture.mode) ||
+        gesture.before.some(beforeClip => {
+          const afterClip = clipsRef.current.find(
+            clip => clip.id === beforeClip.id
+          );
+          return (
+            !!afterClip &&
+            (
+              Math.abs(afterClip.start - beforeClip.start) > 0.000001 ||
+              Math.abs(afterClip.duration - beforeClip.duration) > 0.000001 ||
+              Math.abs(afterClip.sourceStart - beforeClip.sourceStart) > 0.000001
+            )
+          );
+        });
+
+      if (!constrainedEditChanged) return;
+
       recordClipHistory(gesture.before);
       suppressClipClickRef.current = true;
 
       const updated = clipsRef.current.find(clip => clip.id === gesture.clipId);
       if (updated) {
         setActiveTrackId(updated.track);
-        if (gesture.mode !== "volume") setPlayhead(updated.start);
+        if (gesture.mode === "roll") {
+          setPlayhead(updated.start + updated.duration);
+        } else if (gesture.mode !== "volume" && gesture.mode !== "slip") {
+          setPlayhead(updated.start);
+        }
 
         if (gesture.mode === "volume") {
           setStatus(`Audio clip volume: ${Math.round(updated.volume * 100)}%.`);
+        } else if (gesture.mode === "roll") {
+          setStatus("Roll edit applied. The combined duration is unchanged.");
+        } else if (gesture.mode === "slip") {
+          setStatus("Slip edit applied. Timeline position and duration are unchanged.");
+        } else if (gesture.mode === "slide") {
+          setStatus("Slide edit applied. The outer sequence boundaries are unchanged.");
         } else if (gesture.mode === "trim-end" && rippleEnabled) {
           setStatus(
             `Ripple trim applied to later clips on ` +
@@ -2730,10 +3432,72 @@ export default function VideoStudio() {
             <div className="vs-preview-note">Preview displays the selected visual clip. The export renderer composites the timeline.</div>
           </div>
 
-          <div className="vs-timeline-panel">
+          <div
+            className="vs-timeline-resize-handle"
+            role="separator"
+            aria-label="Resize timeline panel"
+            aria-orientation="horizontal"
+            aria-valuemin={190}
+            aria-valuenow={timelineHeight}
+            aria-valuetext={`${timelineHeight} pixels`}
+            tabIndex={0}
+            onPointerDown={beginTimelineResize}
+            onPointerMove={updateTimelineResize}
+            onPointerUp={endTimelineResize}
+            onPointerCancel={endTimelineResize}
+            onKeyDown={event => {
+              const delta =
+                event.key === "ArrowUp" ? 24 :
+                event.key === "ArrowDown" ? -24 : 0;
+
+              if (delta === 0) return;
+
+              event.preventDefault();
+
+              const availableHeight =
+                event.currentTarget.parentElement?.clientHeight ?? window.innerHeight;
+              const maxHeight = Math.max(190, availableHeight - 188);
+
+              setTimelineHeight(current =>
+                Math.min(maxHeight, Math.max(190, current + delta))
+              );
+            }}
+          />
+
+          <div
+            className="vs-timeline-panel"
+            style={{ flex: `0 0 ${timelineHeight}px` }}
+          >
             <div className="vs-panel-heading">
               <span>Timeline</span>
               <div className="vs-timeline-actions">
+                <button
+                  type="button"
+                  className={`vs-edit-mode-toggle ${timelineEditMode === "select" ? "active" : ""}`}
+                  aria-pressed={timelineEditMode === "select"}
+                  onClick={() => setTimelineEditMode("select")}
+                  title="Select · Drag clips to move them normally"
+                >
+                  Select
+                </button>
+                <button
+                  type="button"
+                  className={`vs-edit-mode-toggle ${timelineEditMode === "slip" ? "active" : ""}`}
+                  aria-pressed={timelineEditMode === "slip"}
+                  onClick={() => setTimelineEditMode("slip")}
+                  title="Slip Edit · Change the source footage inside a clip without moving or resizing it"
+                >
+                  Slip
+                </button>
+                <button
+                  type="button"
+                  className={`vs-edit-mode-toggle ${timelineEditMode === "slide" ? "active" : ""}`}
+                  aria-pressed={timelineEditMode === "slide"}
+                  onClick={() => setTimelineEditMode("slide")}
+                  title="Slide Edit · Move a clip between contiguous neighbors while preserving the outer boundaries"
+                >
+                  Slide
+                </button>
                 <button
                   type="button"
                   className={`vs-snap-toggle ${snapEnabled ? "active" : ""}`}
@@ -2770,6 +3534,63 @@ export default function VideoStudio() {
                   title="Delete selected clip and close the gap · Shift+Delete"
                 >
                   <Trash2 size={14}/> Ripple Delete
+                </button>
+                <button
+                  type="button"
+                  className="vs-marker-action"
+                  disabled={markers.length === 0}
+                  onClick={() => navigateTimelineMarker(-1)}
+                  title="Go to previous marker"
+                >
+                  Prev
+                </button>
+                <button
+                  type="button"
+                  className="vs-marker-action"
+                  disabled={markers.length === 0}
+                  onClick={() => navigateTimelineMarker(1)}
+                  title="Go to next marker"
+                >
+                  Next
+                </button>
+                <button
+                  type="button"
+                  className="vs-marker-action"
+                  onClick={addTimelineMarker}
+                  title="Add a marker at the playhead"
+                >
+                  <Flag size={13}/> Marker
+                </button>
+                <button
+                  type="button"
+                  className="vs-marker-action"
+                  disabled={!selectedTimelineMarker}
+                  onClick={renameSelectedTimelineMarker}
+                  title="Rename selected marker"
+                >
+                  Rename
+                </button>
+                <select
+                  className="vs-marker-color"
+                  aria-label="Selected marker colour"
+                  title="Change selected marker colour"
+                  value={selectedTimelineMarker?.color || ""}
+                  disabled={!selectedTimelineMarker}
+                  onChange={event => changeSelectedTimelineMarkerColor(event.target.value)}
+                >
+                  <option value="">Colour</option>
+                  {TIMELINE_MARKER_COLORS.map(color => (
+                    <option key={color.value} value={color.value}>{color.name}</option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="vs-marker-action"
+                  disabled={!selectedTimelineMarker}
+                  onClick={deleteSelectedTimelineMarker}
+                  title="Remove selected marker"
+                >
+                  Remove
                 </button>
                 <button type="button" onClick={() => createTrack("visual")} title="Add visual track">
                   <Plus size={14}/> Visual
@@ -2830,6 +3651,29 @@ export default function VideoStudio() {
                     <div key={tick} className="vs-tick" style={{ left: 112 + tick * 48 }}>
                       <span>{timeLabel(tick).slice(0, 5)}</span>
                     </div>
+                  ))}
+                  {markers.map(marker => (
+                    <button
+                      key={marker.id}
+                      type="button"
+                      className={`vs-ruler-marker ${selectedMarkerId === marker.id ? "selected" : ""}`}
+                      style={{
+                        left: 112 + marker.time * 48,
+                        borderLeftColor: marker.color
+                      }}
+                      title={`${marker.name} · ${timeLabel(marker.time)}`}
+                      aria-label={`Go to marker ${marker.name} at ${timeLabel(marker.time)}`}
+                      onPointerDown={event => event.stopPropagation()}
+                      onClick={event => {
+                        event.stopPropagation();
+                        setPlaying(false);
+                        setSelectedMarkerId(marker.id);
+                        setPlayhead(marker.time);
+                        setStatus(`Selected marker "${marker.name}".`);
+                      }}
+                    >
+                      <span style={{ backgroundColor: marker.color }}/>
+                    </button>
                   ))}
                   <div className="vs-playhead" style={{ left: 112 + playhead * 48 }}/>
                 </div>
@@ -2920,6 +3764,25 @@ export default function VideoStudio() {
                           </button>
                         );
                       })}
+                      {!track.locked && findAdjacentClipPairs(
+                        clips.filter(clip =>
+                          clip.track === track.id &&
+                          assets.some(asset => asset.id === clip.assetId)
+                        )
+                      ).map(({ left, right }) => (
+                        <button
+                          key={`roll-${left.id}-${right.id}`}
+                          type="button"
+                          className="vs-roll-handle"
+                          data-roll-handle="true"
+                          style={{ left: (left.start + left.duration) * 48 }}
+                          onPointerDown={event => beginRollGesture(event, left, right)}
+                          aria-label={`Roll edit cut between ${assets.find(item => item.id === left.assetId)?.name ?? "clip"} and ${assets.find(item => item.id === right.assetId)?.name ?? "clip"}`}
+                          title="Roll Edit · Drag to move the cut without changing the combined duration"
+                        >
+                          <span aria-hidden="true">↔</span>
+                        </button>
+                      ))}
                     </div>
                   </div>
                 ))}
@@ -2993,6 +3856,23 @@ export default function VideoStudio() {
                     disabled={!selectedKeyframe || selectedClipLocked}
                     onClick={() => selectedKeyframe && removeKeyframe(selectedClip.id, selectedKeyframe.id)}
                   >Remove current</button>
+                  <label className="vs-keyframe-easing">
+                    <span>Outgoing segment easing</span>
+                    <select
+                      value={selectedKeyframe?.easing ?? "linear"}
+                      disabled={!selectedKeyframe || selectedClipLocked}
+                      onChange={event =>
+                        updateSelectedKeyframeEasing(event.target.value as KeyframeEasing)
+                      }
+                      title="Controls the interpolation from the selected keyframe to the next"
+                    >
+                      {KEYFRAME_EASINGS.map(option => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
                 </div>
 
                 {selectedClipAsset.kind !== "audio" && selectedClip.role !== "audio" && (

@@ -1,7 +1,7 @@
 {
   "name": "katz-studio",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,7 +9,12 @@
     "lint": "eslint .",
     "preview": "vite preview",
     "dev:studio": "node server/studio-dev.mjs",
-    "test:timeline": "node scripts/test-timeline.cjs"
+    "test:timeline": "node scripts/test-timeline.cjs",
+    "desktop:prepare": "node scripts/prepare-desktop-resources.mjs",
+    "desktop:dev": "npm run build && npm run desktop:prepare && electron .",
+    "package:linux": "npm run build && npm run desktop:prepare && electron-builder --linux --publish never",
+    "package:windows": "npm run build && npm run desktop:prepare && electron-builder --win --publish never",
+    "package:mac": "npm run build && npm run desktop:prepare && electron-builder --mac --publish never"
   },
   "dependencies": {
     "gifenc": "^1.0.3",
@@ -20,17 +25,100 @@
     "zustand": "^5.1.0"
   },
   "devDependencies": {
+    "@derhuerst/ffprobe-static": "^5.3.0",
     "@eslint/js": "^10.0.1",
     "@types/node": "^26.6.6",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
+    "electron": "^45.6.0",
+    "electron-builder": "^26.18.1",
     "eslint": "^10.15.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.8",
+    "ffmpeg-static": "^5.3.0",
     "globals": "^17.14.0",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.73.0",
     "vite": "^8.4.0"
-  }
+  },
+  "allowScripts": {
+    "ffmpeg-static@5.3.0": true,
+    "@derhuerst/ffprobe-static@5.3.0": true,
+    "electron-winstaller@5.4.0": true
+  },
+  "main": "electron/main.mjs",
+  "build": {
+    "appId": "com.katcodes420.katzstudio",
+    "productName": "KatZ Studio",
+    "asar": true,
+    "npmRebuild": false,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "server/video-server.mjs",
+      "package.json",
+      "README.md",
+      "LICENSE"
+    ],
+    "extraResources": [
+      {
+        "from": "desktop-resources/bin",
+        "to": "bin"
+      },
+      {
+        "from": "desktop-resources/licenses",
+        "to": "licenses"
+      }
+    ],
+    "linux": {
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "category": "AudioVideo",
+      "syncDesktopName": true
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg"
+        }
+      ],
+      "category": "public.app-category.video",
+      "artifactName": "${productName}-${version}-${arch}.${ext}"
+    }
+  },
+  "description": "Local-first creative studio for drawing, animation, video and audio editing.",
+  "author": "KatCodes420",
+  "desktopName": "com.katcodes420.katzstudio.desktop"
 }

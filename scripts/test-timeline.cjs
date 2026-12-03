@@ -52,12 +52,19 @@ const DEFAULT_ANIMATION = {
   x: 0, y: 0, scale: 1, opacity: 1, volume: 1
 };
 
+const applyKeyframeEasing = loadFunction("applyKeyframeEasing");
 const evaluateClipAnimation = loadFunction(
   "evaluateClipAnimation",
-  { DEFAULT_ANIMATION }
+  { DEFAULT_ANIMATION, applyKeyframeEasing }
 );
 const trackIsLocked = loadFunction("trackIsLocked");
 const preserveLockedTrackClips = loadFunction("preserveLockedTrackClips");
+const findAdjacentTimelineMarker = loadFunction("findAdjacentTimelineMarker");
+const findAdjacentClipPairs = loadFunction("findAdjacentClipPairs");
+const applyRollEdit = loadFunction("applyRollEdit");
+const findAdjacentSlideTriplet = loadFunction("findAdjacentSlideTriplet");
+const applySlipEdit = loadFunction("applySlipEdit");
+const applySlideEdit = loadFunction("applySlideEdit", { findAdjacentSlideTriplet });
 
 let idCounter = 0;
 const uid = () => `test-id-${++idCounter}`;
@@ -567,6 +574,393 @@ test("Keyboard shortcuts map Ctrl/Cmd+C and Ctrl/Cmd+V, not D", () => {
   assert.match(source, /actions\.copy\(\)/);
   assert.match(source, /actions\.paste\(\)/);
   assert.doesNotMatch(source, /case "KeyD"/);
+});
+
+test("Next marker navigation chooses the nearest marker after the playhead", () => {
+  const markers = [
+    { id: "C", time: 12, name: "C", color: "#fff" },
+    { id: "A", time: 2, name: "A", color: "#fff" },
+    { id: "B", time: 6, name: "B", color: "#fff" }
+  ];
+  assert.equal(findAdjacentTimelineMarker(markers, 3, 1)?.id, "B");
+});
+
+test("Previous marker navigation chooses the nearest marker before the playhead", () => {
+  const markers = [
+    { id: "C", time: 12, name: "C", color: "#fff" },
+    { id: "A", time: 2, name: "A", color: "#fff" },
+    { id: "B", time: 6, name: "B", color: "#fff" }
+  ];
+  assert.equal(findAdjacentTimelineMarker(markers, 8, -1)?.id, "B");
+});
+
+test("Marker navigation skips a marker at the current playhead", () => {
+  const markers = [
+    { id: "A", time: 2, name: "A", color: "#fff" },
+    { id: "B", time: 6, name: "B", color: "#fff" }
+  ];
+  assert.equal(findAdjacentTimelineMarker(markers, 2, 1)?.id, "B");
+  assert.equal(findAdjacentTimelineMarker(markers, 2, -1), undefined);
+});
+
+test("Projects save markers and autosave when markers change", () => {
+  assert.match(source, /markers: markers\.map\(marker => \(\{ \.\.\.marker \}\)\)/);
+  assert.match(source, /Array\.isArray\(document\.markers\) \? document\.markers : \[\]/);
+  assert.match(source, /projectAssetRefs,\s*clips,\s*tracks,\s*markers,/);
+});
+
+test("Legacy projects without markers remain supported and new projects clear markers", () => {
+  assert.match(source, /Array\.isArray\(document\.markers\) \? document\.markers : \[\]/);
+  assert.match(source, /setMarkers\(\[\]\);\s*setSelectedMarkerId\(""\);/);
+});
+
+test("Marker colour selector uses readable colour names", () => {
+  for (const name of ["Gold", "Mint", "Sky Blue", "Lavender", "Coral"]) {
+    assert.ok(source.includes(`name: "${name}"`));
+  }
+  assert.match(source, /<option key={color\.value} value={color\.value}>{color\.name}<\/option>/);
+});
+
+test("Timeline ruler exposes marker flags and marker editing controls", () => {
+  assert.match(source, /vs-ruler-marker/);
+  assert.match(source, /addTimelineMarker/);
+  assert.match(source, /renameSelectedTimelineMarker/);
+  assert.match(source, /changeSelectedTimelineMarkerColor/);
+  assert.match(source, /deleteSelectedTimelineMarker/);
+});
+
+
+test("Adjacent clip detection only exposes exact cuts on the same track", () => {
+  const clips = [
+    { id: "L", start: 0, duration: 4, track: 0 },
+    { id: "R", start: 4, duration: 2, track: 0 },
+    { id: "GAP", start: 7, duration: 1, track: 0 },
+    { id: "OTHER", start: 4, duration: 2, track: 1 },
+    { id: "OVERLAP", start: 3, duration: 2, track: 2 },
+    { id: "OVERLAP-2", start: 4, duration: 2, track: 2 }
+  ];
+
+  assert.deepEqual(
+    findAdjacentClipPairs(clips).map(pair => `${pair.left.id}:${pair.right.id}`),
+    ["L:R"]
+  );
+});
+
+function makeRollTestClips() {
+  return [
+    {
+      id: "L", assetId: "left", start: 0, duration: 4,
+      sourceStart: 1, track: 0, volume: 1, includeAudio: true
+    },
+    {
+      id: "R", assetId: "right", start: 4, duration: 3,
+      sourceStart: 2, track: 0, volume: 1, includeAudio: true
+    },
+    {
+      id: "FOLLOW", assetId: "follow", start: 7, duration: 2,
+      sourceStart: 0, track: 0, volume: 1, includeAudio: true
+    }
+  ];
+}
+
+test("Positive Roll Edit extends the left clip and advances the right source", () => {
+  const clips = makeRollTestClips();
+  const result = applyRollEdit(clips, "L", "R", 1, 7, 8);
+  assert.ok(result);
+
+  const left = result.find(clip => clip.id === "L");
+  const right = result.find(clip => clip.id === "R");
+  const following = result.find(clip => clip.id === "FOLLOW");
+
+  assert.equal(left.duration, 5);
+  assert.equal(right.start, 5);
+  assert.equal(right.duration, 2);
+  assert.equal(right.sourceStart, 3);
+  assert.equal(left.start + left.duration, right.start);
+  assert.equal(right.start + right.duration, 7);
+  assert.equal(right.sourceStart + right.duration, 5);
+  assert.equal(following.start, 7);
+});
+
+test("Negative Roll Edit shortens the left clip and reveals earlier right-hand source", () => {
+  const result = applyRollEdit(makeRollTestClips(), "L", "R", -1, 7, 8);
+  assert.ok(result);
+
+  const left = result.find(clip => clip.id === "L");
+  const right = result.find(clip => clip.id === "R");
+
+  assert.equal(left.duration, 3);
+  assert.equal(right.start, 3);
+  assert.equal(right.duration, 4);
+  assert.equal(right.sourceStart, 1);
+  assert.equal(right.sourceStart + right.duration, 5);
+});
+
+test("Roll Edit clamps to available left source footage and minimum clip duration", () => {
+  const result = applyRollEdit(makeRollTestClips(), "L", "R", 10, 6, 8);
+  assert.ok(result);
+
+  const left = result.find(clip => clip.id === "L");
+  const right = result.find(clip => clip.id === "R");
+
+  assert.equal(left.duration, 5);
+  assert.equal(left.sourceStart + left.duration, 6);
+  assert.equal(right.duration, 2);
+  assert.equal(right.sourceStart, 3);
+});
+
+test("Roll Edit cannot move the right source start before zero", () => {
+  const result = applyRollEdit(makeRollTestClips(), "L", "R", -10, 7, 8);
+  assert.ok(result);
+
+  const left = result.find(clip => clip.id === "L");
+  const right = result.find(clip => clip.id === "R");
+
+  assert.equal(left.duration, 2);
+  assert.equal(right.sourceStart, 0);
+  assert.equal(right.duration, 5);
+});
+
+test("Roll Edit rejects non-adjacent clips, mismatched tracks and invalid source bounds", () => {
+  const clips = makeRollTestClips();
+
+  assert.equal(applyRollEdit(clips, "L", "FOLLOW", 0.5, 7, 8), null);
+
+  const otherTrack = clips.map(clip =>
+    clip.id === "R" ? { ...clip, track: 1 } : clip
+  );
+  assert.equal(applyRollEdit(otherTrack, "L", "R", 0.5, 7, 8), null);
+
+  assert.equal(applyRollEdit(clips, "L", "R", 0.5, 4, 8), null);
+  assert.equal(applyRollEdit(clips, "L", "R", 0.5, 7, 4), null);
+});
+
+test("Roll Edit gesture has a dedicated shared-cut handle and history path", () => {
+  assert.match(source, /mode: "move" \| "trim-start" \| "trim-end" \| "volume" \| "roll"/);
+  assert.match(source, /function beginRollGesture/);
+  assert.match(source, /rollRightClipId/);
+  assert.match(source, /data-roll-handle="true"/);
+  assert.match(source, /applyRollEdit\(/);
+  assert.match(source, /Roll edit applied/);
+});
+
+
+function makeSlipTestClips() {
+  return [
+    {
+      id: "L", assetId: "left", start: 0, duration: 4,
+      sourceStart: 0, track: 0, volume: 1, includeAudio: true
+    },
+    {
+      id: "M", assetId: "middle", start: 4, duration: 2,
+      sourceStart: 1, track: 0, volume: 1, includeAudio: true
+    },
+    {
+      id: "R", assetId: "right", start: 6, duration: 3,
+      sourceStart: 2, track: 0, volume: 1, includeAudio: true
+    }
+  ];
+}
+
+test("Slide triplet detection finds contiguous neighbors on the same track", () => {
+  const triplet = findAdjacentSlideTriplet(makeSlipTestClips(), "M");
+  assert.ok(triplet);
+  assert.equal(triplet.left.id, "L");
+  assert.equal(triplet.middle.id, "M");
+  assert.equal(triplet.right.id, "R");
+
+  const missingRight = makeSlipTestClips().filter(clip => clip.id !== "R");
+  assert.equal(findAdjacentSlideTriplet(missingRight, "M"), null);
+});
+
+test("Slip Edit changes only sourceStart and preserves timeline placement", () => {
+  const clips = makeSlipTestClips();
+  const result = applySlipEdit(clips, "M", 2, 10);
+  assert.ok(result);
+
+  const changed = result.find(clip => clip.id === "M");
+  assert.equal(changed.sourceStart, 3);
+  assert.equal(changed.start, 4);
+  assert.equal(changed.duration, 2);
+  assert.equal(result.find(clip => clip.id === "L").duration, 4);
+  assert.equal(result.find(clip => clip.id === "R").start, 6);
+});
+
+test("Slip Edit clamps to the beginning and end of source media", () => {
+  const clips = makeSlipTestClips();
+
+  const atBeginning = applySlipEdit(clips, "M", -20, 10);
+  assert.ok(atBeginning);
+  assert.equal(atBeginning.find(clip => clip.id === "M").sourceStart, 0);
+
+  const atEnd = applySlipEdit(clips, "M", 20, 8);
+  assert.ok(atEnd);
+  assert.equal(atEnd.find(clip => clip.id === "M").sourceStart, 6);
+  assert.equal(
+    atEnd.find(clip => clip.id === "M").sourceStart +
+      atEnd.find(clip => clip.id === "M").duration,
+    8
+  );
+});
+
+test("Slip Edit rejects missing clips and invalid original source bounds", () => {
+  const clips = makeSlipTestClips();
+  assert.equal(applySlipEdit(clips, "missing", 1, 10), null);
+  assert.equal(applySlipEdit(clips, "M", 1, 2), null);
+  assert.equal(applySlipEdit(clips, "M", 0, 10), null);
+});
+
+test("Positive Slide Edit moves the middle clip and preserves outer boundaries", () => {
+  const clips = makeSlipTestClips();
+  const result = applySlideEdit(clips, "M", 1, 8, 10);
+  assert.ok(result);
+
+  const left = result.find(clip => clip.id === "L");
+  const middle = result.find(clip => clip.id === "M");
+  const right = result.find(clip => clip.id === "R");
+
+  assert.equal(left.start, 0);
+  assert.equal(left.duration, 5);
+  assert.equal(middle.start, 5);
+  assert.equal(middle.duration, 2);
+  assert.equal(middle.sourceStart, 1);
+  assert.equal(right.start, 7);
+  assert.equal(right.duration, 2);
+  assert.equal(right.sourceStart, 3);
+  assert.equal(left.start, 0);
+  assert.equal(right.start + right.duration, 9);
+});
+
+test("Negative Slide Edit moves the middle clip left and reveals earlier right source", () => {
+  const result = applySlideEdit(makeSlipTestClips(), "M", -1, 8, 10);
+  assert.ok(result);
+
+  const left = result.find(clip => clip.id === "L");
+  const middle = result.find(clip => clip.id === "M");
+  const right = result.find(clip => clip.id === "R");
+
+  assert.equal(left.duration, 3);
+  assert.equal(middle.start, 3);
+  assert.equal(middle.sourceStart, 1);
+  assert.equal(right.start, 5);
+  assert.equal(right.duration, 4);
+  assert.equal(right.sourceStart, 1);
+  assert.equal(right.start + right.duration, 9);
+});
+
+test("Slide Edit clamps to left source footage and right source start", () => {
+  const clips = makeSlipTestClips();
+
+  const positive = applySlideEdit(clips, "M", 10, 4.5, 10);
+  assert.ok(positive);
+  assert.equal(positive.find(clip => clip.id === "L").duration, 4.5);
+  assert.equal(positive.find(clip => clip.id === "M").start, 4.5);
+
+  const negative = applySlideEdit(clips, "M", -10, 8, 10);
+  assert.ok(negative);
+  assert.equal(negative.find(clip => clip.id === "M").start, 2);
+  assert.equal(negative.find(clip => clip.id === "R").sourceStart, 0);
+});
+
+test("Slide Edit rejects missing adjacency and invalid source bounds", () => {
+  const clips = makeSlipTestClips();
+
+  assert.equal(applySlideEdit(clips, "missing", 1, 8, 10), null);
+  assert.equal(applySlideEdit(clips, "M", 1, 3, 10), null);
+  assert.equal(applySlideEdit(clips, "M", 1, 8, 4), null);
+
+  const separated = clips.map(clip =>
+    clip.id === "R" ? { ...clip, start: 7 } : clip
+  );
+  assert.equal(applySlideEdit(separated, "M", 1, 8, 10), null);
+});
+
+test("Timeline exposes Select, Slip and Slide modes with undo-aware gestures", () => {
+  assert.match(source, /timelineEditMode/);
+  assert.match(source, /setTimelineEditMode\("select"\)/);
+  assert.match(source, /setTimelineEditMode\("slip"\)/);
+  assert.match(source, /setTimelineEditMode\("slide"\)/);
+  assert.match(source, /applySlipEdit\(/);
+  assert.match(source, /applySlideEdit\(/);
+  assert.match(source, /Slip edit applied/);
+  assert.match(source, /Slide edit applied/);
+  assert.match(source, /recordClipHistory\(gesture\.before\)/);
+});
+
+
+function makeEasingTestClip(easing) {
+  return {
+    id: "ease",
+    assetId: "ease-asset",
+    start: 0,
+    duration: 2,
+    sourceStart: 0,
+    track: 0,
+    volume: 1,
+    includeAudio: true,
+    keyframes: [
+      {
+        id: "start", time: 0,
+        x: 0, y: 0, scale: 1, opacity: 0, volume: 0,
+        ...(easing ? { easing } : {})
+      },
+      {
+        id: "end", time: 2,
+        x: 100, y: 100, scale: 2, opacity: 1, volume: 2
+      }
+    ]
+  };
+}
+
+test("Linear keyframe easing preserves constant-speed interpolation", () => {
+  const result = evaluateClipAnimation(makeEasingTestClip("linear"), 1);
+  assert.equal(result.x, 50);
+  assert.equal(result.y, 50);
+  assert.equal(result.scale, 1.5);
+  assert.equal(result.opacity, 0.5);
+  assert.equal(result.volume, 1);
+});
+
+test("Ease In starts slowly and accelerates", () => {
+  const result = evaluateClipAnimation(makeEasingTestClip("ease-in"), 1);
+  assert.ok(Math.abs(result.x - 12.5) < 0.000001);
+});
+
+test("Ease Out starts quickly and decelerates", () => {
+  const result = evaluateClipAnimation(makeEasingTestClip("ease-out"), 1);
+  assert.ok(Math.abs(result.x - 87.5) < 0.000001);
+});
+
+test("Ease In-Out eases at both ends", () => {
+  const clip = makeEasingTestClip("ease-in-out");
+  const midpoint = evaluateClipAnimation(clip, 1);
+  const early = evaluateClipAnimation(clip, 0.5);
+  const late = evaluateClipAnimation(clip, 1.5);
+
+  assert.equal(midpoint.x, 50);
+  assert.ok(Math.abs(early.x - 6.25) < 0.000001);
+  assert.ok(Math.abs(late.x - 93.75) < 0.000001);
+});
+
+test("Legacy keyframes without easing remain Linear", () => {
+  const result = evaluateClipAnimation(makeEasingTestClip(undefined), 1);
+  assert.equal(result.x, 50);
+});
+
+test("Easing is preserved through split, copy, paste and project cloning", () => {
+  assert.match(source, /easing: easingAt\(offset\)/);
+  assert.match(source, /easing: easingAt\(offset \+ duration\)/);
+  assert.match(source, /keyframes: source\.keyframes\?\.map\(frame => \(\{ \.\.\.frame \}\)\)/);
+  assert.match(source, /keyframes: copied\.keyframes\?\.map\(frame => \(\{/);
+  assert.match(source, /keyframes: clip\.keyframes\?\.map\(frame => \(\{ \.\.\.frame \}\)\)/);
+});
+
+test("Selected keyframe exposes an undoable outgoing easing control", () => {
+  assert.match(source, /function updateSelectedKeyframeEasing/);
+  assert.match(source, /Outgoing segment easing/);
+  assert.match(source, /selectedKeyframe\?\.easing \?\? "linear"/);
+  assert.match(source, /KEYFRAME_EASINGS\.map/);
+  assert.match(source, /commitClips\(clipsRef\.current\.map/);
 });
 
 let passed = 0;

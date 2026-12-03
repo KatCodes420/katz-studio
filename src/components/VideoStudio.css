@@ -354,6 +354,43 @@
   border-bottom: 1px solid #30394f;
 }
 
+.vs-timeline-resize-handle {
+  flex: 0 0 8px;
+  min-height: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  z-index: 4;
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
+  background: #151c2a;
+  border-top: 1px solid #30394f;
+  border-bottom: 1px solid #30394f;
+}
+
+.vs-timeline-resize-handle::after {
+  content: "";
+  width: 42px;
+  height: 2px;
+  border-radius: 2px;
+  background: #586681;
+  transition: width 120ms ease, background 120ms ease;
+}
+
+.vs-timeline-resize-handle:hover,
+.vs-timeline-resize-handle:focus-visible {
+  background: #202b40;
+  outline: none;
+}
+
+.vs-timeline-resize-handle:hover::after,
+.vs-timeline-resize-handle:focus-visible::after {
+  width: 58px;
+  background: #9eafe0;
+}
+
 .vs-timecode {
   color: #9eafe0;
   font-family: monospace;
@@ -459,8 +496,8 @@
 }
 
 .vs-timeline-panel {
-  flex: 0 0 230px;
-  min-height: 170px;
+  flex: 0 0 280px;
+  min-height: 190px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -828,10 +865,6 @@
 
 
 /* MULTITRACK TIMELINE */
-.vs-timeline-panel {
-  flex: 1 1 auto;
-  min-height: 190px;
-}
 .vs-track-header {
   flex: 0 0 112px;
   width: 112px;
@@ -1688,5 +1721,172 @@
 
 .vs-timeline-actions .vs-ripple-delete:disabled {
   opacity: .35;
+  cursor: not-allowed;
+}
+
+
+/* Timeline sequence markers */
+.vs-timeline-actions .vs-marker-action,
+.vs-timeline-actions .vs-marker-color {
+  min-height: 27px;
+  padding: 0 7px;
+  border: 1px solid #53617b;
+  border-radius: 5px;
+  background: #202b40;
+  color: #c3cee2;
+  font: inherit;
+  font-size: 9px;
+}
+
+.vs-timeline-actions .vs-marker-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.vs-timeline-actions .vs-marker-action:hover:not(:disabled) {
+  border-color: #8296c2;
+  background: #2b3954;
+  color: #fff;
+}
+
+.vs-timeline-actions .vs-marker-action:disabled,
+.vs-timeline-actions .vs-marker-color:disabled {
+  opacity: .35;
+  cursor: not-allowed;
+}
+
+.vs-timeline-actions .vs-marker-color {
+  width: 82px;
+  padding: 0 4px;
+  cursor: pointer;
+}
+
+.vs-ruler-marker {
+  position: absolute;
+  top: 2px;
+  z-index: 7;
+  width: 13px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-left: 2px solid;
+  background: transparent;
+  cursor: pointer;
+  transform: translateX(-1px);
+}
+
+.vs-ruler-marker span {
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: 9px;
+  height: 10px;
+  clip-path: polygon(0 0, 100% 0, 100% 75%, 50% 100%, 0 75%);
+}
+
+.vs-ruler-marker:hover span,
+.vs-ruler-marker.selected span {
+  filter: brightness(1.3);
+}
+
+.vs-ruler-marker.selected {
+  filter: drop-shadow(0 0 3px rgba(255,255,255,.55));
+}
+
+
+/* Roll Edit: a dedicated handle at the shared boundary of adjacent clips. */
+.vs-track-lane {
+  position: relative;
+}
+
+.vs-roll-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  transform: translateX(-50%);
+  border: 0;
+  border-left: 2px solid #f5c451;
+  border-right: 2px solid #f5c451;
+  border-radius: 2px;
+  color: #fff;
+  background: rgba(245, 196, 81, 0.2);
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.vs-roll-handle span {
+  font-size: 11px;
+  line-height: 1;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+}
+
+.vs-roll-handle:hover,
+.vs-roll-handle:focus-visible {
+  background: rgba(245, 196, 81, 0.48);
+  outline: 1px solid rgba(255, 231, 165, 0.9);
+  outline-offset: -1px;
+}
+
+.vs-track-lane.locked .vs-roll-handle {
+  display: none;
+}
+
+
+/* Select, Slip and Slide timeline edit-mode controls. */
+.vs-timeline-actions .vs-edit-mode-toggle {
+  border: 1px solid #435574;
+  background: #1b2639;
+  color: #c8d5eb;
+  white-space: nowrap;
+}
+
+.vs-timeline-actions .vs-edit-mode-toggle:hover {
+  border-color: #8296c2;
+  background: #2b3954;
+  color: #fff;
+}
+
+.vs-timeline-actions .vs-edit-mode-toggle.active {
+  border-color: #79a8ed;
+  background: #29466d;
+  color: #fff;
+  box-shadow: inset 0 0 0 1px rgba(121, 168, 237, 0.2);
+}
+
+
+/* Per-keyframe outgoing interpolation controls. */
+.vs-keyframe-easing {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 140px;
+  color: #b8c7df;
+  font-size: 11px;
+}
+
+.vs-keyframe-easing select {
+  min-height: 30px;
+  padding: 4px 7px;
+  border: 1px solid #435574;
+  border-radius: 6px;
+  background: #172338;
+  color: #e8eef9;
+  font: inherit;
+}
+
+.vs-keyframe-easing select:disabled {
+  opacity: .4;
   cursor: not-allowed;
 }

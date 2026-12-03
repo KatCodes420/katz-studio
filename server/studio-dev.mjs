@@ -1,11 +1,11 @@
 import { spawn } from "node:child_process";
 
 const video = spawn(process.execPath, ["server/video-server.mjs"], {
-  stdio: "inherit"
+  stdio: ["ignore", "inherit", "inherit"]
 });
 
 const vite = spawn("npm", ["run", "dev", "--", "--host", "127.0.0.1"], {
-  stdio: "inherit"
+  stdio: ["ignore", "inherit", "inherit"]
 });
 
 function stop() {

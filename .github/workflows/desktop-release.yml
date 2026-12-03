@@ -1,0 +1,100 @@
+name: Desktop Releases
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.id }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-x64
+            os: ubuntu-24.04
+            script: package:linux
+          - id: windows-x64
+            os: windows-2025
+            script: package:windows
+          - id: macos-intel-x64
+            os: macos-26-intel
+            script: package:mac
+          - id: macos-apple-silicon-arm64
+            os: macos-26
+            script: package:mac
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Use npm with package allowScripts support
+        run: npm install --global npm@12.2.3
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build desktop package
+        run: npm run ${{ matrix.script }}
+
+      - name: Upload installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: katz-studio-${{ matrix.id }}
+          path: |
+            release/*.AppImage
+            release/*.exe
+            release/*.dmg
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  release:
+    name: Create draft GitHub Release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download platform installers
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create draft release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: KatZ Studio ${{ github.ref_name }}
+          generate_release_notes: true
+          draft: true
+          files: release-assets/*
+          fail_on_unmatched_files: true
+          body: |
+            ## KatZ Studio desktop preview
+
+            This draft contains the platform installers produced by the native
+            Windows, Linux, Intel macOS, and Apple Silicon macOS build jobs.
+
+            **These preview builds are not code-signed or notarized.**
+            Windows may display SmartScreen warnings. macOS may require the
+            user to approve the app in Privacy & Security.
+
+            The bundled FFmpeg and FFprobe components have separate third-party
+            licence notices. Review the included `THIRD_PARTY_NOTICES.md` and
+            accompanying licence/build files before publishing this release.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

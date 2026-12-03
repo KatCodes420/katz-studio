@@ -6,7 +6,12 @@ import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { pipeline } from "node:stream/promises";
 
-const PORT = 4318;
+const PORT = Number(process.env.KATZ_API_PORT || 4318);
+const FFMPEG = process.env.KATZ_FFMPEG_PATH || "ffmpeg";
+const FFPROBE = process.env.KATZ_FFPROBE_PATH || "ffprobe";
+const WEB_ROOT = process.env.KATZ_WEB_ROOT
+  ? path.resolve(process.env.KATZ_WEB_ROOT)
+  : null;
 const ROOT = path.join(os.homedir(), ".katz-studio", "video-studio");
 const MEDIA = path.join(ROOT, "media");
 const EXPORTS = path.join(ROOT, "exports");
@@ -116,7 +121,7 @@ const safeNumber = (n, fallback = 0) => {
 };
 
 const encoderTest = (encoder) => {
-  const result = spawnSync("ffmpeg", [
+  const result = spawnSync(FFMPEG, [
     "-hide_banner", "-loglevel", "error",
     "-f", "lavfi", "-i", "color=c=black:s=256x256:r=30:d=1",
     "-frames:v", "1", "-c:v", encoder, "-f", "null", "-"
@@ -138,7 +143,7 @@ const parseRate = value => {
 };
 
 const probe = (file) => {
-  const result = spawnSync("ffprobe", [
+  const result = spawnSync(FFPROBE, [
     "-v", "error",
     "-show_entries",
     "format=duration,bit_rate:stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,bit_rate,sample_rate,channels,channel_layout",
@@ -386,7 +391,7 @@ function startExport(request) {
     if (isFullSource && volumeUnchanged) {
       const filename = path.join(MEDIA, clip.asset.file);
 
-      const codecProbe = spawnSync("ffprobe", [
+      const codecProbe = spawnSync(FFPROBE, [
         "-v", "error",
         "-select_streams", "a:0",
         "-show_entries", "stream=codec_name",
@@ -509,7 +514,7 @@ function startExport(request) {
   };
   jobs.set(id, job);
 
-  const child = spawn("ffmpeg", args);
+  const child = spawn(FFMPEG, args);
   let stderr = "";
   let progressBuffer = "";
 
@@ -555,7 +560,7 @@ function allowedLocalOrigin(origin) {
   if (!origin) return null;
   try {
     const url = new URL(origin);
-    if (url.protocol !== "http:" || url.port !== "5173") return null;
+    if (url.protocol !== "http:" || url.port !== String(process.env.KATZ_WEB_PORT || "5173")) return null;
     const host = url.hostname;
     const isLocal =
       host === "localhost" ||
@@ -573,6 +578,95 @@ function allowedLocalOrigin(origin) {
   } catch {
     return null;
   }
+}
+
+
+const WEB_MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".wasm": "application/wasm",
+  ".txt": "text/plain; charset=utf-8"
+};
+
+function serveDesktopWeb(req, res, url) {
+  if (
+    !WEB_ROOT ||
+    (req.method !== "GET" && req.method !== "HEAD") ||
+    url.pathname.startsWith("/api/")
+  ) {
+    return false;
+  }
+
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(url.pathname);
+  } catch {
+    send(res, 400, { error: "Invalid URL path." });
+    return true;
+  }
+
+  const root = path.resolve(WEB_ROOT);
+  const candidate = path.resolve(root, `.${decodedPath}`);
+  const rootPrefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+
+  if (candidate !== root && !candidate.startsWith(rootPrefix)) {
+    send(res, 404, { error: "File not found." });
+    return true;
+  }
+
+  let file = candidate;
+  let stat;
+
+  try {
+    stat = fs.statSync(file);
+    if (stat.isDirectory()) {
+      file = path.join(file, "index.html");
+      stat = fs.statSync(file);
+    }
+  } catch {
+    file = path.join(root, "index.html");
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      send(res, 404, { error: "Desktop interface is not built." });
+      return true;
+    }
+  }
+
+  if (!stat.isFile()) {
+    send(res, 404, { error: "File not found." });
+    return true;
+  }
+
+  const isIndex = path.basename(file) === "index.html";
+  res.writeHead(200, {
+    "Content-Type": WEB_MIME_TYPES[path.extname(file).toLowerCase()] ||
+      "application/octet-stream",
+    "Content-Length": stat.size,
+    "Cache-Control": isIndex ? "no-cache" : "public, max-age=31536000, immutable",
+    "X-Content-Type-Options": "nosniff"
+  });
+
+  if (req.method === "HEAD") {
+    res.end();
+  } else {
+    fs.createReadStream(file).pipe(res);
+  }
+
+  return true;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -596,7 +690,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && url.pathname === "/api/health") {
       return send(res, 200, {
         ok: true, ffmpeg: true, hardware,
-        ffmpegVersion: spawnSync("ffmpeg", ["-version"], { encoding: "utf8" }).stdout.split("\n")[0],
+        ffmpegVersion: spawnSync(FFMPEG, ["-version"], { encoding: "utf8" }).stdout.split("\n")[0],
       });
     }
 
@@ -1206,6 +1300,8 @@ const server = http.createServer(async (req, res) => {
       return fs.createReadStream(file).pipe(res);
     }
 
+    if (serveDesktopWeb(req, res, url)) return;
+
     return send(res, 404, { error: "Route not found." });
   } catch (error) {
     console.error(error);
@@ -1214,9 +1310,15 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, "127.0.0.1", () => {
-  console.log(`KatZ Studio video service listening on http://localhost:${PORT}`);
+  const address = server.address();
+  const actualPort = address && typeof address === "object"
+    ? address.port
+    : PORT;
+  console.log(`KatZ Studio video service listening on http://127.0.0.1:${actualPort}`);
   console.log("NVENC H.264:", hardware.h264 ? "available" : "not available");
   console.log("NVENC HEVC:", hardware.hevc ? "available" : "not available");
   console.log(`Media storage: ${MEDIA}`);
   console.log(`Export storage: ${EXPORTS}`);
 });
+
+export { server };
