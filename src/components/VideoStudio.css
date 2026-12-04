@@ -515,13 +515,17 @@
 
 .vs-timeline-scroll {
   flex: 1;
+  min-width: 0;
   min-height: 0;
-  overflow: auto;
+  overflow-x: auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: #131a28;
 }
 
 .vs-timeline-canvas {
   position: relative;
+  min-width: 100%;
   min-height: 155px;
 }
 
@@ -566,6 +570,29 @@
   width: 10px;
   height: 7px;
   background: #ff7777;
+  content: "";
+}
+
+.vs-timeline-snap-guide {
+  position: absolute;
+  top: 26px;
+  bottom: 0;
+  z-index: 7;
+  width: 2px;
+  background: #62e5c4;
+  box-shadow: 0 0 6px rgba(98, 229, 196, .65);
+  pointer-events: none;
+}
+
+.vs-timeline-snap-guide::before {
+  position: absolute;
+  top: -5px;
+  left: -4px;
+  width: 0;
+  height: 0;
+  border-top: 6px solid #62e5c4;
+  border-right: 5px solid transparent;
+  border-left: 5px solid transparent;
   content: "";
 }
 
@@ -1889,4 +1916,518 @@
 .vs-keyframe-easing select:disabled {
   opacity: .4;
   cursor: not-allowed;
+}
+
+/* FULL THEME COVERAGE: VIDEO EDITOR AND TIMELINE */
+
+
+/* FULL THEME COVERAGE: VIDEO EDITOR AND TIMELINE */
+
+.app-shell[data-theme] .video-studio-viewport {
+  background: var(--bg);
+}
+.app-shell[data-theme] .video-studio {
+  background: var(--bg);
+  color: var(--text);
+}
+
+/* Video editor header, toolbar and global controls */
+.app-shell .vs-toolbar {
+  border-color: var(--border);
+  background: var(--app-topbar);
+  color: var(--text);
+}
+.app-shell .vs-brand {
+  color: var(--accent);
+}
+.app-shell .vs-brand strong,
+.app-shell .vs-panel-heading,
+.app-shell .vs-media-info strong,
+.app-shell .vs-preview-empty strong,
+.app-shell .vs-audio-preview strong,
+.app-shell .vs-inspector-name,
+.app-shell .vs-keyframe-heading,
+.app-shell .vs-project-history {
+  color: var(--text);
+}
+.app-shell .vs-brand span,
+.app-shell .vs-connection,
+.app-shell .vs-statusbar,
+.app-shell .vs-library-hint,
+.app-shell .vs-empty-library span,
+.app-shell .vs-media-info span,
+.app-shell .vs-library-footer,
+.app-shell .vs-timeline-footer,
+.app-shell .vs-export-message,
+.app-shell .vs-media-summary,
+.app-shell .vs-project-save-state,
+.app-shell .vs-project-history-empty {
+  color: var(--muted);
+}
+.app-shell .vs-button {
+  border-color: var(--border);
+  background: var(--panel-light);
+  color: var(--text);
+}
+.app-shell .vs-button:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--text);
+}
+.app-shell .vs-primary {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--text);
+}
+.app-shell .vs-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+.app-shell .vs-statusbar {
+  border-color: var(--border);
+  background: var(--panel);
+}
+
+/* Media library */
+.app-shell .vs-library,
+.app-shell .vs-inspector {
+  border-color: var(--border);
+  background: var(--panel);
+}
+.app-shell .vs-panel-heading {
+  border-color: var(--border);
+}
+.app-shell .vs-panel-heading button,
+.app-shell .vs-timeline-actions button {
+  color: var(--muted);
+}
+.app-shell .vs-panel-heading button:hover,
+.app-shell .vs-timeline-actions button:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--text);
+}
+.app-shell .vs-empty-library {
+  border-color: var(--border);
+  background: var(--panel-light);
+  color: var(--text);
+}
+.app-shell .vs-empty-library strong {
+  color: var(--text);
+}
+.app-shell .vs-empty-library span {
+  color: var(--muted);
+}
+.app-shell .vs-media-item:hover,
+.app-shell .vs-media-item.selected,
+.app-shell .vs-media-item.bulk-selected {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+.app-shell .vs-media-icon {
+  border: 1px solid var(--border);
+  background: var(--panel-light);
+  color: var(--accent);
+}
+.app-shell .vs-media-icon.audio {
+  background: color-mix(in srgb, #34b985 23%, var(--panel));
+  color: #8de5bd;
+}
+.app-shell .vs-media-icon.image {
+  background: color-mix(in srgb, var(--accent) 25%, var(--panel));
+  color: var(--accent);
+}
+.app-shell .vs-add-media {
+  color: var(--accent);
+}
+.app-shell .vs-add-media:hover {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--text);
+}
+.app-shell .vs-library-tools {
+  border-color: var(--border);
+}
+.app-shell .vs-media-search,
+.app-shell .vs-media-sort {
+  border-color: var(--border);
+  background: var(--bg);
+  color: var(--text);
+}
+.app-shell .vs-media-search::placeholder {
+  color: var(--muted);
+}
+.app-shell .vs-media-search:focus,
+.app-shell .vs-media-sort:focus {
+  border-color: var(--accent);
+  outline-color: var(--accent);
+}
+.app-shell .vs-select-visible,
+.app-shell .vs-media-bulkbar button {
+  border-color: var(--border);
+  background: var(--panel-light);
+  color: var(--text);
+}
+.app-shell .vs-select-visible:hover:not(:disabled),
+.app-shell .vs-media-bulkbar button:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--text);
+}
+.app-shell .vs-media-bulkbar {
+  border-color: var(--border);
+  background: var(--panel-light);
+}
+.app-shell .vs-media-bulkbar span {
+  color: var(--text);
+}
+.app-shell .vs-media-empty-filter {
+  color: var(--muted);
+}
+
+/* Preview, transport and volume */
+.app-shell .vs-preview-panel {
+  border-color: var(--border);
+}
+.app-shell .vs-preview-stage {
+  background: var(--app-workspace);
+}
+.app-shell .vs-preview-stage video {
+  background: var(--bg);
+}
+.app-shell .vs-preview-empty,
+.app-shell .vs-audio-preview {
+  color: var(--muted);
+}
+.app-shell .vs-preview-empty strong,
+.app-shell .vs-audio-preview strong {
+  color: var(--text);
+}
+.app-shell .vs-preview-note {
+  background: var(--panel);
+  color: var(--muted);
+}
+.app-shell .vs-play-controls {
+  border-color: var(--border);
+  background: var(--panel);
+}
+.app-shell .vs-play-controls button {
+  border-color: var(--border);
+  background: var(--panel-light);
+  color: var(--text);
+}
+.app-shell .vs-play-controls button:hover {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+.app-shell .vs-play-controls span,
+.app-shell .vs-timecode,
+.app-shell .vs-master-volume {
+  color: var(--text);
+}
+.app-shell .vs-timeline-resize-handle {
+  border-color: var(--border);
+  background: var(--panel);
+}
+.app-shell .vs-timeline-resize-handle::after {
+  background: var(--muted);
+}
+.app-shell .vs-timeline-resize-handle:hover,
+.app-shell .vs-timeline-resize-handle:focus-visible {
+  background: var(--panel-light);
+}
+.app-shell .vs-timeline-resize-handle:hover::after,
+.app-shell .vs-timeline-resize-handle:focus-visible::after {
+  background: var(--accent);
+}
+
+/* Timeline background, ruler and playhead */
+.app-shell .vs-timeline-scroll {
+  background: var(--bg);
+}
+.app-shell .vs-ruler {
+  border-color: var(--border);
+  background: var(--panel-light);
+}
+.app-shell .vs-tick {
+  border-color: var(--border);
+}
+.app-shell .vs-tick span {
+  color: var(--muted);
+}
+.app-shell .vs-playhead,
+.app-shell .vs-ruler-playhead {
+  background: #ff7777;
+}
+.app-shell .vs-timeline-snap-guide {
+  background: var(--accent);
+  box-shadow: 0 0 7px color-mix(in srgb, var(--accent) 70%, transparent);
+}
+.app-shell .vs-timeline-snap-guide::before {
+  border-top-color: var(--accent);
+}
+.app-shell .vs-track {
+  border-color: var(--border);
+}
+.app-shell .vs-track-header,
+.app-shell .vs-track-label {
+  border-color: var(--border);
+  background: var(--panel-light);
+  color: var(--text);
+}
+.app-shell .vs-track-label:hover {
+  background: var(--accent-bg);
+  color: var(--text);
+}
+.app-shell .vs-track-label.active {
+  background: var(--accent-bg);
+  color: var(--text);
+  box-shadow: inset 3px 0 var(--accent);
+}
+.app-shell .vs-track-lock {
+  border-color: var(--border);
+  background: var(--panel);
+  color: var(--muted);
+}
+.app-shell .vs-track-lock:hover {
+  background: var(--accent-bg);
+  color: var(--text);
+}
+.app-shell .vs-track.locked .vs-track-header {
+  background: var(--panel-light);
+}
+.app-shell .vs-track.locked .vs-track-label {
+  color: var(--muted);
+}
+.app-shell .vs-track.locked .vs-track-lock {
+  background: color-mix(in srgb, #d29b4d 17%, var(--panel));
+}
+
+/* Track lanes and clips retain audio/video distinction */
+.app-shell .vs-track-visual .vs-track-lane {
+  background: color-mix(in srgb, var(--accent) 9%, var(--bg));
+}
+.app-shell .vs-track-audio .vs-track-lane {
+  background: color-mix(in srgb, #38bd8b 10%, var(--bg));
+}
+.app-shell .vs-clip {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--text);
+}
+.app-shell .vs-clip.image {
+  border-color: color-mix(in srgb, var(--accent) 75%, #b98ce8);
+  background: color-mix(in srgb, var(--accent) 42%, #60457d);
+  color: #ffffff;
+}
+.app-shell .vs-clip.audio {
+  border-color: color-mix(in srgb, #56d5a5 70%, var(--border));
+  background: color-mix(in srgb, #25865f 55%, var(--panel));
+  color: #effff7;
+}
+.app-shell .vs-clip.selected {
+  outline-color: var(--accent);
+}
+.app-shell .vs-clip .vs-clip-trim-edge {
+  background: color-mix(in srgb, var(--text) 25%, transparent);
+}
+.app-shell .vs-clip .vs-clip-trim-edge:hover {
+  background: color-mix(in srgb, var(--text) 65%, transparent);
+}
+.app-shell .vs-timeline-footer {
+  border-color: var(--border);
+  color: var(--muted);
+}
+
+/* Timeline actions and editing modes */
+.app-shell .vs-timeline-actions .vs-snap-toggle,
+.app-shell .vs-timeline-actions .vs-ripple-toggle,
+.app-shell .vs-timeline-actions .vs-ripple-scope,
+.app-shell .vs-timeline-actions .vs-marker-action,
+.app-shell .vs-timeline-actions .vs-marker-color,
+.app-shell .vs-timeline-actions .vs-edit-mode-toggle {
+  border-color: var(--border);
+  background: var(--panel-light);
+  color: var(--text);
+}
+.app-shell .vs-timeline-actions .vs-snap-toggle.active,
+.app-shell .vs-timeline-actions .vs-ripple-toggle.active,
+.app-shell .vs-timeline-actions .vs-edit-mode-toggle.active {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.app-shell .vs-timeline-actions .vs-marker-action:hover:not(:disabled),
+.app-shell .vs-timeline-actions .vs-edit-mode-toggle:hover {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--text);
+}
+.app-shell .vs-ripple-scope {
+  outline-color: var(--accent);
+}
+.app-shell .vs-roll-handle {
+  border-left-color: var(--accent);
+  border-right-color: var(--accent);
+}
+
+/* Clip inspector and export controls */
+.app-shell .vs-inspector-content label,
+.app-shell .vs-export-panel label,
+.app-shell .vs-keyframe-grid label,
+.app-shell .vs-keyframe-volume {
+  color: var(--muted);
+}
+.app-shell .vs-inspector-content input:not([type="checkbox"]):not([type="range"]),
+.app-shell .vs-export-panel input,
+.app-shell .vs-export-panel select,
+.app-shell .vs-keyframe-grid input,
+.app-shell .vs-keyframe-volume input,
+.app-shell .vs-keyframe-easing select,
+.app-shell .vs-project-actions select {
+  border-color: var(--border);
+  background: var(--bg);
+  color: var(--text);
+}
+.app-shell .vs-inspector-content input:focus,
+.app-shell .vs-export-panel input:focus,
+.app-shell .vs-export-panel select:focus,
+.app-shell .vs-keyframe-grid input:focus,
+.app-shell .vs-keyframe-volume input:focus,
+.app-shell .vs-keyframe-easing select:focus {
+  border-color: var(--accent);
+  outline-color: var(--accent);
+}
+.app-shell .vs-volume-label strong {
+  color: var(--accent);
+}
+.app-shell .vs-inspector-empty {
+  color: var(--muted);
+}
+.app-shell .vs-export-panel {
+  border-color: var(--border);
+  background: var(--panel);
+}
+.app-shell .vs-export-warning {
+  border-color: color-mix(in srgb, #e0b35d 55%, var(--border));
+  background: color-mix(in srgb, #e0b35d 14%, var(--panel));
+  color: #f0d99f;
+}
+.app-shell .vs-progress {
+  background: var(--panel-light);
+}
+.app-shell .vs-progress div {
+  background: var(--accent);
+}
+
+/* Keyframe editor */
+.app-shell .vs-keyframe-panel {
+  border-color: var(--border);
+  background: var(--panel);
+}
+.app-shell .vs-keyframe-heading {
+  color: var(--text);
+}
+.app-shell .vs-keyframe-toolbar button,
+.app-shell .vs-keyframe-delete {
+  border-color: var(--border);
+  background: var(--panel-light);
+  color: var(--text);
+}
+.app-shell .vs-keyframe-toolbar button:hover,
+.app-shell .vs-keyframe-delete:hover {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+.app-shell .vs-keyframe-grid label,
+.app-shell .vs-keyframe-volume,
+.app-shell .vs-keyframe-empty {
+  color: var(--muted);
+}
+.app-shell .vs-keyframe-row {
+  background: var(--panel-light);
+  color: var(--text);
+}
+.app-shell .vs-keyframe-seek {
+  color: var(--accent);
+}
+.app-shell .vs-clip .vs-keyframe-marker {
+  border-color: var(--accent-hover);
+  background: var(--accent);
+}
+.app-shell .vs-clip .vs-audio-volume-line::after {
+  background: var(--accent-hover);
+  box-shadow: 0 0 4px var(--bg), 0 0 8px color-mix(in srgb, var(--accent) 65%, transparent);
+}
+.app-shell .vs-clip .vs-audio-volume-line:hover::after {
+  background: var(--text);
+}
+
+/* Project history and missing media surfaces */
+.app-shell .vs-project-history {
+  border-color: var(--border);
+  background: var(--panel);
+  color: var(--text);
+}
+.app-shell .vs-project-version {
+  border-color: var(--border);
+  background: var(--panel-light);
+}
+.app-shell .vs-project-version-info span,
+.app-shell .vs-project-history-empty {
+  color: var(--muted);
+}
+.app-shell .vs-missing-media {
+  border-color: color-mix(in srgb, #d7a85a 45%, var(--border));
+  background: color-mix(in srgb, #d7a85a 12%, var(--panel));
+}
+.app-shell .vs-missing-media-item {
+  border-color: var(--border);
+}
+.app-shell .vs-missing-media-info b {
+  color: var(--text);
+}
+.app-shell .vs-missing-media-info small {
+  color: var(--muted);
+}
+.app-shell .vs-remove-media {
+  color: var(--muted);
+}
+.app-shell .vs-remove-media:hover:not(:disabled) {
+  border-color: #bd626d;
+  background: #63303a;
+  color: #ffffff;
+}
+
+
+/* Distinguish visual tracks from green audio tracks */
+
+/* Emerald: blue visual clips, emerald audio clips */
+.app-shell[data-theme="emerald"] .vs-track-visual .vs-track-lane {
+  background: color-mix(in srgb, #638cff 14%, var(--bg));
+}
+
+.app-shell[data-theme="emerald"] .vs-track-visual .vs-clip {
+  border-color: #86a8ff;
+  background: #344b7a;
+  color: #f2f6ff;
+}
+
+.app-shell[data-theme="emerald"] .vs-track-visual .vs-clip.selected {
+  outline-color: #a9c1ff;
+}
+
+/* Aurora: violet visual clips, green/teal audio clips */
+.app-shell[data-theme="aurora"] .vs-track-visual .vs-track-lane {
+  background: color-mix(in srgb, #8878ff 16%, var(--bg));
+}
+
+.app-shell[data-theme="aurora"] .vs-track-visual .vs-clip {
+  border-color: #aa9dff;
+  background: #493d79;
+  color: #f5f0ff;
+}
+
+.app-shell[data-theme="aurora"] .vs-track-visual .vs-clip.selected {
+  outline-color: #c1b6ff;
 }

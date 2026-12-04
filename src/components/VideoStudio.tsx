@@ -541,6 +541,97 @@ function MediaIcon({ kind }: { kind: MediaKind }) {
   return <ImageIcon size={16} />;
 }
 
+function resolveTimelinePlaybackTime(
+  videoTime: number | null,
+  audioTime: number | null,
+  elapsedTime: number,
+  totalDuration: number
+): number {
+  const candidate = [
+    videoTime,
+    audioTime,
+    elapsedTime
+  ].find(
+    (time): time is number =>
+      typeof time === "number" && Number.isFinite(time)
+  ) ?? 0;
+
+  const safeDuration = Number.isFinite(totalDuration)
+    ? Math.max(0, totalDuration)
+    : 0;
+
+  return Math.max(0, Math.min(safeDuration, candidate));
+}
+
+function findActivePreviewClips(
+  clips: Clip[],
+  assetsById: Map<string, Asset>,
+  playhead: number
+): { visual?: Clip; audio?: Clip } {
+  let visual: Clip | undefined;
+  let audio: Clip | undefined;
+
+  for (const clip of clips) {
+    if (!(playhead >= clip.start && playhead < clip.start + clip.duration)) {
+      continue;
+    }
+
+    const asset = assetsById.get(clip.assetId);
+    if (!asset) continue;
+
+    if (clip.role === "audio" || asset.kind === "audio") {
+      if (!audio || clip.start >= audio.start) {
+        audio = clip;
+      }
+    } else if (!visual || clip.start >= visual.start) {
+      visual = clip;
+    }
+  }
+
+  return { visual, audio };
+}
+
+function allocateVideoAudioTrack(
+  tracks: TimelineTrack[],
+  clips: Clip[]
+): { track: TimelineTrack; created: boolean } {
+  const availableTrack = tracks.find(track =>
+    track.kind === "audio" &&
+    !track.locked &&
+    !clips.some(clip => clip.track === track.id)
+  );
+
+  if (availableTrack) {
+    return { track: availableTrack, created: false };
+  }
+
+  const id = Math.max(-1, ...tracks.map(track => track.id)) + 1;
+  let nameNumber = 1;
+
+  while (tracks.some(track =>
+    track.kind === "audio" && track.name === `Audio ${nameNumber}`
+  )) {
+    nameNumber++;
+  }
+
+  const track: TimelineTrack = {
+    id,
+    name: `Audio ${nameNumber}`,
+    kind: "audio",
+    locked: false
+  };
+
+  return { track, created: true };
+}
+
+function calculateTimelineCanvasWidth(totalDuration: number): number {
+  const safeDuration = Number.isFinite(totalDuration)
+    ? Math.max(0, totalDuration)
+    : 0;
+
+  return Math.max(900, 112 + safeDuration * 48);
+}
+
 export default function VideoStudio() {
   const [assets, setAssets] = useState<Asset[]>([]);
   const [libraryRefreshKey, setLibraryRefreshKey] = useState(0);
@@ -561,6 +652,7 @@ export default function VideoStudio() {
   const [selectedMarkerId, setSelectedMarkerId] = useState("");
   const [playing, setPlaying] = useState(false);
   const [snapEnabled, setSnapEnabled] = useState(true);
+  const [snapGuideTime, setSnapGuideTime] = useState<number | null>(null);
   const [timelineEditMode, setTimelineEditMode] =
     useState<"select" | "slip" | "slide">("select");
   const [rippleEnabled, setRippleEnabled] = useState(false);
@@ -641,6 +733,18 @@ export default function VideoStudio() {
   const fileInput = useRef<HTMLInputElement>(null);
   const relinkFileInput = useRef<HTMLInputElement>(null);
   const playheadRef = useRef(0);
+  const clipRenderFrameRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      const frame = clipRenderFrameRef.current;
+      if (frame !== null) {
+        window.cancelAnimationFrame(frame);
+        clipRenderFrameRef.current = null;
+      }
+    };
+  }, []);
+
   const clipsRef = useRef<Clip[]>([]);
   const clipHistoryRef = useRef<{ past: Clip[][]; future: Clip[][] }>({
     past: [],
@@ -657,6 +761,7 @@ export default function VideoStudio() {
     startY: number;
     original: Clip;
     before: Clip[];
+    beforeById: Map<string, Clip>;
     didMove: boolean;
     volumeLineTop: number;
     volumeLineHeight: number;
@@ -749,9 +854,159 @@ export default function VideoStudio() {
     });
   }, [assets]);
 
-  const missingProjectAssets = [...new Set(clips.map(clip => clip.assetId))]
+  const assetsById = useMemo(
+    () => new Map(assets.map(asset => [asset.id, asset] as const)),
+    [assets]
+  );
+
+  const tracksById = useMemo(
+    () => new Map(tracks.map(track => [track.id, track] as const)),
+    [tracks]
+  );
+
+  const clipsByTrack = useMemo(() => {
+    const grouped = new Map<number, Clip[]>();
+
+    for (const clip of clips) {
+      const trackClips = grouped.get(clip.track);
+
+      if (trackClips) {
+        trackClips.push(clip);
+      } else {
+        grouped.set(clip.track, [clip]);
+      }
+    }
+
+    return grouped;
+  }, [clips]);
+
+
+  const timelineActionRefs = useRef({
+    beginClipGesture,
+    beginRollGesture,
+    toggleTrackLock
+  });
+
+  timelineActionRefs.current = {
+    beginClipGesture,
+    beginRollGesture,
+    toggleTrackLock
+  };
+
+  const timelineRows = useMemo(
+    () => tracks.map(track => (
+                  <div className={`vs-track vs-track-${track.kind} ${track.locked ? "locked" : ""}`} key={track.id} data-track-id={track.id}>
+                    <div className="vs-track-header">
+                      <button
+                        type="button"
+                        className={`vs-track-label ${activeTrackId === track.id && !track.locked ? "active" : ""}`}
+                        aria-pressed={activeTrackId === track.id && !track.locked}
+                        title={track.locked ? `${track.name} is locked` : `Select ${track.name} as destination`}
+                        onClick={() => {
+                          if (track.locked) {
+                            setStatus(`${track.name} is locked. Unlock it before using it as a destination.`);
+                            return;
+                          }
+                          setActiveTrackId(track.id);
+                          setStatus(`${track.name} selected for new media.`);
+                        }}
+                      >
+                        {track.kind === "visual" ? <Video size={14}/> : <Volume2 size={14}/>}
+                        <span>{track.name}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`vs-track-lock ${track.locked ? "locked" : ""}`}
+                        aria-label={track.locked ? `Unlock ${track.name}` : `Lock ${track.name}`}
+                        aria-pressed={track.locked === true}
+                        title={track.locked ? `Unlock ${track.name}` : `Lock ${track.name}`}
+                        onClick={event => {
+                          event.stopPropagation();
+                          timelineActionRefs.current.toggleTrackLock(track.id);
+                        }}
+                      >
+                        {track.locked ? <Lock size={13}/> : <Unlock size={13}/>}
+                      </button>
+                    </div>
+
+                    <div className={`vs-track-lane ${track.locked ? "locked" : ""}`}>
+                      {(clipsByTrack.get(track.id) ?? []).map(clip => {
+                        const asset = assetsById.get(clip.assetId);
+                        if (!asset) return null;
+                        return (
+                          <button
+                            key={clip.id}
+                            className={`vs-clip ${asset.kind} ${(asset.kind === "audio" || clip.role === "audio") ? "audio" : ""} ${selectedClipId === clip.id ? "selected" : ""}`}
+                            style={{
+                              left: clip.start * 48,
+                              width: Math.max(30, clip.duration * 48)
+                            }}
+                            onPointerDown={(event) => timelineActionRefs.current.beginClipGesture(event, clip)}
+                            onClick={() => {
+                              if (suppressClipClickRef.current) {
+                                suppressClipClickRef.current = false;
+                                return;
+                              }
+                              setSelectedClipId(clip.id);
+                              setSelectedAssetId(asset.id);
+                              setActiveTrackId(track.id);
+                              setPlayhead(clip.start);
+                            }}
+                            title={(asset.kind === "audio" || clip.role === "audio") ? `${asset.name} · ${Math.round(clip.volume * 100)}% volume · Drag the horizontal line up/down` : `${asset.name} · ${timeLabel(clip.duration)}`}
+                          >
+                            <span className="vs-clip-trim-edge left" data-trim-edge="start" aria-hidden="true" />
+                            {(asset.kind === "audio" || clip.role === "audio") && (
+                              <span
+                                className="vs-audio-volume-line"
+                                data-volume-line="true"
+                                style={{
+                                  top: `${7 + (1 - Math.max(0, Math.min(1, clip.volume))) * 32}px`
+                                }}
+                                title={`Volume ${Math.round(clip.volume * 100)}% · Drag this line up or down`}
+                                aria-label={`Audio volume ${Math.round(clip.volume * 100)} percent. Drag vertically to change volume.`}
+                              />
+                            )}
+                            <MediaIcon kind={asset.kind}/>
+                            <span>{asset.name}</span>
+                            {(clip.keyframes || []).map(frame => (
+                              <span
+                                key={frame.id}
+                                className="vs-keyframe-marker"
+                                style={{ left: frame.time * 48 }}
+                                title={`Keyframe at ${timeLabel(frame.time)}`}
+                              />
+                            ))}
+                            <span className="vs-clip-trim-edge right" data-trim-edge="end" aria-hidden="true" />
+                          </button>
+                        );
+                      })}
+                      {!track.locked && findAdjacentClipPairs(
+                        (clipsByTrack.get(track.id) ?? []).filter(clip =>
+                          assetsById.has(clip.assetId)
+                        )
+                      ).map(({ left, right }) => (
+                        <button
+                          key={`roll-${left.id}-${right.id}`}
+                          type="button"
+                          className="vs-roll-handle"
+                          data-roll-handle="true"
+                          style={{ left: (left.start + left.duration) * 48 }}
+                          onPointerDown={event => timelineActionRefs.current.beginRollGesture(event, left, right)}
+                          aria-label={`Roll edit cut between ${assetsById.get(left.assetId)?.name ?? "clip"} and ${assetsById.get(right.assetId)?.name ?? "clip"}`}
+                          title="Roll Edit · Drag to move the cut without changing the combined duration"
+                        >
+                          <span aria-hidden="true">↔</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )),
+    [tracks, clipsByTrack, assetsById, selectedClipId, activeTrackId]
+  );
+
+  const missingProjectAssets = useMemo(() => [...new Set(clips.map(clip => clip.assetId))]
     .map(id => {
-      const asset = assets.find(item => item.id === id);
+      const asset = assetsById.get(id);
       const reference = projectAssetRefs.find(item => item.id === id);
 
       return {
@@ -761,61 +1016,50 @@ export default function VideoStudio() {
         available: Boolean(asset && asset.available !== false)
       };
     })
-    .filter(item => !item.available);
+    .filter(item => !item.available), [clips, assetsById, projectAssetRefs]);
 
   const sourceVideoForTemplate =
     selectedAsset?.kind === "video" ? selectedAsset :
     selectedClipAsset?.kind === "video" ? selectedClipAsset :
     assets.find(asset => asset.kind === "video");
 
-  const totalDuration = Math.max(
-    15,
-    ...clips.map(clip => clip.start + clip.duration),
-    ...markers.map(marker => marker.time)
+  const totalDuration = useMemo(
+    () => Math.max(
+      15,
+      ...clips.map(clip => clip.start + clip.duration),
+      ...markers.map(marker => marker.time)
+    ),
+    [clips, markers]
   );
-  const timelineWidth = Math.max(900, totalDuration * 48);
+  const timelineWidth = calculateTimelineCanvasWidth(totalDuration);
   const selectedTimelineMarker =
     markers.find(marker => marker.id === selectedMarkerId) || null;
   const tickStep = totalDuration > 600 ? 60 : totalDuration > 180 ? 15 : 5;
-  const ticks = Array.from(
-    { length: Math.floor(totalDuration / tickStep) + 1 },
-    (_, index) => index * tickStep
+  const ticks = useMemo(
+    () => Array.from(
+      { length: Math.floor(totalDuration / tickStep) + 1 },
+      (_, index) => index * tickStep
+    ),
+    [totalDuration, tickStep]
   );
 
-  const activeVisual = useMemo(() => {
-    return clips
-      .filter(clip => {
-        const asset = assets.find(item => item.id === clip.assetId);
-        return asset && clip.role !== "audio" && asset.kind !== "audio" &&
-          playhead >= clip.start && playhead < clip.start + clip.duration;
-      })
-      .sort((a, b) => a.start - b.start)
-      .at(-1);
-  }, [assets, clips, playhead]);
-
-  const activeAudio = useMemo(() => {
-    return clips
-      .filter(clip => {
-        const asset = assets.find(item => item.id === clip.assetId);
-        return asset && (clip.role === "audio" || asset.kind === "audio") &&
-          playhead >= clip.start && playhead < clip.start + clip.duration;
-      })
-      .sort((a, b) => a.start - b.start)
-      .at(-1);
-  }, [assets, clips, playhead]);
+  const { visual: activeVisual, audio: activeAudio } = useMemo(
+    () => findActivePreviewClips(clips, assetsById, playhead),
+    [assetsById, clips, playhead]
+  );
 
   const activeVisualAsset = activeVisual
-    ? assets.find(asset => asset.id === activeVisual.assetId)
+    ? assetsById.get(activeVisual.assetId)
     : undefined;
 
   const activeAudioAsset = activeAudio
-    ? assets.find(asset => asset.id === activeAudio.assetId)
+    ? assetsById.get(activeAudio.assetId)
     : undefined;
 
   const previewClip = activeVisual ||
     (selectedClip && selectedClipAsset?.kind !== "audio" ? selectedClip : undefined);
   const previewAsset = previewClip
-    ? assets.find(asset => asset.id === previewClip.assetId)
+    ? assetsById.get(previewClip.assetId)
     : activeAudioAsset || selectedAsset || selectedClipAsset;
 
   const previewAnimation = previewClip
@@ -1097,21 +1341,85 @@ export default function VideoStudio() {
   useEffect(() => {
     if (!playing) return;
 
-    const initial = playheadRef.current;
-    const began = performance.now();
+    let frameId = 0;
+    let lastPublishAt = 0;
 
-    const timer = window.setInterval(() => {
-      const next = initial + (performance.now() - began) / 1000;
-      if (next >= totalDuration) {
-        setPlayhead(totalDuration);
-        setPlaying(false);
-      } else {
-        setPlayhead(next);
+    const fallbackStart = playheadRef.current;
+    const fallbackStartedAt = performance.now();
+
+    const tick = (now: number) => {
+      const video = videoPreviewRef.current;
+
+      const videoTime =
+        activeVisual &&
+        activeVisualAsset?.kind === "video" &&
+        video &&
+        !video.paused &&
+        !video.ended &&
+        video.readyState >= 2
+          ? activeVisual.start +
+            Math.max(0, video.currentTime - activeVisual.sourceStart)
+          : null;
+
+      const audio = audioPreviewRef.current;
+
+      const audioTime =
+        videoTime === null &&
+        activeAudio &&
+        audio &&
+        !audio.paused &&
+        !audio.ended &&
+        audio.readyState >= 2
+          ? activeAudio.start +
+            Math.max(0, audio.currentTime - activeAudio.sourceStart)
+          : null;
+
+      const elapsedTime =
+        fallbackStart + (now - fallbackStartedAt) / 1000;
+
+      const clamped = resolveTimelinePlaybackTime(
+        videoTime,
+        audioTime,
+        elapsedTime,
+        totalDuration
+      );
+
+      // Publish at a controlled rate to avoid unnecessary React rendering.
+      if (
+        now - lastPublishAt >= 1000 / 30 ||
+        clamped >= totalDuration
+      ) {
+        lastPublishAt = now;
+
+        if (Math.abs(playheadRef.current - clamped) >= 0.001) {
+          playheadRef.current = clamped;
+          setPlayhead(clamped);
+        }
+
+        if (clamped >= totalDuration) {
+          setPlaying(false);
+          return;
+        }
       }
-    }, 60);
 
-    return () => window.clearInterval(timer);
-  }, [playing, totalDuration]);
+      frameId = window.requestAnimationFrame(tick);
+    };
+
+    frameId = window.requestAnimationFrame(tick);
+
+    return () => window.cancelAnimationFrame(frameId);
+  }, [
+    playing,
+    totalDuration,
+    activeVisual?.id,
+    activeVisual?.start,
+    activeVisual?.sourceStart,
+    activeVisualAsset?.id,
+    activeVisualAsset?.kind,
+    activeAudio?.id,
+    activeAudio?.start,
+    activeAudio?.sourceStart
+  ]);
 
   useEffect(() => {
     const video = videoPreviewRef.current;
@@ -1125,7 +1433,8 @@ export default function VideoStudio() {
     const target = activeVisual.sourceStart +
       Math.max(0, playhead - activeVisual.start);
 
-    if (Math.abs(video.currentTime - target) > 0.4) {
+    const seekTolerance = playing ? 0.12 : 0.001;
+    if (Math.abs(video.currentTime - target) > seekTolerance) {
       video.currentTime = target;
     }
 
@@ -1137,7 +1446,15 @@ export default function VideoStudio() {
     } else if (!playing && !video.paused) {
       video.pause();
     }
-  }, [activeVisual?.id, activeVisualAsset?.id, playhead, playing]);
+  }, [
+    activeVisual?.id,
+    activeVisual?.start,
+    activeVisual?.sourceStart,
+    activeVisualAsset?.id,
+    activeVisualAsset?.kind,
+    playhead,
+    playing
+  ]);
 
   useEffect(() => {
     const audio = audioPreviewRef.current;
@@ -1153,6 +1470,7 @@ export default function VideoStudio() {
     );
   }, [
     activeAudio?.id,
+    activeAudio?.start,
     activeAudio?.keyframes,
     activeAudio?.volume,
     playhead,
@@ -1172,7 +1490,10 @@ export default function VideoStudio() {
     const target = activeAudio.sourceStart +
       Math.max(0, playhead - activeAudio.start);
 
-    if (Math.abs(audio.currentTime - target) > 0.4) {
+    // Avoid frequent hard seeks during audio playback.
+    // Keep precise synchronization when paused or manually seeking.
+    const seekTolerance = playing ? 0.4 : 0.001;
+    if (Math.abs(audio.currentTime - target) > seekTolerance) {
       audio.currentTime = target;
     }
 
@@ -1182,7 +1503,14 @@ export default function VideoStudio() {
         setStatus("Audio playback failed. Check the audio format.");
       });
     }
-  }, [activeAudio?.id, activeAudioAsset?.id, playhead, playing]);
+  }, [
+    activeAudio?.id,
+    activeAudio?.start,
+    activeAudio?.sourceStart,
+    activeAudioAsset?.id,
+    playhead,
+    playing
+  ]);
 
   async function importFiles(fileList: FileList | File[]) {
     const files = Array.from(fileList);
@@ -1470,25 +1798,27 @@ export default function VideoStudio() {
 
     const clipsToAdd: Clip[] = [clip];
     let separatedAudioName = "";
-    let audioSeparationSkipped = false;
 
-    // A video with an audio stream creates a synchronized audio-only
-    // timeline clip on the first available audio track.
+    // Give each video with embedded audio its own audio lane.
+    // Reuse an empty unlocked lane, but never stack another clip on an
+    // audio lane that is already in use.
     if (asset.kind === "video" && asset.hasAudio) {
-      const audioTrack = tracks.find(track => track.kind === "audio" && !track.locked);
+      const audioAllocation = allocateVideoAudioTrack(tracks, clipsRef.current);
+      const audioTrack = audioAllocation.track;
 
-      if (audioTrack) {
-        clipsToAdd.push({
-          ...clip,
-          id: uid(),
-          track: audioTrack.id,
-          role: "audio",
-          includeAudio: true
-        });
-        separatedAudioName = audioTrack.name;
-      } else {
-        audioSeparationSkipped = true;
+      if (audioAllocation.created) {
+        setTracks(previous => [...previous, audioTrack]);
       }
+
+      clipsToAdd.push({
+        ...clip,
+        id: uid(),
+        track: audioTrack.id,
+        role: "audio",
+        includeAudio: true
+      });
+
+      separatedAudioName = audioTrack.name;
     }
 
     commitClips([...clipsRef.current, ...clipsToAdd]);
@@ -1500,9 +1830,7 @@ export default function VideoStudio() {
     setStatus(
       separatedAudioName
         ? `Added ${asset.name} to ${destination.name}; audio separated to ${separatedAudioName}.`
-        : audioSeparationSkipped
-          ? `Added ${asset.name} to ${destination.name}; no unlocked audio track was available for separation.`
-          : `Added ${asset.name} to ${destination.name}.`
+        : `Added ${asset.name} to ${destination.name}.`
     );
   }
 
@@ -2449,10 +2777,19 @@ export default function VideoStudio() {
     additionallyExcludeClipId?: string,
     thirdExcludeClipId?: string
   ) {
-    if (!snapEnabled) return value;
+    const hasActiveGesture = gestureRef.current !== null;
+
+    if (!snapEnabled) {
+      if (hasActiveGesture) setSnapGuideTime(null);
+      return value;
+    }
 
     const frameRate = Math.max(1, Number(settings.fps) || 30);
     const frameAligned = Math.round(value * frameRate) / frameRate;
+
+    const movingClip = clipsRef.current.find(
+      clip => clip.id === excludeClipId
+    );
 
     const otherClips = clipsRef.current.filter(
       clip =>
@@ -2460,12 +2797,46 @@ export default function VideoStudio() {
         clip.id !== additionallyExcludeClipId &&
         clip.id !== thirdExcludeClipId
     );
+
+    // Prefer the matching separated audio/video clip when aligning edges.
+    // These paired clips share an assetId but have opposite roles.
+    const matchingAvEdges = movingClip?.role
+      ? otherClips
+          .filter(
+            clip =>
+              clip.assetId === movingClip.assetId &&
+              clip.role &&
+              clip.role !== movingClip.role
+          )
+          .flatMap(clip => [clip.start, clip.start + clip.duration])
+      : [];
+
+    if (matchingAvEdges.length > 0) {
+      const nearestMatchingEdge = matchingAvEdges.reduce((best, candidate) =>
+        Math.abs(candidate - value) < Math.abs(best - value)
+          ? candidate
+          : best
+      , matchingAvEdges[0]);
+
+      if (Math.abs(nearestMatchingEdge - value) <= 18 / 48) {
+        if (hasActiveGesture) setSnapGuideTime(nearestMatchingEdge);
+        return nearestMatchingEdge;
+      }
+    }
+
     const sameTrackEdges = otherClips
       .filter(clip => clip.track === trackId)
       .flatMap(clip => [clip.start, clip.start + clip.duration]);
     const otherTrackEdges = otherClips
       .filter(clip => clip.track !== trackId)
       .flatMap(clip => [clip.start, clip.start + clip.duration]);
+
+    const timelineTargets = [
+      0,
+      playhead,
+      ...sameTrackEdges,
+      ...otherTrackEdges
+    ];
 
     const candidates = [
       0,
@@ -2479,7 +2850,18 @@ export default function VideoStudio() {
       Math.abs(candidate - value) < Math.abs(best - value) ? candidate : best
     , candidates[0]);
 
-    return Math.abs(nearest - value) <= 9 / 48 ? nearest : value;
+    const didSnap = Math.abs(nearest - value) <= 9 / 48;
+    const alignsToTimelineTarget = timelineTargets.some(
+      candidate => Math.abs(candidate - nearest) < 0.000001
+    );
+
+    if (hasActiveGesture) {
+      setSnapGuideTime(
+        didSnap && alignsToTimelineTarget ? nearest : null
+      );
+    }
+
+    return didSnap ? nearest : value;
   }
 
   function beginClipGesture(
@@ -2531,6 +2913,7 @@ export default function VideoStudio() {
       startY: event.clientY,
       original: { ...clip },
       before,
+      beforeById: new Map(before.map(item => [item.id, item])),
       slideLeftClipId: slideTriplet?.left.id,
       slideRightClipId: slideTriplet?.right.id,
       didMove: false,
@@ -2538,6 +2921,7 @@ export default function VideoStudio() {
       volumeLineHeight: Math.max(1, bounds.height)
     };
 
+    setSnapGuideTime(null);
     setSelectedClipId(clip.id);
     setSelectedAssetId(clip.assetId);
     setActiveTrackId(clip.track);
@@ -2572,6 +2956,8 @@ export default function VideoStudio() {
     const bounds = event.currentTarget.getBoundingClientRect();
     event.currentTarget.setPointerCapture(event.pointerId);
 
+    const before = clipsRef.current.map(item => ({ ...item }));
+
     gestureRef.current = {
       pointerId: event.pointerId,
       clipId: left.id,
@@ -2580,15 +2966,52 @@ export default function VideoStudio() {
       startX: event.clientX,
       startY: event.clientY,
       original: { ...left },
-      before: clipsRef.current.map(item => ({ ...item })),
+      before,
+      beforeById: new Map(before.map(item => [item.id, item])),
       didMove: false,
       volumeLineTop: bounds.top,
       volumeLineHeight: Math.max(1, bounds.height)
     };
 
+    setSnapGuideTime(null);
     setSelectedClipId(left.id);
     setSelectedAssetId(left.assetId);
     setActiveTrackId(left.track);
+  }
+
+  // Keep the latest clip data immediately available to gesture logic,
+  // but limit React renders to one update per animation frame.
+  function queueTimelineClipRender(next: Clip[]) {
+    clipsRef.current = next;
+
+    if (clipRenderFrameRef.current !== null) return;
+
+    clipRenderFrameRef.current = window.requestAnimationFrame(() => {
+      clipRenderFrameRef.current = null;
+      setClips(clipsRef.current);
+    });
+  }
+
+  // Ensure the latest drag position reaches React before history is recorded.
+  function flushTimelineClipRender() {
+    const frame = clipRenderFrameRef.current;
+    if (frame === null) return;
+
+    window.cancelAnimationFrame(frame);
+    clipRenderFrameRef.current = null;
+    setClips(clipsRef.current);
+  }
+
+  // Discard pending visual updates and restore the requested clip snapshot.
+  function cancelTimelineClipRender(next: Clip[]) {
+    const frame = clipRenderFrameRef.current;
+    if (frame !== null) {
+      window.cancelAnimationFrame(frame);
+      clipRenderFrameRef.current = null;
+    }
+
+    clipsRef.current = next;
+    setClips(next);
   }
 
   function handleTimelinePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
@@ -2603,8 +3026,8 @@ export default function VideoStudio() {
 
     if (trackIsLocked(gesture.original.track, tracks)) {
       gestureRef.current = null;
-      clipsRef.current = gesture.before;
-      setClips(gesture.before);
+      setSnapGuideTime(null);
+      cancelTimelineClipRender(gesture.before);
       setStatus("The track was locked; the active clip gesture was cancelled.");
       return;
     }
@@ -2619,13 +3042,11 @@ export default function VideoStudio() {
     const deltaSeconds = deltaX / 48;
 
     if (gesture.mode === "roll") {
-      const rightOriginal = gesture.before.find(
-        clip => clip.id === gesture.rollRightClipId
-      );
+      const rightOriginal = gesture.beforeById.get(gesture.rollRightClipId!);
       if (!rightOriginal) return;
 
-      const leftAsset = assets.find(item => item.id === original.assetId);
-      const rightAsset = assets.find(item => item.id === rightOriginal.assetId);
+      const leftAsset = assetsById.get(original.assetId);
+      const rightAsset = assetsById.get(rightOriginal.assetId);
       const originalCut = original.start + original.duration;
       const snappedCut = snapTimelineTime(
         originalCut + deltaSeconds,
@@ -2644,13 +3065,12 @@ export default function VideoStudio() {
       );
 
       const next = rolled ?? gesture.before;
-      clipsRef.current = next;
-      setClips(next);
+      queueTimelineClipRender(next);
       return;
     }
 
     if (gesture.mode === "slip") {
-      const asset = assets.find(item => item.id === original.assetId);
+      const asset = assetsById.get(original.assetId);
       const frameRate = Math.max(1, Number(settings.fps) || 30);
       const sourceDelta = snapEnabled
         ? Math.round(deltaSeconds * frameRate) / frameRate
@@ -2664,22 +3084,17 @@ export default function VideoStudio() {
       );
 
       const next = slipped ?? gesture.before;
-      clipsRef.current = next;
-      setClips(next);
+      queueTimelineClipRender(next);
       return;
     }
 
     if (gesture.mode === "slide") {
-      const leftOriginal = gesture.before.find(
-        clip => clip.id === gesture.slideLeftClipId
-      );
-      const rightOriginal = gesture.before.find(
-        clip => clip.id === gesture.slideRightClipId
-      );
+      const leftOriginal = gesture.beforeById.get(gesture.slideLeftClipId!);
+      const rightOriginal = gesture.beforeById.get(gesture.slideRightClipId!);
       if (!leftOriginal || !rightOriginal) return;
 
-      const leftAsset = assets.find(item => item.id === leftOriginal.assetId);
-      const rightAsset = assets.find(item => item.id === rightOriginal.assetId);
+      const leftAsset = assetsById.get(leftOriginal.assetId);
+      const rightAsset = assetsById.get(rightOriginal.assetId);
       const snappedStart = snapTimelineTime(
         original.start + deltaSeconds,
         original.track,
@@ -2697,8 +3112,7 @@ export default function VideoStudio() {
       );
 
       const next = slided ?? gesture.before;
-      clipsRef.current = next;
-      setClips(next);
+      queueTimelineClipRender(next);
       return;
     }
 
@@ -2732,8 +3146,8 @@ export default function VideoStudio() {
         ?.closest<HTMLElement>("[data-track-id]");
 
       const candidateTrackId = row ? Number(row.dataset.trackId) : original.track;
-      const targetTrack = tracks.find(track => track.id === candidateTrackId);
-      const originalTrack = tracks.find(track => track.id === original.track);
+      const targetTrack = tracksById.get(candidateTrackId);
+      const originalTrack = tracksById.get(original.track);
       const destinationId = targetTrack && targetTrack.kind === originalTrack?.kind && !targetTrack.locked
         ? candidateTrackId
         : original.track;
@@ -2766,7 +3180,7 @@ export default function VideoStudio() {
         duration: fixedEnd - newStart
       };
     } else {
-      const asset = assets.find(item => item.id === original.assetId);
+      const asset = assetsById.get(original.assetId);
       const sourceRemaining = asset && asset.duration > 0
         ? Math.max(0.1, asset.duration - original.sourceStart)
         : Infinity;
@@ -2812,15 +3226,16 @@ export default function VideoStudio() {
       return clip;
     });
 
-    clipsRef.current = next;
-    setClips(next);
+    queueTimelineClipRender(next);
   }
 
   function finishTimelineGesture(event: ReactPointerEvent<HTMLDivElement>) {
     const gesture = gestureRef.current;
     if (!gesture || gesture.pointerId !== event.pointerId) return;
 
+    flushTimelineClipRender();
     gestureRef.current = null;
+    setSnapGuideTime(null);
 
     if (gesture.didMove) {
       const constrainedEditChanged =
@@ -2881,8 +3296,8 @@ export default function VideoStudio() {
     if (!gesture) return;
 
     gestureRef.current = null;
-    clipsRef.current = gesture.before;
-    setClips(gesture.before);
+    setSnapGuideTime(null);
+    cancelTimelineClipRender(gesture.before);
   }
 
   async function exportVideo() {
@@ -2963,7 +3378,12 @@ export default function VideoStudio() {
 
   function seekFromRuler(event: ReactPointerEvent<HTMLDivElement>) {
     const bounds = event.currentTarget.getBoundingClientRect();
-    const seconds = (event.clientX - bounds.left - 112) / 48;
+    const scale = Number(
+      event.currentTarget.closest(".app-shell")?.getAttribute("data-ui-scale")
+    ) || 1;
+
+    const localX = (event.clientX - bounds.left) / scale;
+    const seconds = (localX - 112) / 48;
 
     setPlaying(false);
     setPlayhead(Math.max(0, Math.min(totalDuration, seconds)));
@@ -3354,9 +3774,6 @@ export default function VideoStudio() {
                   playsInline
                   preload="auto"
                   onPlay={() => setPlaying(true)}
-                  onPause={() => {
-                    if (playing) setPlaying(false);
-                  }}
                 />
               ) : previewAsset?.kind === "image" ? (
                 <img
@@ -3372,17 +3789,13 @@ export default function VideoStudio() {
                 <div className="vs-audio-preview">
                   <Music size={42}/>
                   <strong>{previewAsset.name}</strong>
-                  <audio
-                      ref={audioPreviewRef}
-                      key={previewAsset.id}
-                      src={assetUrl(previewAsset)}
-                      controls
-                      preload="auto"
-                      onPlay={() => setPlaying(true)}
-                      onPause={() => {
-                        if (playing) setPlaying(false);
-                      }}
-                    />
+                                    <audio
+                    ref={audioPreviewRef}
+                    key={previewAsset.id}
+                    src={assetUrl(previewAsset)}
+                    controls={!activeAudio}
+                    preload="auto"
+                  />
                 </div>
               ) : (
                 <div className="vs-preview-empty">
@@ -3678,114 +4091,14 @@ export default function VideoStudio() {
                   <div className="vs-playhead" style={{ left: 112 + playhead * 48 }}/>
                 </div>
 
-                {tracks.map(track => (
-                  <div className={`vs-track vs-track-${track.kind} ${track.locked ? "locked" : ""}`} key={track.id} data-track-id={track.id}>
-                    <div className="vs-track-header">
-                      <button
-                        type="button"
-                        className={`vs-track-label ${activeTrackId === track.id && !track.locked ? "active" : ""}`}
-                        aria-pressed={activeTrackId === track.id && !track.locked}
-                        title={track.locked ? `${track.name} is locked` : `Select ${track.name} as destination`}
-                        onClick={() => {
-                          if (track.locked) {
-                            setStatus(`${track.name} is locked. Unlock it before using it as a destination.`);
-                            return;
-                          }
-                          setActiveTrackId(track.id);
-                          setStatus(`${track.name} selected for new media.`);
-                        }}
-                      >
-                        {track.kind === "visual" ? <Video size={14}/> : <Volume2 size={14}/>}
-                        <span>{track.name}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className={`vs-track-lock ${track.locked ? "locked" : ""}`}
-                        aria-label={track.locked ? `Unlock ${track.name}` : `Lock ${track.name}`}
-                        aria-pressed={track.locked === true}
-                        title={track.locked ? `Unlock ${track.name}` : `Lock ${track.name}`}
-                        onClick={event => {
-                          event.stopPropagation();
-                          toggleTrackLock(track.id);
-                        }}
-                      >
-                        {track.locked ? <Lock size={13}/> : <Unlock size={13}/>}
-                      </button>
-                    </div>
-
-                    <div className={`vs-track-lane ${track.locked ? "locked" : ""}`}>
-                      {clips.filter(clip => clip.track === track.id).map(clip => {
-                        const asset = assets.find(item => item.id === clip.assetId);
-                        if (!asset) return null;
-                        return (
-                          <button
-                            key={clip.id}
-                            className={`vs-clip ${asset.kind} ${(asset.kind === "audio" || clip.role === "audio") ? "audio" : ""} ${selectedClipId === clip.id ? "selected" : ""}`}
-                            style={{
-                              left: clip.start * 48,
-                              width: Math.max(30, clip.duration * 48)
-                            }}
-                            onPointerDown={(event) => beginClipGesture(event, clip)}
-                            onClick={() => {
-                              if (suppressClipClickRef.current) {
-                                suppressClipClickRef.current = false;
-                                return;
-                              }
-                              setSelectedClipId(clip.id);
-                              setSelectedAssetId(asset.id);
-                              setActiveTrackId(track.id);
-                              setPlayhead(clip.start);
-                            }}
-                            title={(asset.kind === "audio" || clip.role === "audio") ? `${asset.name} · ${Math.round(clip.volume * 100)}% volume · Drag the horizontal line up/down` : `${asset.name} · ${timeLabel(clip.duration)}`}
-                          >
-                            <span className="vs-clip-trim-edge left" data-trim-edge="start" aria-hidden="true" />
-                            {(asset.kind === "audio" || clip.role === "audio") && (
-                              <span
-                                className="vs-audio-volume-line"
-                                data-volume-line="true"
-                                style={{
-                                  top: `${7 + (1 - Math.max(0, Math.min(1, clip.volume))) * 32}px`
-                                }}
-                                title={`Volume ${Math.round(clip.volume * 100)}% · Drag this line up or down`}
-                                aria-label={`Audio volume ${Math.round(clip.volume * 100)} percent. Drag vertically to change volume.`}
-                              />
-                            )}
-                            <MediaIcon kind={asset.kind}/>
-                            <span>{asset.name}</span>
-                            {(clip.keyframes || []).map(frame => (
-                              <span
-                                key={frame.id}
-                                className="vs-keyframe-marker"
-                                style={{ left: frame.time * 48 }}
-                                title={`Keyframe at ${timeLabel(frame.time)}`}
-                              />
-                            ))}
-                            <span className="vs-clip-trim-edge right" data-trim-edge="end" aria-hidden="true" />
-                          </button>
-                        );
-                      })}
-                      {!track.locked && findAdjacentClipPairs(
-                        clips.filter(clip =>
-                          clip.track === track.id &&
-                          assets.some(asset => asset.id === clip.assetId)
-                        )
-                      ).map(({ left, right }) => (
-                        <button
-                          key={`roll-${left.id}-${right.id}`}
-                          type="button"
-                          className="vs-roll-handle"
-                          data-roll-handle="true"
-                          style={{ left: (left.start + left.duration) * 48 }}
-                          onPointerDown={event => beginRollGesture(event, left, right)}
-                          aria-label={`Roll edit cut between ${assets.find(item => item.id === left.assetId)?.name ?? "clip"} and ${assets.find(item => item.id === right.assetId)?.name ?? "clip"}`}
-                          title="Roll Edit · Drag to move the cut without changing the combined duration"
-                        >
-                          <span aria-hidden="true">↔</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                ))}
+{timelineRows}
+                {snapGuideTime !== null && (
+                  <div
+                    className="vs-timeline-snap-guide"
+                    style={{ left: 112 + snapGuideTime * 48 }}
+                    aria-hidden="true"
+                  />
+                )}
                 <div className="vs-ruler-playhead" style={{ left: 112 + playhead * 48 }}/>
               </div>
             </div>

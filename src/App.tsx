@@ -92,6 +92,32 @@ const tools: {
   { id: "text", label: "Text", icon: Type, shortcut: "T" },
 ];
 
+const UI_SCALE_PRESETS = [
+  { value: 0.85, label: "Compact — 85%" },
+  { value: 0.9, label: "Small — 90%" },
+  { value: 1, label: "Default — 100%" },
+  { value: 1.15, label: "Large — 115%" },
+  { value: 1.3, label: "Extra Large — 130%" },
+  { value: 1.45, label: "4K Comfortable — 145%" },
+] as const;
+
+const APP_THEMES = [
+  { id: "midnight", label: "Midnight", kind: "Solid", swatch: "linear-gradient(135deg, #10131d 0 70%, #8797ff 70%)" },
+  { id: "sapphire", label: "Sapphire", kind: "Solid", swatch: "linear-gradient(135deg, #0e1726 0 70%, #69b9ff 70%)" },
+  { id: "amethyst", label: "Amethyst", kind: "Solid", swatch: "linear-gradient(135deg, #160f22 0 70%, #c08aff 70%)" },
+  { id: "emerald", label: "Emerald", kind: "Solid", swatch: "linear-gradient(135deg, #0e1917 0 70%, #62d6a5 70%)" },
+  { id: "rose", label: "Rose", kind: "Solid", swatch: "linear-gradient(135deg, #1c111b 0 70%, #ff8fc7 70%)" },
+  { id: "amber", label: "Amber", kind: "Solid", swatch: "linear-gradient(135deg, #1b1710 0 70%, #f3bb62 70%)" },
+  { id: "graphite", label: "Graphite", kind: "Solid", swatch: "linear-gradient(135deg, #14171b 0 70%, #a4c8eb 70%)" },
+  { id: "aurora", label: "Aurora", kind: "Gradient", swatch: "linear-gradient(120deg, #25204c, #147b78, #75d7b4)" },
+  { id: "sunset", label: "Sunset", kind: "Gradient", swatch: "linear-gradient(120deg, #542444, #b44d52, #ed9b52)" },
+  { id: "ocean", label: "Ocean Glow", kind: "Gradient", swatch: "linear-gradient(120deg, #102b50, #126b85, #50c8c0)" },
+  { id: "neon", label: "Neon", kind: "Gradient", swatch: "linear-gradient(120deg, #28123f, #a12e78, #287ac2)" },
+  { id: "classic", label: "Classic B&W", kind: "Solid", swatch: "linear-gradient(135deg, #101010 0 50%, #ffffff 50%)" }
+] as const;
+
+type AppTheme = (typeof APP_THEMES)[number]["id"] | "classic-inverted";
+
 const HANDLE_SIZE = 10;
 const MIN_SHAPE_SIZE = 2;
 
@@ -454,6 +480,25 @@ function App() {
     catch { /* Local storage unavailable; keep the current session working. */ }
   }, [workspaceMode]);
   const [optionsOpen, setOptionsOpen] = useState(false);
+  const [appTheme, setAppTheme] = useState<AppTheme>(() => {
+    try {
+      const saved = window.localStorage.getItem("katz-studio.theme");
+      return saved === "classic-inverted" ||
+        APP_THEMES.some(item => item.id === saved)
+        ? saved as AppTheme
+        : "midnight";
+    } catch {
+      return "midnight";
+    }
+  });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("katz-studio.theme", appTheme);
+    } catch {
+      // Keep the selected theme for this session.
+    }
+  }, [appTheme]);
   const [language, setLanguage] = useState<LanguageCode>(() => {
     try {
       const saved =
@@ -474,6 +519,29 @@ function App() {
     try { window.localStorage.setItem("katz-studio.language", language); }
     catch { /* local storage may be unavailable */ }
   }, [language]);
+
+  const [uiScale, setUiScale] = useState<number>(() => {
+    try {
+      const saved =
+        window.localStorage.getItem("katz-studio.uiScale") ??
+        window.localStorage.getItem(`${legacyStoragePrefix}.uiScale`);
+      const parsed = saved === null ? 1 : Number(saved);
+
+      return UI_SCALE_PRESETS.some(item => item.value === parsed)
+        ? parsed
+        : 1;
+    } catch {
+      return 1;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("katz-studio.uiScale", String(uiScale));
+    } catch {
+      // Keep the selected scale for the current session.
+    }
+  }, [uiScale]);
   const history = useEditorStore((state) => state.history);
   const historyIndex = useEditorStore((state) => state.historyIndex);
 
@@ -1925,7 +1993,16 @@ function App() {
   }
 
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      data-theme={appTheme}
+      data-ui-scale={uiScale}
+      style={{
+        zoom: uiScale,
+        width: "100%",
+        height: `${100 / uiScale}vh`
+      }}
+    >
 
       {/* HEADER */}
 
@@ -2002,6 +2079,68 @@ function App() {
                     </option>
                   ))}
                 </select>
+
+                <label htmlFor="katz-studio-ui-scale-select">
+                  <span>UI Scale</span>
+                </label>
+                <select
+                  id="katz-studio-ui-scale-select"
+                  value={uiScale}
+                  onChange={event => setUiScale(Number(event.currentTarget.value))}
+                >
+                  {UI_SCALE_PRESETS.map(item => (
+                    <option key={item.value} value={item.value}>
+                      {item.label}
+                    </option>
+                  ))}
+                </select>
+
+                <div className="kc-theme-picker">
+                  <div className="kc-theme-picker-heading">Color theme</div>
+                  <div className="kc-theme-grid">
+                    {APP_THEMES.map(item => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={`kc-theme-card ${
+                          appTheme === item.id ||
+                          (item.id === "classic" && appTheme === "classic-inverted")
+                            ? "active" : ""
+                        }`}
+                        aria-label={`Use ${item.label} theme`}
+                        aria-pressed={
+                          appTheme === item.id ||
+                          (item.id === "classic" && appTheme === "classic-inverted")
+                        }
+                        title={
+                          item.id === "classic"
+                            ? "Click to switch between light and dark monochrome"
+                            : `${item.label} · ${item.kind}`
+                        }
+                        onClick={() => setAppTheme(current =>
+                          item.id !== "classic"
+                            ? item.id
+                            : current === "classic"
+                              ? "classic-inverted"
+                              : "classic"
+                        )}
+                      >
+                        <span
+                          className="kc-theme-swatch"
+                          style={{ background: item.swatch }}
+                        />
+                        <span className="kc-theme-name">
+                          {item.id === "classic"
+                            ? appTheme === "classic-inverted"
+                              ? "Classic · Dark"
+                              : "Classic · Light"
+                            : item.label}
+                        </span>
+                        <span className="kc-theme-kind">{item.kind}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
             )}
           </div>

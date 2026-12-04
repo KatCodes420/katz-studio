@@ -6,6 +6,7 @@ const assert = require("node:assert/strict");
 
 const sourcePath = "src/components/VideoStudio.tsx";
 const source = fs.readFileSync(sourcePath, "utf8");
+const styles = fs.readFileSync("src/components/VideoStudio.css", "utf8");
 const ast = ts.createSourceFile(
   sourcePath,
   source,
@@ -47,6 +48,10 @@ function loadFunction(name, dependencies = {}) {
 }
 
 const clone = value => JSON.parse(JSON.stringify(value));
+const resolveTimelinePlaybackTime = loadFunction("resolveTimelinePlaybackTime");
+const findActivePreviewClips = loadFunction("findActivePreviewClips");
+const allocateVideoAudioTrack = loadFunction("allocateVideoAudioTrack");
+const calculateTimelineCanvasWidth = loadFunction("calculateTimelineCanvasWidth");
 
 const DEFAULT_ANIMATION = {
   x: 0, y: 0, scale: 1, opacity: 1, volume: 1
@@ -180,10 +185,17 @@ function runRippleTrim(scope, pixelDelta, enabled = true, lockedTrackIds = []) {
     snapEnabled: false,
     settings: { fps: 30 },
     assets: [],
+    assetsById: new Map(),
+    tracksById: new Map(tracks.map(track => [track.id, track])),
     rippleEnabled: enabled,
     rippleScope: scope,
     clipsRef,
     setClips: next => { clipsRef.current = next; },
+
+    // The test harness applies queued visual updates synchronously.
+    queueTimelineClipRender: next => { clipsRef.current = next; },
+    cancelTimelineClipRender: next => { clipsRef.current = next; },
+
     setActiveTrackId() {}
   });
 
@@ -204,6 +216,8 @@ function runRippleTrim(scope, pixelDelta, enabled = true, lockedTrackIds = []) {
       set current(value) { suppressed = value; }
     },
     clipsRef,
+    flushTimelineClipRender() {},
+    setSnapGuideTime() {},
     setActiveTrackId() {},
     setPlayhead() {},
     setStatus: value => { status = value; },
@@ -223,14 +237,28 @@ function runRippleTrim(scope, pixelDelta, enabled = true, lockedTrackIds = []) {
 
 function runSnap(value, options = {}) {
   const clipsRef = { current: options.clips || clone(timeline) };
+  const guideUpdates = [];
   const snap = loadFunction("snapTimelineTime", {
     snapEnabled: options.enabled ?? true,
     settings: { fps: options.fps ?? 30 },
     clipsRef,
-    playhead: options.playhead ?? 100
+    playhead: options.playhead ?? 100,
+    gestureRef: { current: options.gesture ? {} : null },
+    setSnapGuideTime: time => guideUpdates.push(time)
   });
 
-  return snap(value, options.track ?? 0, options.exclude ?? "none");
+  const result = snap(value, options.track ?? 0, options.exclude ?? "none");
+
+  if (options.captureGuide) {
+    return {
+      value: result,
+      guide: guideUpdates.length
+        ? guideUpdates[guideUpdates.length - 1]
+        : null
+    };
+  }
+
+  return result;
 }
 
 function makeClipboard(initialPlayhead = 5, lockedTrackIds = []) {
@@ -422,6 +450,313 @@ test("Snapping aligns to the playhead", () => {
 
 test("Snapping aligns time to the project frame rate", () => {
   assert.equal(runSnap(1.24, { clips: [], fps: 10, playhead: 100 }), 1.2);
+});
+
+test("Visual clip snapping prioritizes its matching separated audio edge", () => {
+  const clips = [
+    {
+      id: "visual", assetId: "shared", role: "visual",
+      start: 0, duration: 4, track: 0
+    },
+    {
+      id: "audio", assetId: "shared", role: "audio",
+      start: 0, duration: 4.1, track: 1
+    },
+    {
+      id: "unrelated", assetId: "other", role: "audio",
+      start: 0, duration: 4.07, track: 1
+    }
+  ];
+
+  assert.equal(
+    runSnap(4.08, { clips, fps: 1, track: 0, exclude: "visual" }),
+    4.1
+  );
+});
+
+test("Audio clip snapping prioritizes its matching separated visual edge", () => {
+  const clips = [
+    {
+      id: "visual", assetId: "shared", role: "visual",
+      start: 0, duration: 4.1, track: 0
+    },
+    {
+      id: "audio", assetId: "shared", role: "audio",
+      start: 0, duration: 4, track: 1
+    }
+  ];
+
+  assert.equal(
+    runSnap(4.08, { clips, fps: 1, track: 1, exclude: "audio" }),
+    4.1
+  );
+});
+
+test("Unrelated clips do not receive the wider A/V matching snap range", () => {
+  const clips = [
+    {
+      id: "visual", assetId: "one", role: "visual",
+      start: 0, duration: 4, track: 0
+    },
+    {
+      id: "audio", assetId: "two", role: "audio",
+      start: 0, duration: 4.25, track: 1
+    }
+  ];
+
+  assert.equal(
+    runSnap(4, { clips, fps: 1, track: 0, exclude: "visual" }),
+    4
+  );
+});
+
+test("Snap guide appears when a clip edge is aligned", () => {
+  const clips = [
+    { id: "edge", start: 0, duration: 4.05, track: 0 }
+  ];
+
+  assert.deepEqual(
+    runSnap(4.04, {
+      clips,
+      fps: 1,
+      track: 0,
+      exclude: "moving",
+      gesture: true,
+      captureGuide: true
+    }),
+    { value: 4.05, guide: 4.05 }
+  );
+});
+
+test("Frame-only snapping does not show the clip-edge guide", () => {
+  assert.deepEqual(
+    runSnap(1.24, {
+      clips: [],
+      fps: 10,
+      track: 0,
+      exclude: "moving",
+      gesture: true,
+      captureGuide: true
+    }),
+    { value: 1.2, guide: null }
+  );
+});
+
+test("Snap guide clears when no timeline target is close enough", () => {
+  assert.deepEqual(
+    runSnap(4.5, {
+      clips: [],
+      fps: 30,
+      track: 0,
+      exclude: "moving",
+      gesture: true,
+      captureGuide: true
+    }),
+    { value: 4.5, guide: null }
+  );
+});
+
+test("Playback clock prefers the active video over the audio clock", () => {
+  assert.equal(resolveTimelinePlaybackTime(8.25, 8.4, 8.6, 30), 8.25);
+});
+test("Playback clock uses audio when no video clock is available", () => {
+  assert.equal(resolveTimelinePlaybackTime(null, 12.75, 13, 30), 12.75);
+});
+test("Playback clock falls back to elapsed time when media clocks are unavailable", () => {
+  assert.equal(resolveTimelinePlaybackTime(null, null, 17.5, 30), 17.5);
+});
+test("Playback clock ignores non-finite media time and clamps to timeline bounds", () => {
+  assert.equal(resolveTimelinePlaybackTime(Number.NaN, Number.POSITIVE_INFINITY, 6, 30), 6);
+  assert.equal(resolveTimelinePlaybackTime(-2, null, 6, 30), 0);
+  assert.equal(resolveTimelinePlaybackTime(35, null, 6, 30), 30);
+});
+test("Timeline canvas keeps a useful minimum width for short projects", () => {
+  assert.equal(calculateTimelineCanvasWidth(0), 900);
+  assert.equal(calculateTimelineCanvasWidth(5), 900);
+});
+test("Timeline canvas includes the track header and full duration for long projects", () => {
+  assert.equal(calculateTimelineCanvasWidth(20), 1072);
+  assert.equal(calculateTimelineCanvasWidth(120), 5872);
+});
+test("Timeline canvas width safely handles invalid and negative durations", () => {
+  assert.equal(calculateTimelineCanvasWidth(-10), 900);
+  assert.equal(calculateTimelineCanvasWidth(Number.NaN), 900);
+  assert.equal(calculateTimelineCanvasWidth(Number.POSITIVE_INFINITY), 900);
+});
+test("Timeline viewport supports horizontal and vertical scrolling inside the editor", () => {
+  const start = styles.indexOf(".vs-timeline-scroll {");
+  assert.notEqual(start, -1);
+  const end = styles.indexOf("}", start);
+  assert.notEqual(end, -1);
+  const scrollCss = styles.slice(start, end);
+  assert.match(scrollCss, /min-width:\s*0/);
+  assert.match(scrollCss, /min-height:\s*0/);
+  assert.match(scrollCss, /overflow-x:\s*auto/);
+  assert.match(scrollCss, /overflow-y:\s*auto/);
+  assert.match(scrollCss, /overscroll-behavior:\s*contain/);
+
+  const canvasStart = styles.indexOf(".vs-timeline-canvas {");
+  assert.notEqual(canvasStart, -1);
+  const canvasEnd = styles.indexOf("}", canvasStart);
+  const canvasCss = styles.slice(canvasStart, canvasEnd);
+  assert.match(canvasCss, /min-width:\s*100%/);
+});
+
+test("Video audio allocation reuses an empty unlocked audio lane", () => {
+  const tracks = [
+    { id: 0, name: "Visual 1", kind: "visual" },
+    { id: 1, name: "Audio 1", kind: "audio" }
+  ];
+
+  const result = allocateVideoAudioTrack(tracks, []);
+  assert.equal(result.track.id, 1);
+  assert.equal(result.track.name, "Audio 1");
+  assert.equal(result.created, false);
+});
+
+test("Video audio allocation creates a new lane when the existing lane is occupied", () => {
+  const tracks = [
+    { id: 0, name: "Visual 1", kind: "visual" },
+    { id: 1, name: "Audio 1", kind: "audio" }
+  ];
+  const existingAudioClips = [
+    { id: "first-video-audio", track: 1 }
+  ];
+
+  const result = allocateVideoAudioTrack(tracks, existingAudioClips);
+  assert.deepEqual(result.track, {
+    id: 2,
+    name: "Audio 2",
+    kind: "audio",
+    locked: false
+  });
+  assert.equal(result.created, true);
+});
+
+test("Video audio allocation skips occupied and locked lanes", () => {
+  const tracks = [
+    { id: 0, name: "Visual 1", kind: "visual" },
+    { id: 1, name: "Audio 1", kind: "audio" },
+    { id: 2, name: "Audio 2", kind: "audio", locked: true },
+    { id: 3, name: "Audio 3", kind: "audio" }
+  ];
+  const existingAudioClips = [
+    { id: "existing-audio", track: 1 }
+  ];
+
+  const result = allocateVideoAudioTrack(tracks, existingAudioClips);
+  assert.equal(result.track.id, 3);
+  assert.equal(result.track.name, "Audio 3");
+  assert.equal(result.created, false);
+});
+
+test("Video audio allocation creates a new lane if all existing audio lanes are locked", () => {
+  const tracks = [
+    { id: 0, name: "Visual 1", kind: "visual" },
+    { id: 4, name: "Audio 1", kind: "audio", locked: true }
+  ];
+
+  const result = allocateVideoAudioTrack(tracks, []);
+  assert.equal(result.track.id, 5);
+  assert.equal(result.track.name, "Audio 2");
+  assert.equal(result.track.locked, false);
+  assert.equal(result.created, true);
+});
+
+test("Adding video audio registers a newly allocated track before committing its clip", () => {
+  const start = source.indexOf("function addToTimeline(asset: Asset)");
+  assert.notEqual(start, -1);
+  const end = source.indexOf("function createTrack(kind: TrackKind)", start);
+  assert.notEqual(end, -1);
+
+  const addToTimelineSource = source.slice(start, end);
+  assert.match(addToTimelineSource, /allocateVideoAudioTrack\(tracks, clipsRef\.current\)/);
+  assert.match(addToTimelineSource, /if \(audioAllocation\.created\)/);
+  assert.match(addToTimelineSource, /setTracks\(previous => \[\.\.\.previous, audioTrack\]\)/);
+  assert.match(addToTimelineSource, /track: audioTrack\.id/);
+});
+
+test("Preview selection picks the latest active visual and audio clips", () => {
+  const assets = new Map([
+    ["video-a", { id: "video-a", kind: "video" }],
+    ["image-b", { id: "image-b", kind: "image" }],
+    ["audio-a", { id: "audio-a", kind: "audio" }],
+    ["audio-b", { id: "audio-b", kind: "audio" }]
+  ]);
+  const clips = [
+    { id: "visual-early", assetId: "video-a", start: 0, duration: 12 },
+    { id: "visual-late", assetId: "image-b", start: 3, duration: 12 },
+    { id: "audio-early", assetId: "audio-a", start: 1, duration: 10 },
+    { id: "audio-late", assetId: "audio-b", start: 4, duration: 8 }
+  ];
+
+  const active = findActivePreviewClips(clips, assets, 6);
+  assert.equal(active.visual.id, "visual-late");
+  assert.equal(active.audio.id, "audio-late");
+});
+
+test("Preview selection preserves the last-in-array tie break", () => {
+  const assets = new Map([
+    ["video", { id: "video", kind: "video" }],
+    ["audio", { id: "audio", kind: "audio" }]
+  ]);
+  const clips = [
+    { id: "visual-first", assetId: "video", start: 1, duration: 10 },
+    { id: "audio-first", assetId: "audio", start: 1, duration: 10 },
+    { id: "visual-last", assetId: "video", start: 1, duration: 10 },
+    { id: "audio-last", assetId: "audio", start: 1, duration: 10 }
+  ];
+
+  const active = findActivePreviewClips(clips, assets, 2);
+  assert.equal(active.visual.id, "visual-last");
+  assert.equal(active.audio.id, "audio-last");
+});
+
+test("Preview selection includes clip start, excludes clip end and ignores missing assets", () => {
+  const assets = new Map([
+    ["old-video", { id: "old-video", kind: "video" }],
+    ["new-video", { id: "new-video", kind: "video" }],
+    ["audio", { id: "audio", kind: "audio" }]
+  ]);
+  const clips = [
+    { id: "ended-visual", assetId: "old-video", start: 0, duration: 5 },
+    { id: "new-visual", assetId: "new-video", start: 5, duration: 4 },
+    { id: "ended-audio", assetId: "audio", start: 2, duration: 3 },
+    { id: "missing", assetId: "not-imported", start: 0, duration: 20 }
+  ];
+
+  const active = findActivePreviewClips(clips, assets, 5);
+  assert.equal(active.visual.id, "new-visual");
+  assert.equal(active.audio, undefined);
+});
+
+test("Preview selection classifies audio by clip role or asset kind", () => {
+  const assets = new Map([
+    ["video", { id: "video", kind: "video" }],
+    ["audio", { id: "audio", kind: "audio" }],
+    ["image", { id: "image", kind: "image" }]
+  ]);
+  const clips = [
+    { id: "role-audio", assetId: "video", role: "audio", start: 1, duration: 10 },
+    { id: "kind-audio", assetId: "audio", start: 2, duration: 10 },
+    { id: "visual", assetId: "image", role: "visual", start: 0, duration: 10 }
+  ];
+
+  const active = findActivePreviewClips(clips, assets, 3);
+  assert.equal(active.audio.id, "kind-audio");
+  assert.equal(active.visual.id, "visual");
+});
+
+test("Standalone audio preview controls do not control timeline playback state", () => {
+  const preview = source.indexOf('previewAsset?.kind === "audio"');
+  assert.notEqual(preview, -1);
+  const start = source.indexOf("<audio", preview);
+  assert.notEqual(start, -1);
+  const end = source.indexOf("/>", start);
+  assert.notEqual(end, -1);
+  const audioMarkup = source.slice(start, end);
+  assert.match(audioMarkup, /controls=\{!activeAudio\}/);
+  assert.doesNotMatch(audioMarkup, /onPlay=|onPause=/);
 });
 
 test("Copy captures the selected clip", () => {
