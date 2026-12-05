@@ -2,59 +2,55 @@
 
 **DRAW • ANIMATE • EDIT • COMPOSE**
 
-KatZ Studio is a local-first creative workspace combining vector drawing, animation and video editing tools.
+A local-first creative workspace for vector drawing, 2D animation, and multitrack video and audio editing.
 
-## Features
+**Latest release: 0.3.0** · [Downloads](https://github.com/KatCodes420/katz-studio/releases)
 
-- Vector drawing and colour editing
-- Canvas and layer workflows
-- Animation and keyframes
-- Multitrack video and audio timeline
-- Clip splitting, trimming and ripple editing
-- Timeline snapping, track locking and undo/redo
-- Local media and project management
-- FFmpeg-based video export
-- Hardware encoding when supported
+## What's New in 0.3.0
+
+- **2D Animation Studio:** Vector, text, and image layers; keyframed transforms and opacity; easing; Bezier motion paths; onion skin; GIF, animated WebP, APNG, H.264 MP4, PNG sequence ZIP, and Lottie exports.
+- **Drawing and brushes:** Pressure-, tilt-, and speed-aware dynamics for supported pens; stabilization; taper; calligraphy; symmetry; custom brush presets with import/export.
+- **Layers and gradients:** Layer groups; per-layer opacity and blend modes; linear and radial gradients; draggable on-canvas gradient handles, including rotated objects.
+- **Video and audio:** Multitrack timeline; split, trim, ripple edit; snapping; track locking; paired A/V edge snapping; FFmpeg export.
+
+## Desktop downloads
+
+Choose an asset from the [GitHub Releases page](https://github.com/KatCodes420/katz-studio/releases).
+
+| Platform | Assets |
+| --- | --- |
+| Windows x64 | Installer and portable executable |
+| Linux x64 | AppImage |
+| macOS Intel | x64 DMG |
+| macOS Apple Silicon | ARM64 DMG |
+
+Builds are not code-signed or notarized. Windows may show a SmartScreen warning; macOS may require approval in Privacy & Security. Review `THIRD_PARTY_NOTICES.md` and bundled licence files.
 
 ## Requirements
 
-- Node.js and npm
+- Node.js and npm for development
 - FFmpeg and ffprobe for media probing and video export
 - Compatible NVIDIA hardware for optional NVENC encoding
 
 ## Getting started
 
-Clone the repository: `git clone https://github.com/KatCodes420/katz-studio.git`
-
-Enter the project: `cd katz-studio`
-
-Install dependencies: `npm install`
-
-Start the studio: `npm run dev:studio`
+```bash
+git clone https://github.com/KatCodes420/katz-studio.git
+cd katz-studio
+npm install
+npm run dev:studio
+```
 
 Open http://localhost:5173.
 
-Press Ctrl+C to stop both local services.
+## Development
 
-## Development commands
+`npm run build` · `npm run test:animation` · `npm run test:drawing` · `npm run test:gradient` · `npm run test:gradient-handles` · `npm run test:appearance` · `npm run test:layers` · `npm run test:brush-presets` · `npm run lint`
 
-| Command | Purpose |
-| --- | --- |
-| `npm run dev:studio` | Start the editor and video service |
-| `npm run build` | Type-check and build |
-| `npm run test:timeline` | Run timeline regression tests |
-| `npm run lint` | Run ESLint |
+## Local data
 
-## Local data and privacy
-
-Application data is stored outside the repository at `~/.katz-studio/video-studio/`.
-
-This contains local media, projects and exports. It is not included in normal source commits.
-
-Back up this directory separately to preserve personal projects and media. Never commit credentials, private media or environment files.
-
-Both development services bind to the local machine.
+Projects, local media, and exports are stored outside the repository at `~/.katz-studio/video-studio/`. Back up this directory separately. Never commit credentials or private media.
 
 ## License
 
-MIT License. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

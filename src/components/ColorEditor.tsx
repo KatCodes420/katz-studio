@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   cmykToRgb,
   hexToRgb,
@@ -16,13 +16,14 @@ export default function ColorEditor({ color, onChange }: Props) {
   const rgb = hexToRgb(color);
   const cmyk = rgbToCmyk(rgb);
 
-  const [hexDraft, setHexDraft] = useState(
-    normalizeHex(color) ?? "#000000"
-  );
-
-  useEffect(() => {
-    setHexDraft(normalizeHex(color) ?? "#000000");
-  }, [color]);
+  const [hexDraftState, setHexDraftState] = useState({
+    color,
+    value: normalizeHex(color) ?? "#000000",
+  });
+  const hexDraft =
+    hexDraftState.color === color
+      ? hexDraftState.value
+      : normalizeHex(color) ?? "#000000";
 
   function updateRgb(channel: "r" | "g" | "b", value: number) {
     onChange(rgbToHex({
@@ -72,11 +73,11 @@ export default function ColorEditor({ color, onChange }: Props) {
           value={hexDraft}
           onChange={(e) => {
             const value = e.currentTarget.value;
-            setHexDraft(value);
+            setHexDraftState({ color, value });
             const normalized = normalizeHex(value);
             if (normalized) onChange(normalized);
           }}
-          onBlur={() => setHexDraft(normalizeHex(color) ?? "#000000")}
+          onBlur={() => setHexDraftState({ color, value: normalizeHex(color) ?? "#000000" })}
         />
       </label>
 

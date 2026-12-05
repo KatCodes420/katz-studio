@@ -79,22 +79,52 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           name: KatZ Studio ${{ github.ref_name }}
-          generate_release_notes: true
+          generate_release_notes: false
           draft: true
           files: release-assets/*
           fail_on_unmatched_files: true
           body: |
-            ## KatZ Studio desktop preview
+            ## What's New in KatZ Studio 0.3.0
 
-            This draft contains the platform installers produced by the native
-            Windows, Linux, Intel macOS, and Apple Silicon macOS build jobs.
+            KatZ Studio 0.3.0 adds a dedicated 2D animation workspace and expands
+            the drawing, brush, layer, and gradient toolsets.
 
-            **These preview builds are not code-signed or notarized.**
-            Windows may display SmartScreen warnings. macOS may require the
+            ### 2D Animation Studio
+            - Editable vector, text, and image layers
+            - Keyframed position, size, rotation, and opacity
+            - Linear, ease-in, ease-out, ease-in-out, and hold interpolation
+            - Bezier motion paths, orient-to-path, and onion-skin preview
+            - Export to GIF, animated WebP, APNG, H.264 MP4, PNG sequence ZIP,
+              and Lottie JSON
+
+            ### Drawing and brushes
+            - Pressure-, tilt-, and speed-aware brush dynamics for supported pen input
+            - Brush stabilization, stroke tapering, and calligraphy support
+            - Left-right and top-bottom symmetry drawing
+            - Custom brush presets with library import and export
+
+            ### Layers and gradients
+            - Layer groups with visibility and locking controls
+            - Per-layer opacity and blend modes
+            - Linear and radial gradients with editable color stops
+            - On-canvas gradient handles, including rotated-object support
+
+            ### Video and audio editing
+            - Multitrack timeline, clip splitting, trimming, and ripple editing
+            - Timeline snapping, track locking, and undo/redo
+            - Paired audio/video edge snapping and dedicated audio lane
+
+            ### Desktop downloads
+            - Windows x64: installer and portable executable
+            - Linux x64: AppImage
+            - macOS Intel: x64 DMG
+            - macOS Apple Silicon: ARM64 DMG
+
+            **These desktop builds are not code-signed or notarized.**
+            Windows may display a SmartScreen warning. macOS may require the
             user to approve the app in Privacy & Security.
 
-            The bundled FFmpeg and FFprobe components have separate third-party
-            licence notices. Review the included `THIRD_PARTY_NOTICES.md` and
-            accompanying licence/build files before publishing this release.
+            Review `THIRD_PARTY_NOTICES.md` and accompanying licence files
+            for bundled FFmpeg, FFprobe, and other third-party components.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

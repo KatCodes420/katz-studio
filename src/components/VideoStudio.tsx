@@ -637,7 +637,15 @@ export default function VideoStudio() {
   const [libraryRefreshKey, setLibraryRefreshKey] = useState(0);
   const [mediaSearch, setMediaSearch] = useState("");
   const [mediaSort, setMediaSort] = useState<MediaSort>("name");
-  const [selectedMediaIds, setSelectedMediaIds] = useState<string[]>([]);
+  const [selectedMediaIdsState, setSelectedMediaIds] = useState<string[]>([]);
+  const existingAssetIds = useMemo(
+    () => new Set(assets.map(asset => asset.id)),
+    [assets]
+  );
+  const selectedMediaIds = useMemo(
+    () => selectedMediaIdsState.filter(id => existingAssetIds.has(id)),
+    [selectedMediaIdsState, existingAssetIds]
+  );
   const [clips, setClips] = useState<Clip[]>([]);
   const [tracks, setTracks] = useState<TimelineTrack[]>([
     { id: 0, name: "Visual 1", kind: "visual" },
@@ -845,14 +853,6 @@ export default function VideoStudio() {
   const allVisibleMediaSelected =
     filteredAssets.length > 0 &&
     filteredAssets.every(asset => selectedMediaIds.includes(asset.id));
-
-  useEffect(() => {
-    const existingIds = new Set(assets.map(asset => asset.id));
-    setSelectedMediaIds(current => {
-      const next = current.filter(id => existingIds.has(id));
-      return next.length === current.length ? current : next;
-    });
-  }, [assets]);
 
   const assetsById = useMemo(
     () => new Map(assets.map(asset => [asset.id, asset] as const)),
@@ -1567,11 +1567,12 @@ export default function VideoStudio() {
   }
 
   function toggleMediaSelection(id: string) {
-    setSelectedMediaIds(current =>
-      current.includes(id)
-        ? current.filter(item => item !== id)
-        : [...current, id]
-    );
+    setSelectedMediaIds(current => {
+      const validCurrent = current.filter(item => existingAssetIds.has(item));
+      return validCurrent.includes(id)
+        ? validCurrent.filter(item => item !== id)
+        : [...validCurrent, id];
+    });
   }
 
   function toggleVisibleMediaSelection() {
@@ -1580,10 +1581,11 @@ export default function VideoStudio() {
 
     const visibleSet = new Set(visibleIds);
     setSelectedMediaIds(current => {
-      const allSelected = visibleIds.every(id => current.includes(id));
+      const validCurrent = current.filter(id => existingAssetIds.has(id));
+      const allSelected = visibleIds.every(id => validCurrent.includes(id));
       return allSelected
-        ? current.filter(id => !visibleSet.has(id))
-        : Array.from(new Set([...current, ...visibleIds]));
+        ? validCurrent.filter(id => !visibleSet.has(id))
+        : Array.from(new Set([...validCurrent, ...visibleIds]));
     });
   }
 
@@ -3291,7 +3293,7 @@ export default function VideoStudio() {
     }
   }
 
-  function cancelTimelineGesture(_event: ReactPointerEvent<HTMLDivElement>) {
+  function cancelTimelineGesture() {
     const gesture = gestureRef.current;
     if (!gesture) return;
 

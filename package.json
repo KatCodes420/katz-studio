@@ -1,7 +1,7 @@
 {
   "name": "katz-studio",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -14,9 +14,17 @@
     "desktop:dev": "npm run build && npm run desktop:prepare && electron .",
     "package:linux": "npm run build && npm run desktop:prepare && electron-builder --linux --publish never",
     "package:windows": "npm run build && npm run desktop:prepare && electron-builder --win --publish never",
-    "package:mac": "npm run build && npm run desktop:prepare && electron-builder --mac --publish never"
+    "package:mac": "npm run build && npm run desktop:prepare && electron-builder --mac --publish never",
+    "test:gradient": "node scripts/test-gradient.cjs",
+    "test:gradient-handles": "node scripts/test-gradient-handles.cjs",
+    "test:animation": "node scripts/test-animation.cjs && node scripts/test-lottie.cjs && node scripts/test-animation-interaction.cjs && node scripts/test-canvas-size.cjs",
+    "test:drawing": "node scripts/test-drawing.cjs",
+    "test:brush-presets": "node scripts/test-brush-presets.cjs",
+    "test:layers": "node scripts/test-layers.cjs",
+    "test:appearance": "node scripts/test-appearance.cjs"
   },
   "dependencies": {
+    "fflate": "^0.8.3",
     "gifenc": "^1.0.3",
     "idb-keyval": "^6.3.0",
     "lucide-react": "^1.86.0",

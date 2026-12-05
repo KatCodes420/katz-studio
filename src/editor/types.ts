@@ -16,11 +16,47 @@ export type BrushType =
   | "pencil"
   | "marker"
   | "highlighter"
-  | "airbrush";
+  | "airbrush"
+  | "calligraphy";
+
+export type LayerBlendMode =
+  | "normal"
+  | "multiply"
+  | "screen"
+  | "overlay"
+  | "darken"
+  | "lighten"
+  | "color-dodge"
+  | "color-burn"
+  | "hard-light"
+  | "soft-light"
+  | "difference";
+
+export type GradientType = "linear" | "radial";
+
+export interface GradientStop {
+  id: string;
+  color: string;
+  offset: number;
+}
+
+export interface FillGradient {
+  type: GradientType;
+  angle: number;
+  centerX: number;
+  centerY: number;
+  radius: number;
+  stops: GradientStop[];
+}
 
 export type Point = {
   x: number;
   y: number;
+  pressure?: number;
+  tiltX?: number;
+  tiltY?: number;
+  twist?: number;
+  speed?: number;
 };
 
 export interface CanvasShape {
@@ -43,11 +79,27 @@ export interface CanvasShape {
   visible?: boolean;
   locked?: boolean;
 
+  // Optional flat group metadata keeps older project files compatible.
+  layerGroupId?: string;
+  layerGroupName?: string;
+
+  // Layer appearance. Missing values retain legacy defaults.
+  opacity?: number;
+  blendMode?: LayerBlendMode;
+  fillGradient?: FillGradient;
+
   text?: string;
   fontSize?: number;
 
   brushType?: BrushType;
   points?: Point[];
+  inputDevice?: "mouse" | "pen" | "touch";
+  pressureSizeSensitivity?: number;
+  pressureOpacitySensitivity?: number;
+  tiltSensitivity?: number;
+  strokeTaperStart?: number;
+  strokeTaperEnd?: number;
+  speedSizeSensitivity?: number;
 }
 
 export const CANVAS_WIDTH = 1200;

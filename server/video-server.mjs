@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
+import { zipSync } from "fflate";
 import { spawn, spawnSync } from "node:child_process";
 import { pipeline } from "node:stream/promises";
 
@@ -26,6 +27,7 @@ fs.mkdirSync(PROJECTS, { recursive: true });
 fs.mkdirSync(PROJECT_BACKUPS, { recursive: true });
 
 const jobs = new Map();
+const animationExportJobs = new Map();
 let assets = [];
 
 try {
@@ -554,6 +556,202 @@ function startExport(request) {
   });
 
   return job;
+}
+
+
+const ANIMATION_EXPORT_FORMATS = {
+  webp: {
+    extension: "webp",
+    mime: "image/webp",
+    filename: "KatZ-Studio-Animation.webp"
+  },
+  apng: {
+    extension: "apng",
+    mime: "image/apng",
+    filename: "KatZ-Studio-Animation.apng"
+  },
+  mp4: {
+    extension: "mp4",
+    mime: "video/mp4",
+    filename: "KatZ-Studio-Animation.mp4"
+  },
+  "png-sequence": {
+    extension: "zip",
+    mime: "application/zip",
+    filename: "KatZ-Studio-PNG-Frames.zip"
+  }
+};
+
+function removeAnimationTemp(job) {
+  if (job?.tempDir) {
+    fs.rmSync(job.tempDir, { recursive: true, force: true });
+    job.tempDir = null;
+  }
+}
+
+function failAnimationExport(job, message) {
+  if (job.cancelled) return;
+  job.status = "failed";
+  job.error = String(message || "Animation export failed.");
+  job.child = null;
+  removeAnimationTemp(job);
+
+  const output = path.join(EXPORTS, job.output);
+  try {
+    fs.rmSync(output, { force: true });
+  } catch {}
+}
+
+function startAnimationEncoding(job) {
+  const output = path.join(EXPORTS, job.output);
+
+  if (job.format === "png-sequence") {
+    try {
+      const entries = {};
+
+      for (let index = 0; index < job.frameCount; index++) {
+        const number = String(index + 1).padStart(6, "0");
+        const filename = `frames/frame-${number}.png`;
+        const input = path.join(
+          job.tempDir,
+          `frame-${String(index).padStart(6, "0")}.png`
+        );
+
+        entries[filename] = new Uint8Array(fs.readFileSync(input));
+      }
+
+      const archive = zipSync(entries, { level: 6 });
+      fs.writeFileSync(output, archive);
+      job.status = "completed";
+      job.progress = 100;
+      removeAnimationTemp(job);
+    } catch (error) {
+      failAnimationExport(job, error instanceof Error ? error.message : error);
+    }
+
+    return;
+  }
+
+  const encoderByFormat = {
+    webp: "libwebp_anim",
+    apng: "apng",
+    mp4: "libx264"
+  };
+  const requiredEncoder = encoderByFormat[job.format];
+  const encoderProbe = spawnSync(
+    FFMPEG,
+    ["-hide_banner", "-encoders"],
+    { encoding: "utf8", timeout: 15000 }
+  );
+  const encoderList = `${encoderProbe.stdout || ""}\n${encoderProbe.stderr || ""}`;
+
+  if (encoderProbe.error || !encoderList.includes(requiredEncoder)) {
+    failAnimationExport(
+      job,
+      `This FFmpeg build does not include the ${requiredEncoder} encoder.`
+    );
+    return;
+  }
+
+  const framePattern = path.join(job.tempDir, "frame-%06d.png");
+  const args = [
+    "-hide_banner",
+    "-y",
+    "-progress", "pipe:1",
+    "-nostats",
+    "-framerate", String(job.fps),
+    "-start_number", "0",
+    "-i", framePattern,
+    "-frames:v", String(job.frameCount),
+    "-an"
+  ];
+
+  if (job.format === "webp") {
+    args.push(
+      "-c:v", "libwebp_anim",
+      "-lossless", "1",
+      "-quality", "90",
+      "-loop", "0"
+    );
+  } else if (job.format === "apng") {
+    args.push(
+      "-c:v", "apng",
+      "-plays", "0",
+      "-f", "apng"
+    );
+  } else {
+    args.push(
+      "-c:v", "libx264",
+      "-preset", "medium",
+      "-crf", "18",
+      "-pix_fmt", "yuv420p",
+      "-r", String(job.fps),
+      "-t", String(job.duration),
+      "-movflags", "+faststart"
+    );
+  }
+
+  args.push(output);
+
+  let stderr = "";
+  let progressBuffer = "";
+  let settled = false;
+
+  const child = spawn(FFMPEG, args, {
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  job.child = child;
+
+  child.stdout.on("data", chunk => {
+    progressBuffer += chunk.toString();
+    const lines = progressBuffer.split(/\r?\n/);
+    progressBuffer = lines.pop() || "";
+
+    for (const line of lines) {
+      if (!line.startsWith("out_time=")) continue;
+
+      const match = line.slice(9).match(/(\d+):(\d+):([\d.]+)/);
+      if (!match) continue;
+
+      const seconds =
+        Number(match[1]) * 3600 +
+        Number(match[2]) * 60 +
+        Number(match[3]);
+
+      job.progress = Math.min(
+        99,
+        Math.round(seconds / Math.max(0.01, job.duration) * 100)
+      );
+    }
+  });
+
+  child.stderr.on("data", chunk => {
+    stderr += chunk.toString();
+    if (stderr.length > 12000) stderr = stderr.slice(-12000);
+  });
+
+  child.on("error", error => {
+    if (settled || job.cancelled) return;
+    settled = true;
+    failAnimationExport(job, error.message);
+  });
+
+  child.on("close", code => {
+    if (settled || job.cancelled) return;
+    settled = true;
+    job.child = null;
+
+    if (code === 0 && fs.existsSync(output) && fs.statSync(output).size > 0) {
+      job.status = "completed";
+      job.progress = 100;
+      removeAnimationTemp(job);
+    } else {
+      failAnimationExport(
+        job,
+        stderr.slice(-5000) || `FFmpeg exited with code ${code}.`
+      );
+    }
+  });
 }
 
 function allowedLocalOrigin(origin) {
@@ -1261,6 +1459,239 @@ const server = http.createServer(async (req, res) => {
       headers["Content-Length"] = stat.size;
       res.writeHead(200, headers);
       return fs.createReadStream(file).pipe(res);
+    }
+
+
+    if (
+      req.method === "POST" &&
+      url.pathname === "/api/animation-export/start"
+    ) {
+      const request = await parseBody(req);
+      const format = String(request?.format || "");
+      const formatInfo = ANIMATION_EXPORT_FORMATS[format];
+
+      if (!formatInfo) {
+        return send(res, 400, { error: "Unsupported animation export format." });
+      }
+
+      const width = Math.round(safeNumber(request.width));
+      const height = Math.round(safeNumber(request.height));
+      const fps = safeNumber(request.fps);
+      const duration = safeNumber(request.duration);
+      const frameCount = Math.round(safeNumber(request.frameCount));
+
+      if (
+        width < 16 || height < 16 ||
+        width > 4096 || height > 4096 ||
+        width * height > 16777216 ||
+        fps < 1 || fps > 60 ||
+        duration < 0.1 || duration > 20 ||
+        frameCount !== Math.ceil(duration * fps) ||
+        frameCount < 1 || frameCount > 600
+      ) {
+        return send(res, 400, {
+          error: "Animation dimensions, frame rate or duration are outside supported limits."
+        });
+      }
+
+      if (format === "mp4" && (width % 2 !== 0 || height % 2 !== 0)) {
+        return send(res, 400, {
+          error: "MP4 requires even canvas dimensions."
+        });
+      }
+
+      const id = crypto.randomUUID();
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), "katz-animation-export-")
+      );
+
+      const job = {
+        id,
+        format,
+        width,
+        height,
+        fps,
+        duration,
+        frameCount,
+        status: "uploading",
+        progress: 0,
+        error: "",
+        output: `${id}.${formatInfo.extension}`,
+        filename: formatInfo.filename,
+        tempDir,
+        receivedFrames: new Set(),
+        child: null,
+        cancelled: false
+      };
+
+      animationExportJobs.set(id, job);
+      return send(res, 201, { id, status: job.status });
+    }
+
+    if (
+      parts[0] === "api" &&
+      parts[1] === "animation-export" &&
+      parts[2]
+    ) {
+      const id = parts[2];
+      const job = animationExportJobs.get(id);
+
+      if (!job) {
+        return send(res, 404, { error: "Animation export job not found." });
+      }
+
+      if (
+        req.method === "POST" &&
+        parts[3] === "frames" &&
+        parts.length === 5
+      ) {
+        if (job.status !== "uploading") {
+          return send(res, 409, { error: "This export is no longer accepting frames." });
+        }
+
+        const index = Number(parts[4]);
+        if (
+          !Number.isInteger(index) ||
+          index < 0 ||
+          index >= job.frameCount
+        ) {
+          return send(res, 400, { error: "Invalid animation frame number." });
+        }
+
+        if (job.receivedFrames.has(index)) {
+          return send(res, 409, { error: "This animation frame was already uploaded." });
+        }
+
+        const chunks = [];
+        let byteLength = 0;
+        let tooLarge = false;
+
+        for await (const chunk of req) {
+          byteLength += chunk.length;
+
+          if (byteLength > 18 * 1024 * 1024) {
+            tooLarge = true;
+            chunks.length = 0;
+            continue;
+          }
+
+          if (!tooLarge) chunks.push(chunk);
+        }
+
+        if (tooLarge) {
+          return send(res, 413, { error: "An animation frame exceeds the 18 MB limit." });
+        }
+
+        const buffer = Buffer.concat(chunks, byteLength);
+        const pngSignature = Buffer.from([
+          0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a
+        ]);
+
+        if (
+          buffer.length < 8 ||
+          !buffer.subarray(0, 8).equals(pngSignature)
+        ) {
+          return send(res, 400, { error: "Uploaded animation frame is not a PNG." });
+        }
+
+        const filename = `frame-${String(index).padStart(6, "0")}.png`;
+        fs.writeFileSync(path.join(job.tempDir, filename), buffer);
+        job.receivedFrames.add(index);
+        job.progress = Math.min(
+          50,
+          Math.round(job.receivedFrames.size / job.frameCount * 50)
+        );
+
+        res.writeHead(204);
+        return res.end();
+      }
+
+      if (
+        req.method === "POST" &&
+        parts[3] === "finish" &&
+        parts.length === 4
+      ) {
+        if (job.status !== "uploading") {
+          return send(res, 409, { error: "This export has already been started." });
+        }
+
+        if (job.receivedFrames.size !== job.frameCount) {
+          return send(res, 400, {
+            error: `Expected ${job.frameCount} frames, received ${job.receivedFrames.size}.`
+          });
+        }
+
+        job.status = "running";
+        job.progress = 50;
+        startAnimationEncoding(job);
+
+        return send(res, 202, {
+          id: job.id,
+          status: job.status,
+          progress: job.progress
+        });
+      }
+
+      if (
+        req.method === "GET" &&
+        parts[3] === "status" &&
+        parts.length === 4
+      ) {
+        return send(res, 200, {
+          id: job.id,
+          format: job.format,
+          status: job.status,
+          progress: job.progress,
+          error: job.error
+        });
+      }
+
+      if (
+        req.method === "POST" &&
+        parts[3] === "cancel" &&
+        parts.length === 4
+      ) {
+        if (job.status !== "completed") {
+          job.cancelled = true;
+          job.status = "failed";
+          job.error = "Export cancelled.";
+
+          if (job.child) job.child.kill();
+          job.child = null;
+          removeAnimationTemp(job);
+
+          try {
+            fs.rmSync(path.join(EXPORTS, job.output), { force: true });
+          } catch {}
+        }
+
+        return send(res, 200, { id: job.id, status: job.status });
+      }
+
+      if (
+        req.method === "GET" &&
+        parts[3] === "download" &&
+        parts.length === 4
+      ) {
+        if (job.status !== "completed") {
+          return send(res, 409, { error: "Animation export is not ready." });
+        }
+
+        const file = path.join(EXPORTS, job.output);
+        if (!fs.existsSync(file)) {
+          return send(res, 404, { error: "The exported animation file is missing." });
+        }
+
+        const info = ANIMATION_EXPORT_FORMATS[job.format];
+        res.writeHead(200, {
+          "Content-Type": info.mime,
+          "Content-Length": fs.statSync(file).size,
+          "Content-Disposition": `attachment; filename="${info.filename}"`,
+          "X-Content-Type-Options": "nosniff"
+        });
+
+        return fs.createReadStream(file).pipe(res);
+      }
     }
 
     if (req.method === "POST" && url.pathname === "/api/export") {

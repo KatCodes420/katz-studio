@@ -10,6 +10,9 @@ import {
   ChevronDown,
   Eye,
   EyeOff,
+  Folder,
+  FolderOpen,
+  FolderPlus,
   Lock,
   Unlock,
   Pipette,
@@ -25,9 +28,39 @@ import type { LucideIcon } from "lucide-react";
 
 import "./App.css";
 import { eraseFreehandShape } from "./editor/eraser";
+import { createSymmetricFreehandShapes } from "./editor/symmetry";
+import {
+  createSvgGradientDefinition,
+  getLinearGradientCoordinates,
+  getShapeGradientId,
+  normalizeFillGradient,
+} from "./editor/gradient";
+import {
+  getGradientHandlePoints,
+  updateShapeGradientFromHandle,
+  type GradientHandle,
+} from "./editor/gradientHandles";
+import {
+  applyLayerAppearance,
+  getLayerOpacity,
+  getLayerBlendMode,
+  LAYER_BLEND_MODES,
+  type LayerAppearancePatch,
+} from "./editor/appearance";
+import {
+  createLayerGroup,
+  ungroupLayerGroups,
+  setLayerGroupVisibility,
+  setLayerGroupLocked,
+  getLayerStackEntries,
+} from "./editor/layers";
+import { buildStrokeSegments, createStylusPoint, getCoalescedPointerEvents, getStrokeMetrics, type PointerStrokeInput } from "./editor/stroke";
+import { BUILT_IN_BRUSH_PRESETS, parseCustomBrushPresets, parseBrushPresetFile, serializeBrushPresetFile, mergeImportedBrushPresets, type BrushPreset, type BrushPresetSettings } from "./editor/brushPresets";
 
 import ColorEditor from "./components/ColorEditor";
+import GradientEditor from "./components/GradientEditor";
 import VideoStudio from "./components/VideoStudio";
+import AnimationStudio from "./components/AnimationStudio";
 import { exportDocumentImage } from "./editor/export";
 import type { ExportFormat } from "./editor/export";
 
@@ -43,6 +76,8 @@ import {
   type Point,
   type BrushType,
 } from "./editor/types";
+
+const EMPTY_SHAPES: CanvasShape[] = [];
 
 import {
   loadLocalDocument,
@@ -65,6 +100,7 @@ type Interaction =
   | { kind: "move"; start: Point; originalShapes: CanvasShape[]; ids: string[] }
   | { kind: "resize"; start: Point; handle: ResizeHandle; bounds: Bounds; originalShapes: CanvasShape[]; ids: string[] }
   | { kind: "rotate"; startAngle: number; center: Point; originalShapes: CanvasShape[]; ids: string[] }
+  | { kind: "gradient"; handle: GradientHandle; shapeId: string; originalShapes: CanvasShape[] }
   | { kind: "warp"; start: Point; shapeId: string; originalShapes: CanvasShape[]; ids: string[] };
 
 type SelectionGesture = {
@@ -131,6 +167,7 @@ const brushPresets: {
   { id: "marker", label: "Marker", description: "Thick opaque stroke" },
   { id: "highlighter", label: "Highlighter", description: "Transparent overlay" },
   { id: "airbrush", label: "Airbrush", description: "Soft blurred stroke" },
+  { id: "calligraphy", label: "Calligraphy", description: "Chisel nib shaped by pen rotation" },
 ];
 
 function getBrushAppearance(brush?: BrushType) {
@@ -164,6 +201,14 @@ function getBrushAppearance(brush?: BrushType) {
         widthMultiplier: 3,
         opacity: 0.3,
         filter: "url(#katz-studio-airbrush)",
+        blendMode: undefined as "multiply" | undefined,
+      };
+
+    case "calligraphy":
+      return {
+        widthMultiplier: 2.6,
+        opacity: 1,
+        filter: undefined,
         blendMode: undefined as "multiply" | undefined,
       };
 
@@ -350,11 +395,92 @@ function transformSelectedShapes(
   });
 }
 
+type FreehandFilterState = {
+  lastRaw: Point;
+  lastFiltered: Point;
+  lastTime: number;
+  filteredSpeed: number;
+};
+
+function filterFreehandPoint(
+  point: Point,
+  previous: FreehandFilterState,
+  smoothing: number,
+  timestamp: number
+): FreehandFilterState {
+  const amount = Math.max(0, Math.min(100, smoothing)) / 100;
+
+  if (amount <= 0) {
+    const deltaTime = Math.max(
+      1 / 240,
+      Math.min(0.1, (timestamp - previous.lastTime) / 1000)
+    );
+    const rawSpeed = Math.hypot(
+      point.x - previous.lastRaw.x,
+      point.y - previous.lastRaw.y
+    ) / deltaTime;
+
+    return {
+      lastRaw: { ...point },
+      lastFiltered: { ...point },
+      lastTime: timestamp,
+      filteredSpeed: rawSpeed,
+    };
+  }
+
+  const deltaTime = Math.max(
+    1 / 240,
+    Math.min(0.1, (timestamp - previous.lastTime) / 1000)
+  );
+
+  const alphaForCutoff = (cutoff: number) => {
+    const tau = 1 / (2 * Math.PI * cutoff);
+    return 1 / (1 + tau / deltaTime);
+  };
+
+  const rawSpeed = Math.hypot(
+    point.x - previous.lastRaw.x,
+    point.y - previous.lastRaw.y
+  ) / deltaTime;
+
+  const speedAlpha = alphaForCutoff(1);
+  const filteredSpeed =
+    speedAlpha * rawSpeed +
+    (1 - speedAlpha) * previous.filteredSpeed;
+
+  // Lower speeds receive stronger stabilization. Faster strokes remain responsive.
+  const minimumCutoff = 8 - 6 * amount;
+  const speedResponsiveness = 0.02 * amount;
+  const cutoff = minimumCutoff + speedResponsiveness * filteredSpeed;
+  const alpha = alphaForCutoff(cutoff);
+
+  const filtered = {
+    x: alpha * point.x + (1 - alpha) * previous.lastFiltered.x,
+    y: alpha * point.y + (1 - alpha) * previous.lastFiltered.y,
+  };
+
+  return {
+    lastRaw: { ...point },
+    lastFiltered: filtered,
+    lastTime: timestamp,
+    filteredSpeed,
+  };
+}
+
 function createFreehandShape(
   points: Point[],
   stroke: string,
   strokeWidth: number,
-  brushType: BrushType
+  brushType: BrushType,
+  settings: {
+    inputDevice: "mouse" | "pen" | "touch";
+    pressureSizeSensitivity: number;
+    pressureOpacitySensitivity: number;
+    tiltSensitivity: number;
+    strokeTaperStart: number;
+    strokeTaperEnd: number;
+    speedSizeSensitivity: number;
+  }
 ): CanvasShape {
   const xs = points.map((p) => p.x);
   const ys = points.map((p) => p.y);
@@ -378,8 +504,16 @@ function createFreehandShape(
     stroke,
     strokeWidth,
     brushType,
+    inputDevice: settings.inputDevice,
+    pressureSizeSensitivity: settings.pressureSizeSensitivity,
+    pressureOpacitySensitivity: settings.pressureOpacitySensitivity,
+    tiltSensitivity: settings.tiltSensitivity,
+    strokeTaperStart: settings.strokeTaperStart,
+    strokeTaperEnd: settings.strokeTaperEnd,
+    speedSizeSensitivity: settings.speedSizeSensitivity,
 
     points: points.map((point) => ({
+      ...point,
       x: (point.x - minX) / width,
       y: (point.y - minY) / height,
     })),
@@ -398,6 +532,15 @@ function escapeXml(value: string): string {
 function createSvgDocument(shapes: CanvasShape[]): string {
   const elements = shapes.map((shape) => {
     const rotation = shape.rotation ?? 0;
+    const layerAttributes =
+      ` opacity="${getLayerOpacity(shape) / 100}" style="mix-blend-mode:${getLayerBlendMode(shape)}"`;
+    const gradient = normalizeFillGradient(shape.fillGradient);
+    const gradientDefinition = gradient
+      ? createSvgGradientDefinition(shape.id, gradient)
+      : "";
+    const fillValue = gradient
+      ? `url(#${getShapeGradientId(shape.id)})`
+      : escapeXml(shape.fill);
 
     const transform = rotation
       ? ` transform="rotate(${rotation} ${shape.x + shape.width / 2} ${shape.y + shape.height / 2})"`
@@ -406,32 +549,66 @@ function createSvgDocument(shapes: CanvasShape[]): string {
     const common = `stroke="${escapeXml(shape.stroke)}" stroke-width="${shape.strokeWidth}"`;
 
     if (shape.type === "rect") {
-      return `<rect x="${shape.x}" y="${shape.y}" width="${shape.width}" height="${shape.height}" fill="${shape.fill}" ${common}${transform} />`;
+      return `<g${layerAttributes}><defs>${gradientDefinition}</defs><rect x="${shape.x}" y="${shape.y}" width="${shape.width}" height="${shape.height}" fill="${fillValue}" ${common}${transform} /></g>`;
     }
 
     if (shape.type === "ellipse") {
-      return `<ellipse cx="${shape.x + shape.width / 2}" cy="${shape.y + shape.height / 2}" rx="${shape.width / 2}" ry="${shape.height / 2}" fill="${shape.fill}" ${common}${transform} />`;
+      return `<g${layerAttributes}><defs>${gradientDefinition}</defs><ellipse cx="${shape.x + shape.width / 2}" cy="${shape.y + shape.height / 2}" rx="${shape.width / 2}" ry="${shape.height / 2}" fill="${fillValue}" ${common}${transform} /></g>`;
     }
 
     if (shape.type === "freehand") {
-      const points = (shape.points ?? [])
-        .map((point) => `${point.x * shape.width},${point.y * shape.height}`)
-        .join(" ");
-
       const brush = getBrushAppearance(shape.brushType);
+      const localPoints = (shape.points ?? []).map((point) => ({
+        ...point,
+        x: point.x * shape.width,
+        y: point.y * shape.height,
+      }));
 
-      const filter = brush.filter
-        ? ` filter="${brush.filter}"`
+      const segments = buildStrokeSegments(
+        localPoints,
+        shape.strokeWidth * brush.widthMultiplier,
+        brush.opacity,
+        {
+          pressureSizeSensitivity: shape.pressureSizeSensitivity ?? 0,
+          speedSizeSensitivity: shape.speedSizeSensitivity ?? 0,
+          pressureOpacitySensitivity: shape.pressureOpacitySensitivity ?? 0,
+          tiltSensitivity: shape.tiltSensitivity ?? 0,
+          taperStart: shape.strokeTaperStart ?? 0,
+          taperEnd: shape.strokeTaperEnd ?? 0,
+          calligraphy: shape.brushType === "calligraphy",
+        }
+      );
+
+      const filter = brush.filter ? ` filter="${brush.filter}"` : "";
+      const blend = brush.blendMode ? ` style="mix-blend-mode:${brush.blendMode}"` : "";
+      const lines = segments.map((segment) =>
+        `<line x1="${segment.x1}" y1="${segment.y1}" x2="${segment.x2}" y2="${segment.y2}" stroke="${escapeXml(shape.stroke)}" stroke-width="${segment.width}" stroke-opacity="${segment.opacity}" stroke-linecap="round" />`
+      ).join("\\n");
+
+      const dab = localPoints.length === 1
+        ? (() => {
+            const point = localPoints[0];
+            const metrics = getStrokeMetrics(
+              point,
+              shape.strokeWidth * brush.widthMultiplier,
+              brush.opacity,
+              {
+                pressureSizeSensitivity: shape.pressureSizeSensitivity ?? 0,
+                pressureOpacitySensitivity: shape.pressureOpacitySensitivity ?? 0,
+                speedSizeSensitivity: shape.speedSizeSensitivity ?? 0,
+                tiltSensitivity: shape.tiltSensitivity ?? 0,
+              }
+            );
+            return `<circle cx="${point.x}" cy="${point.y}" r="${metrics.width / 2}" fill="${escapeXml(shape.stroke)}" fill-opacity="${metrics.opacity}" />`;
+          })()
         : "";
 
-      const blend = brush.blendMode
-        ? ` style="mix-blend-mode:${brush.blendMode}"`
-        : "";
+      const marks = [dab, lines].filter(Boolean).join("\\n");
 
-      return `<polyline points="${points}" fill="none" stroke="${escapeXml(shape.stroke)}" stroke-width="${shape.strokeWidth * brush.widthMultiplier}" stroke-opacity="${brush.opacity}" stroke-linecap="round" stroke-linejoin="round"${filter}${blend} transform="translate(${shape.x} ${shape.y})${rotation ? ` rotate(${rotation} ${shape.width / 2} ${shape.height / 2})` : ""}" />`;
+      return `<g${layerAttributes}><g${filter}${blend} transform="translate(${shape.x} ${shape.y})${rotation ? ` rotate(${rotation} ${shape.width / 2} ${shape.height / 2})` : ""}">\\n${marks}\\n</g></g>`;
     }
 
-    return `<text x="${shape.x}" y="${shape.y + (shape.fontSize ?? 32)}" font-family="Arial, sans-serif" font-size="${shape.fontSize ?? 32}" fill="${shape.fill}" transform="${rotation ? `rotate(${rotation} ${shape.x + shape.width / 2} ${shape.y + shape.height / 2})` : ""}">${escapeXml(shape.text ?? "Text")}</text>`;
+    return `<g${layerAttributes}><defs>${gradientDefinition}</defs><text x="${shape.x}" y="${shape.y + (shape.fontSize ?? 32)}" font-family="Arial, sans-serif" font-size="${shape.fontSize ?? 32}" fill="${fillValue}" transform="${rotation ? `rotate(${rotation} ${shape.x + shape.width / 2} ${shape.y + shape.height / 2})` : ""}">${escapeXml(shape.text ?? "Text")}</text></g>`;
   }).join("\n");
 
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -542,10 +719,150 @@ function App() {
       // Keep the selected scale for the current session.
     }
   }, [uiScale]);
+  const [strokeSmoothing, setStrokeSmoothing] = useState<number>(() => {
+    try {
+      const saved = window.localStorage.getItem("katz-studio.strokeSmoothing");
+      const parsed = saved === null ? 35 : Number(saved);
+      return Number.isFinite(parsed)
+        ? Math.max(0, Math.min(100, parsed))
+        : 35;
+    } catch {
+      return 35;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        "katz-studio.strokeSmoothing",
+        String(strokeSmoothing)
+      );
+    } catch {
+      // Keep the setting for this session if storage is unavailable.
+    }
+  }, [strokeSmoothing]);
+
+  const [pressureSizeSensitivity, setPressureSizeSensitivity] =
+    useState<number>(() => {
+      try {
+        return Math.max(0, Math.min(100, Number(localStorage.getItem("katz-studio.pressureSize") ?? 70)));
+      } catch { return 70; }
+    });
+  const [pressureOpacitySensitivity, setPressureOpacitySensitivity] =
+    useState<number>(() => {
+      try {
+        return Math.max(0, Math.min(100, Number(localStorage.getItem("katz-studio.pressureOpacity") ?? 25)));
+      } catch { return 25; }
+    });
+  const [tiltSensitivity, setTiltSensitivity] =
+    useState<number>(() => {
+      try {
+        return Math.max(0, Math.min(100, Number(localStorage.getItem("katz-studio.tiltSensitivity") ?? 35)));
+      } catch { return 35; }
+    });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("katz-studio.pressureSize", String(pressureSizeSensitivity));
+      localStorage.setItem("katz-studio.pressureOpacity", String(pressureOpacitySensitivity));
+      localStorage.setItem("katz-studio.tiltSensitivity", String(tiltSensitivity));
+    } catch { /* Keep settings for this session. */ }
+  }, [pressureSizeSensitivity, pressureOpacitySensitivity, tiltSensitivity]);
+
+  const [strokeTaperStart, setStrokeTaperStart] = useState<number>(() => {
+    try {
+      const value = Number(localStorage.getItem("katz-studio.strokeTaperStart") ?? 0);
+      return Number.isFinite(value) ? Math.max(0, Math.min(49, value)) : 0;
+    } catch { return 0; }
+  });
+  const [strokeTaperEnd, setStrokeTaperEnd] = useState<number>(() => {
+    try {
+      const value = Number(localStorage.getItem("katz-studio.strokeTaperEnd") ?? 0);
+      return Number.isFinite(value) ? Math.max(0, Math.min(49, value)) : 0;
+    } catch { return 0; }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("katz-studio.strokeTaperStart", String(strokeTaperStart));
+      localStorage.setItem("katz-studio.strokeTaperEnd", String(strokeTaperEnd));
+    } catch { /* Keep settings for this session. */ }
+  }, [strokeTaperStart, strokeTaperEnd]);
+
+  const [speedSizeSensitivity, setSpeedSizeSensitivity] = useState<number>(() => {
+    try {
+      const value = Number(localStorage.getItem("katz-studio.speedSize") ?? 30);
+      return Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 30;
+    } catch { return 30; }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("katz-studio.speedSize", String(speedSizeSensitivity));
+    } catch { /* Keep setting for this session. */ }
+  }, [speedSizeSensitivity]);
+
+  const [customBrushPresets, setCustomBrushPresets] = useState<BrushPreset[]>(() => {
+    try {
+      return parseCustomBrushPresets(
+        localStorage.getItem("katz-studio.customBrushPresets")
+      );
+    } catch {
+      return [];
+    }
+  });
+  const [selectedBrushPresetId, setSelectedBrushPresetId] = useState("");
+  const [brushPresetName, setBrushPresetName] = useState("");
+  const [brushPresetTransferMessage, setBrushPresetTransferMessage] = useState("");
+  const brushPresetImportInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        "katz-studio.customBrushPresets",
+        JSON.stringify(customBrushPresets)
+      );
+    } catch {
+      // Custom presets remain available for this session.
+    }
+  }, [customBrushPresets]);
+
+  const [symmetryMirrorX, setSymmetryMirrorX] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("katz-studio.symmetryMirrorX") === "true";
+    } catch { return false; }
+  });
+  const [symmetryMirrorY, setSymmetryMirrorY] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("katz-studio.symmetryMirrorY") === "true";
+    } catch { return false; }
+  });
+  const [symmetryAxisX, setSymmetryAxisX] = useState<number>(() => {
+    try {
+      const value = Number(localStorage.getItem("katz-studio.symmetryAxisX") ?? CANVAS_WIDTH / 2);
+      return Number.isFinite(value) ? Math.max(0, Math.min(CANVAS_WIDTH, value)) : CANVAS_WIDTH / 2;
+    } catch { return CANVAS_WIDTH / 2; }
+  });
+  const [symmetryAxisY, setSymmetryAxisY] = useState<number>(() => {
+    try {
+      const value = Number(localStorage.getItem("katz-studio.symmetryAxisY") ?? CANVAS_HEIGHT / 2);
+      return Number.isFinite(value) ? Math.max(0, Math.min(CANVAS_HEIGHT, value)) : CANVAS_HEIGHT / 2;
+    } catch { return CANVAS_HEIGHT / 2; }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("katz-studio.symmetryMirrorX", String(symmetryMirrorX));
+      localStorage.setItem("katz-studio.symmetryMirrorY", String(symmetryMirrorY));
+      localStorage.setItem("katz-studio.symmetryAxisX", String(symmetryAxisX));
+      localStorage.setItem("katz-studio.symmetryAxisY", String(symmetryAxisY));
+    } catch { /* Keep symmetry settings for this session. */ }
+  }, [symmetryMirrorX, symmetryMirrorY, symmetryAxisX, symmetryAxisY]);
+
   const history = useEditorStore((state) => state.history);
   const historyIndex = useEditorStore((state) => state.historyIndex);
 
-  const shapes = history[historyIndex] ?? [];
+  const shapes = history[historyIndex] ?? EMPTY_SHAPES;
 
   const selectedIds = useEditorStore((state) => state.selectedIds);
   const activeTool = useEditorStore((state) => state.activeTool);
@@ -564,6 +881,14 @@ function App() {
   const setStrokeWidth = useEditorStore((state) => state.setStrokeWidth);
   const resetSettings = useEditorStore((state) => state.resetSettings);
 
+  const allBrushPresets = [...BUILT_IN_BRUSH_PRESETS, ...customBrushPresets];
+  const selectedBrushPreset = allBrushPresets.find(
+    (preset) => preset.id === selectedBrushPresetId
+  );
+  const selectedBrushPresetIsCustom = customBrushPresets.some(
+    (preset) => preset.id === selectedBrushPresetId
+  );
+
   const commitShapes = useEditorStore((state) => state.commitShapes);
   const patchShapes = useEditorStore((state) => state.patchShapes);
   const replaceDocument = useEditorStore((state) => state.replaceDocument);
@@ -578,6 +903,9 @@ function App() {
 
   const draftRef = useRef<CanvasShape | null>(null);
   const freehandRef = useRef<Point[] | null>(null);
+  const freehandRawRef = useRef<Point[]>([]);
+  const freehandFilterRef = useRef<FreehandFilterState | null>(null);
+  const freehandDeviceRef = useRef<"mouse" | "pen" | "touch">("mouse");
 
   const [previewShapes, setPreviewShapes] =
     useState<CanvasShape[] | null>(null);
@@ -587,6 +915,14 @@ function App() {
 
   const [freehandPoints, setFreehandPoints] =
     useState<Point[]>([]);
+
+  const [pointerTelemetry, setPointerTelemetry] = useState({
+    device: "mouse" as "mouse" | "pen" | "touch",
+    pressure: 1,
+    tiltX: 0,
+    tiltY: 0,
+    twist: 0,
+  });
 
   const [selectionGesture, setSelectionGesture] =
     useState<SelectionGesture | null>(null);
@@ -632,7 +968,32 @@ function App() {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
 
+  const [collapsedLayerGroups, setCollapsedLayerGroups] = useState<string[]>(() => {
+    try {
+      const saved = JSON.parse(
+        localStorage.getItem("katz-studio.collapsedLayerGroups") ?? "[]"
+      );
+      return Array.isArray(saved)
+        ? saved.filter((value): value is string => typeof value === "string")
+        : [];
+    } catch {
+      return [];
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        "katz-studio.collapsedLayerGroups",
+        JSON.stringify(collapsedLayerGroups)
+      );
+    } catch {
+      // Collapse state remains available for this session.
+    }
+  }, [collapsedLayerGroups]);
+
   const displayShapes = previewShapes ?? shapes;
+  const layerStackEntries = getLayerStackEntries(shapes);
 
   const selectedShapes = displayShapes.filter((shape) =>
     selectedIds.includes(shape.id)
@@ -642,6 +1003,28 @@ function App() {
     selectedIds.length === 1
       ? shapes.find((shape) => shape.id === selectedIds[0])
       : undefined;
+
+  const selectedGradientHandlePoints =
+    selectedShapes.length === 1
+      ? getGradientHandlePoints(selectedShapes[0])
+      : null;
+
+  const selectedLayerShapes = shapes.filter((shape) =>
+    selectedIds.includes(shape.id)
+  );
+  const primarySelectedLayer = selectedLayerShapes[0];
+  const selectedLayerOpacity = primarySelectedLayer
+    ? getLayerOpacity(primarySelectedLayer)
+    : 100;
+  const selectedLayerBlendMode = primarySelectedLayer
+    ? getLayerBlendMode(primarySelectedLayer)
+    : "normal";
+  const mixedLayerOpacity = selectedLayerShapes.some(
+    (shape) => getLayerOpacity(shape) !== selectedLayerOpacity
+  );
+  const mixedLayerBlendMode = selectedLayerShapes.some(
+    (shape) => getLayerBlendMode(shape) !== selectedLayerBlendMode
+  );
 
   const selectedFillColor =
     selectedShape?.fill?.startsWith("#") ? selectedShape.fill : fillColor;
@@ -667,13 +1050,6 @@ function App() {
     draftRef.current = next;
     setDraftShape(next);
   }
-
-  // Freehand editing naturally uses the stroke/brush color target.
-  useEffect(() => {
-    if (activeTool === "freehand") {
-      setColorTarget("stroke");
-    }
-  }, [activeTool]);
 
   useEffect(() => {
     function handleCanvasKeyUp(event: KeyboardEvent) {
@@ -724,9 +1100,8 @@ function App() {
   useEffect(() => {
     if (!ready) return;
 
-    setSaveStatus("Saving...");
-
     const timeout = window.setTimeout(() => {
+      setSaveStatus("Saving...");
       saveLocalDocument(shapes)
         .then(() => setSaveStatus("Saved locally"))
         .catch((error: unknown) => {
@@ -857,7 +1232,10 @@ function App() {
           (item) => item.shortcut.toLowerCase() === key
         );
 
-        if (tool) setActiveTool(tool.id);
+        if (tool) {
+          setActiveTool(tool.id);
+          if (tool.id === "freehand") setColorTarget("stroke");
+        }
 
         return;
       }
@@ -916,9 +1294,22 @@ function App() {
     }
   }
 
+  function applySelectedLayerAppearance(patch: LayerAppearancePatch) {
+    const editableIds = selectedIds.filter((id) => {
+      const shape = shapes.find((item) => item.id === id);
+      return shape && !shape.locked && shape.visible !== false;
+    });
+
+    if (editableIds.length === 0) return;
+
+    commitShapes(
+      applyLayerAppearance(shapes, editableIds, patch)
+    );
+  }
+
   function handleFillChange(color: string) {
     setFillColor(color);
-    applyPatch({ fill: color });
+    applyPatch({ fill: color, fillGradient: undefined });
   }
 
   function handleStrokeChange(color: string) {
@@ -933,6 +1324,167 @@ function App() {
 
     setStrokeWidth(width);
     applyPatch({ strokeWidth: width });
+  }
+
+  function getCurrentBrushPresetSettings(): BrushPresetSettings {
+    return {
+      brushType,
+      strokeWidth,
+      strokeColor,
+      strokeSmoothing,
+      pressureSizeSensitivity,
+      pressureOpacitySensitivity,
+      tiltSensitivity,
+      strokeTaperStart,
+      strokeTaperEnd,
+      speedSizeSensitivity,
+    };
+  }
+
+  function applyBrushPreset(preset: BrushPreset) {
+    setBrushType(preset.brushType);
+    setStrokeWidth(preset.strokeWidth);
+    setStrokeColor(preset.strokeColor);
+    setStrokeSmoothing(preset.strokeSmoothing);
+    setPressureSizeSensitivity(preset.pressureSizeSensitivity);
+    setPressureOpacitySensitivity(preset.pressureOpacitySensitivity);
+    setTiltSensitivity(preset.tiltSensitivity);
+    setStrokeTaperStart(preset.strokeTaperStart);
+    setStrokeTaperEnd(preset.strokeTaperEnd);
+    setSpeedSizeSensitivity(preset.speedSizeSensitivity);
+    setActiveTool("freehand");
+    setColorTarget("stroke");
+    setColorTarget("stroke");
+  }
+
+  function createCustomPresetId() {
+    return `custom-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
+  }
+
+  function saveCurrentBrushPreset() {
+    const name = brushPresetName.trim().slice(0, 48);
+    if (!name) return;
+
+    const preset: BrushPreset = {
+      id: createCustomPresetId(),
+      name,
+      ...getCurrentBrushPresetSettings(),
+    };
+
+    setCustomBrushPresets((current) => [...current, preset]);
+    setSelectedBrushPresetId(preset.id);
+    setBrushPresetName("");
+  }
+
+  function duplicateSelectedBrushPreset() {
+    const name = brushPresetName.trim().slice(0, 48);
+    if (!selectedBrushPreset || !name) return;
+
+    const duplicate: BrushPreset = {
+      ...selectedBrushPreset,
+      id: createCustomPresetId(),
+      name,
+    };
+
+    setCustomBrushPresets((current) => [...current, duplicate]);
+    setSelectedBrushPresetId(duplicate.id);
+    setBrushPresetName("");
+  }
+
+  function updateSelectedBrushPreset() {
+    if (!selectedBrushPresetIsCustom || !selectedBrushPreset) return;
+
+    const settings = getCurrentBrushPresetSettings();
+    setCustomBrushPresets((current) =>
+      current.map((preset) =>
+        preset.id === selectedBrushPreset.id
+          ? { ...preset, ...settings }
+          : preset
+      )
+    );
+  }
+
+  function renameSelectedBrushPreset() {
+    const name = brushPresetName.trim().slice(0, 48);
+    if (!selectedBrushPresetIsCustom || !selectedBrushPreset || !name) return;
+
+    setCustomBrushPresets((current) =>
+      current.map((preset) =>
+        preset.id === selectedBrushPreset.id
+          ? { ...preset, name }
+          : preset
+      )
+    );
+    setBrushPresetName("");
+  }
+
+  function deleteSelectedBrushPreset() {
+    if (!selectedBrushPresetIsCustom || !selectedBrushPreset) return;
+    if (!window.confirm(`Delete the brush preset "${selectedBrushPreset.name}"?`)) {
+      return;
+    }
+
+    setCustomBrushPresets((current) =>
+      current.filter((preset) => preset.id !== selectedBrushPreset.id)
+    );
+    setSelectedBrushPresetId("");
+    setBrushPresetName("");
+  }
+
+  function exportCustomBrushPresets() {
+    if (customBrushPresets.length === 0) return;
+
+    try {
+      const content = serializeBrushPresetFile(customBrushPresets);
+      const blob = new Blob([content], { type: "application/json" });
+      const url = window.URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+
+      anchor.href = url;
+      anchor.download = "katz-studio-brush-presets.katzbrushes";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+
+      window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+      setBrushPresetTransferMessage(
+        `Exported ${customBrushPresets.length} custom preset(s).`
+      );
+    } catch {
+      setBrushPresetTransferMessage("Could not export the brush presets.");
+    }
+  }
+
+  async function importCustomBrushPresets(file: File) {
+    try {
+      if (file.size > 1024 * 1024) {
+        throw new Error("Brush preset files must be smaller than 1 MB.");
+      }
+
+      const imported = parseBrushPresetFile(await file.text());
+      const result = mergeImportedBrushPresets(
+        customBrushPresets,
+        imported,
+        createCustomPresetId
+      );
+
+      if (result.added > 0) {
+        setCustomBrushPresets(result.presets);
+        setSelectedBrushPresetId(
+          result.presets[result.presets.length - 1].id
+        );
+      }
+
+      setBrushPresetTransferMessage(
+        `Imported ${result.added} preset(s). ${result.skipped} duplicate(s) skipped.`
+      );
+    } catch (error) {
+      setBrushPresetTransferMessage(
+        error instanceof Error
+          ? error.message
+          : "Could not import the brush presets."
+      );
+    }
   }
 
   // Start moving a selected object.
@@ -1188,6 +1740,59 @@ function App() {
     svgRef.current.setPointerCapture(event.pointerId);
   }
 
+  function startGradientHandle(
+    event: PointerEvent<SVGCircleElement>,
+    handle: GradientHandle
+  ) {
+    event.stopPropagation();
+    event.preventDefault();
+
+    if (
+      activeTool !== "select" ||
+      selectedIds.length !== 1 ||
+      !svgRef.current
+    ) return;
+
+    const shape = shapes.find((item) => item.id === selectedIds[0]);
+
+    if (
+      !shape ||
+      shape.type === "freehand" ||
+      !shape.fillGradient ||
+      shape.locked ||
+      shape.visible === false ||
+      !getGradientHandlePoints(shape)
+    ) return;
+
+    interactionRef.current = {
+      kind: "gradient",
+      handle,
+      shapeId: shape.id,
+      originalShapes: shapes,
+    };
+
+    updatePreview(shapes);
+    svgRef.current.setPointerCapture(event.pointerId);
+  }
+
+  function captureStylusPoint(
+    event: PointerStrokeInput,
+    point: Point
+  ): Point {
+    const sample = createStylusPoint(point, event);
+    freehandDeviceRef.current = sample.device;
+
+    setPointerTelemetry({
+      device: sample.device,
+      pressure: sample.point.pressure ?? 1,
+      tiltX: sample.point.tiltX ?? 0,
+      tiltY: sample.point.tiltY ?? 0,
+      twist: sample.point.twist ?? 0,
+    });
+
+    return sample.point;
+  }
+
   function handleCanvasPointerDown(
     event: PointerEvent<SVGSVGElement>
   ) {
@@ -1265,7 +1870,16 @@ function App() {
     }
 
     if (activeTool === "freehand") {
-      const points = [point];
+      const sample = captureStylusPoint(event, point);
+      const points = [sample];
+
+      freehandRawRef.current = [sample];
+      freehandFilterRef.current = {
+        lastRaw: { ...sample },
+        lastFiltered: { ...sample },
+        lastTime: event.timeStamp,
+        filteredSpeed: 0,
+      };
 
       freehandRef.current = points;
       setFreehandPoints(points);
@@ -1333,6 +1947,28 @@ function App() {
     const interaction = interactionRef.current;
 
     if (interaction) {
+      if (interaction.kind === "gradient") {
+        const originalShape = interaction.originalShapes.find(
+          (shape) => shape.id === interaction.shapeId
+        );
+
+        if (!originalShape) return;
+
+        const updatedShape = updateShapeGradientFromHandle(
+          originalShape,
+          interaction.handle,
+          point
+        );
+
+        updatePreview(
+          interaction.originalShapes.map((shape) =>
+            shape.id === interaction.shapeId ? updatedShape : shape
+          )
+        );
+
+        return;
+      }
+
       if (interaction.kind === "move") {
         const dx = point.x - interaction.start.x;
         const dy = point.y - interaction.start.y;
@@ -1435,6 +2071,7 @@ function App() {
               );
 
               return {
+                ...p,
                 x: Math.max(0, Math.min(1, p.x + (dx * weight) / width)),
                 y: Math.max(0, Math.min(1, p.y + (dy * weight) / height)),
               };
@@ -1474,22 +2111,76 @@ function App() {
       return;
     }
 
-    // Freehand drawing.
+    // Process every available stylus sample, not only the browser's
+    // potentially coalesced pointermove event.
     if (freehandRef.current) {
-      const points = freehandRef.current;
-      const last = points[points.length - 1];
+      const svg = svgRef.current;
+      if (!svg) return;
 
-      const distance = Math.hypot(
-        point.x - last.x,
-        point.y - last.y
-      );
+      const pointerSamples = getCoalescedPointerEvents(event.nativeEvent);
+      const rawPoints = freehandRawRef.current;
+      let nextPoints = freehandRef.current;
+      let changed = false;
 
-      if (distance < 1.5) return;
+      for (const pointerSample of pointerSamples) {
+        const rawSamplePoint = getSvgPoint(pointerSample, svg);
+        const samplePoint = snapToGrid
+          ? snapDocumentPoint(rawSamplePoint)
+          : rawSamplePoint;
+        const sample = captureStylusPoint(pointerSample, samplePoint);
 
-      const next = [...points, point];
+        const lastRaw = rawPoints[rawPoints.length - 1];
+        if (!lastRaw) continue;
 
-      freehandRef.current = next;
-      setFreehandPoints(next);
+        const distance = Math.hypot(
+          sample.x - lastRaw.x,
+          sample.y - lastRaw.y
+        );
+        const pressureChanged =
+          Math.abs((sample.pressure ?? 1) - (lastRaw.pressure ?? 1)) >= 0.025;
+        const tiltChanged =
+          Math.abs((sample.tiltX ?? 0) - (lastRaw.tiltX ?? 0)) >= 2 ||
+          Math.abs((sample.tiltY ?? 0) - (lastRaw.tiltY ?? 0)) >= 2;
+        const twistChanged =
+          Math.abs((sample.twist ?? 0) - (lastRaw.twist ?? 0)) >= 3;
+
+        if (
+          distance < 1.5 &&
+          !pressureChanged &&
+          !tiltChanged &&
+          !twistChanged
+        ) {
+          continue;
+        }
+
+        rawPoints.push(sample);
+
+        const previousFilter = freehandFilterRef.current;
+        if (!previousFilter) continue;
+
+        const nextFilter = filterFreehandPoint(
+          sample,
+          previousFilter,
+          strokeSmoothing,
+          pointerSample.timeStamp
+        );
+        freehandFilterRef.current = nextFilter;
+
+        const filteredSample: Point = {
+          ...nextFilter.lastFiltered,
+          pressure: sample.pressure,
+          tiltX: sample.tiltX,
+          tiltY: sample.tiltY,
+          twist: sample.twist,
+          speed: Math.max(0, Math.min(1, nextFilter.filteredSpeed / 900)),
+        };
+
+        nextPoints = [...nextPoints, filteredSample];
+        freehandRef.current = nextPoints;
+        changed = true;
+      }
+
+      if (changed) setFreehandPoints(nextPoints);
     }
   }
 
@@ -1590,23 +2281,42 @@ function App() {
       return;
     }
 
-    // Finish freehand brush stroke.
+    // Finish freehand brush stroke or single-point brush dab.
     if (freehandRef.current) {
       const points = freehandRef.current;
 
-      if (points.length >= 2) {
+      if (points.length >= 1) {
         const shape = createFreehandShape(
           points,
           strokeColor,
           strokeWidth,
-          brushType
+          brushType,
+          {
+            inputDevice: freehandDeviceRef.current,
+            pressureSizeSensitivity,
+            pressureOpacitySensitivity,
+            tiltSensitivity,
+            strokeTaperStart,
+            strokeTaperEnd,
+            speedSizeSensitivity,
+          }
         );
 
-        commitShapes([...shapes, shape]);
-        setSelectedIds([shape.id]);
+        const symmetryShapes = createSymmetricFreehandShapes(shape, {
+          mirrorX: symmetryMirrorX,
+          mirrorY: symmetryMirrorY,
+          axisX: symmetryAxisX,
+          axisY: symmetryAxisY,
+        });
+
+        commitShapes([...shapes, ...symmetryShapes]);
+        setSelectedIds(symmetryShapes.map(item => item.id));
       }
 
       freehandRef.current = null;
+      freehandRawRef.current = [];
+      freehandFilterRef.current = null;
+      freehandDeviceRef.current = "mouse";
       setFreehandPoints([]);
     }
   }
@@ -1621,6 +2331,9 @@ function App() {
 
     draftRef.current = null;
     freehandRef.current = null;
+    freehandRawRef.current = [];
+    freehandFilterRef.current = null;
+    freehandDeviceRef.current = "mouse";
 
     setPreviewShapes(null);
     setDraftShape(null);
@@ -1811,6 +2524,230 @@ function App() {
     commitShapes(next);
   }
 
+  function groupSelectedLayers() {
+    const ids = selectedIds.filter((id) =>
+      shapes.some((shape) => shape.id === id)
+    );
+
+    if (ids.length < 2) return;
+
+    const existingGroups = new Set(
+      shapes
+        .map((shape) => shape.layerGroupId)
+        .filter((id): id is string => Boolean(id))
+    );
+
+    const groupId =
+      `layer-group-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+    const groupName = `Group ${existingGroups.size + 1}`;
+
+    const next = createLayerGroup(shapes, ids, groupId, groupName);
+    if (next === shapes) return;
+
+    commitShapes(next);
+    setCollapsedLayerGroups((current) =>
+      current.filter((id) => id !== groupId)
+    );
+    setSelectedIds(ids);
+  }
+
+  function ungroupSelectedLayers() {
+    const groupIds = [
+      ...new Set(
+        shapes
+          .filter((shape) => selectedIds.includes(shape.id))
+          .map((shape) => shape.layerGroupId)
+          .filter((id): id is string => Boolean(id))
+      ),
+    ];
+
+    if (groupIds.length === 0) return;
+
+    commitShapes(ungroupLayerGroups(shapes, groupIds));
+    setCollapsedLayerGroups((current) =>
+      current.filter((id) => !groupIds.includes(id))
+    );
+  }
+
+  function toggleGroupVisibility(groupId: string) {
+    const members = shapes.filter(
+      (shape) => shape.layerGroupId === groupId
+    );
+    if (members.length === 0) return;
+
+    const allVisible = members.every(
+      (shape) => shape.visible !== false
+    );
+
+    commitShapes(
+      setLayerGroupVisibility(shapes, groupId, !allVisible)
+    );
+
+    if (allVisible) {
+      const memberIds = new Set(members.map((shape) => shape.id));
+      setSelectedIds(
+        selectedIds.filter((id) => !memberIds.has(id))
+      );
+    }
+  }
+
+  function toggleGroupLock(groupId: string) {
+    const members = shapes.filter(
+      (shape) => shape.layerGroupId === groupId
+    );
+    if (members.length === 0) return;
+
+    const allLocked = members.every((shape) => shape.locked === true);
+
+    commitShapes(
+      setLayerGroupLocked(shapes, groupId, !allLocked)
+    );
+  }
+
+  function toggleGroupCollapsed(groupId: string) {
+    setCollapsedLayerGroups((current) =>
+      current.includes(groupId)
+        ? current.filter((id) => id !== groupId)
+        : [...current, groupId]
+    );
+  }
+
+  function beginGroupRename(groupId: string, name: string) {
+    setRenamingId(groupId);
+    setRenameDraft(name);
+  }
+
+  function finishGroupRename(groupId: string) {
+    const name = renameDraft.trim() || "Group";
+    const memberIds = shapes
+      .filter((shape) => shape.layerGroupId === groupId)
+      .map((shape) => shape.id);
+
+    if (memberIds.length > 0) {
+      commitShapes(
+        shapes.map((shape) =>
+          shape.layerGroupId === groupId
+            ? { ...shape, layerGroupName: name }
+            : shape
+        )
+      );
+    }
+
+    setRenamingId(null);
+    setRenameDraft("");
+  }
+
+  function renderLayerRow(shape: CanvasShape, grouped = false) {
+    const Icon =
+      shape.type === "rect"
+        ? Square
+        : shape.type === "ellipse"
+          ? Circle
+          : shape.type === "freehand"
+            ? Pencil
+            : Type;
+
+    const layerIndex = shapes.findIndex(
+      (item) => item.id === shape.id
+    );
+
+    const visible = shape.visible !== false;
+    const locked = shape.locked === true;
+
+    const fallbackName =
+      shape.type === "text"
+        ? shape.text || "Text"
+        : shape.type === "freehand"
+          ? `Brush stroke ${layerIndex + 1}`
+          : `${shape.type === "rect" ? "Rectangle" : "Ellipse"} ${layerIndex + 1}`;
+
+    const layerName = shape.name || fallbackName;
+
+    return (
+      <div
+        className={`layer-row ${grouped ? "layer-child-row" : ""} ${selectedIds.includes(shape.id) ? "selected" : ""} ${!visible ? "layer-hidden" : ""} ${locked ? "layer-locked" : ""}`}
+        key={shape.id}
+      >
+        {renamingId === shape.id ? (
+          <input
+            className="layer-rename-input"
+            autoFocus
+            value={renameDraft}
+            onChange={(event) => setRenameDraft(event.currentTarget.value)}
+            onBlur={() => finishLayerRename(shape.id)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") finishLayerRename(shape.id);
+              if (event.key === "Escape") {
+                setRenamingId(null);
+                setRenameDraft("");
+              }
+            }}
+          />
+        ) : (
+          <button
+            className="layer-select"
+            onClick={(event) => {
+              if (event.shiftKey) {
+                setSelectedIds(
+                  selectedIds.includes(shape.id)
+                    ? selectedIds.filter((id) => id !== shape.id)
+                    : [...selectedIds, shape.id]
+                );
+              } else {
+                setSelectedIds([shape.id]);
+              }
+            }}
+            onDoubleClick={() => beginLayerRename(shape, fallbackName)}
+            title="Click to select. Double-click to rename."
+          >
+            <Icon size={15} />
+            <span>{layerName}</span>
+          </button>
+        )}
+
+        <div className="layer-actions">
+          <button
+            className="layer-action"
+            title={visible ? "Hide layer" : "Show layer"}
+            aria-label={visible ? "Hide layer" : "Show layer"}
+            onClick={() => toggleLayerVisibility(shape.id)}
+          >
+            {visible ? <Eye size={14} /> : <EyeOff size={14} />}
+          </button>
+
+          <button
+            className={`layer-action ${locked ? "layer-action-locked" : ""}`}
+            title={locked ? "Unlock layer" : "Lock layer"}
+            aria-label={locked ? "Unlock layer" : "Lock layer"}
+            onClick={() => toggleLayerLock(shape.id)}
+          >
+            {locked ? <Lock size={14} /> : <Unlock size={14} />}
+          </button>
+
+          <button
+            className="layer-action"
+            title="Move forward"
+            aria-label="Move layer forward"
+            disabled={layerIndex === shapes.length - 1}
+            onClick={() => moveLayer(shape.id, 1)}
+          >
+            <ChevronUp size={14} />
+          </button>
+
+          <button
+            className="layer-action"
+            title="Move backward"
+            aria-label="Move layer backward"
+            disabled={layerIndex === 0}
+            onClick={() => moveLayer(shape.id, -1)}
+          >
+            <ChevronDown size={14} />
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   function alignSelected(
     mode: "left" | "centerX" | "right" | "top" | "centerY" | "bottom"
@@ -2022,7 +2959,7 @@ function App() {
         <nav className="workspace-mode-switch" aria-label="Workspace mode">
           {([
             ["drawing", "Drawing"],
-            ["animating", "Animating"],
+            ["animating", "2D Animation"],
             ["video", "Video"],
           ] as const).map(([mode, label]) => (
             <button
@@ -2033,7 +2970,7 @@ function App() {
               onClick={() => setWorkspaceMode(mode)}
               title={
                 mode === "drawing" ? "Main SVG drawing workspace" :
-                mode === "animating" ? "GIF animation workspace" :
+                mode === "animating" ? "2D animation workspace" :
                 "Video editing workspace"
               }
             >
@@ -2045,7 +2982,7 @@ function App() {
         <div className="document-title">
           <span>Untitled design</span>
           <span className="document-format">
-            {workspaceMode === "drawing" ? "SVG" : workspaceMode === "animating" ? "GIF" : "VIDEO"}
+            {workspaceMode === "drawing" ? "SVG" : workspaceMode === "animating" ? "2D ANIMATION" : "VIDEO"}
           </span>
         </div>
 
@@ -2238,7 +3175,7 @@ function App() {
                 title={`${label} (${shortcut})`}
                 aria-label={label}
                 aria-pressed={activeTool === id}
-                onClick={() => setActiveTool(id)}
+                onClick={() => { setActiveTool(id); if (id === "freehand") setColorTarget("stroke"); }}
               >
                 <Icon size={20} />
               </button>
@@ -2264,6 +3201,35 @@ function App() {
 
           <div className="layer-list">
 
+            <div className="layer-group-toolbar">
+              <button
+                type="button"
+                className="layer-group-button"
+                disabled={selectedIds.filter((id) =>
+                  shapes.some((shape) => shape.id === id)
+                ).length < 2}
+                onClick={groupSelectedLayers}
+                title="Group selected layers"
+              >
+                <FolderPlus size={14} />
+                Group
+              </button>
+
+              <button
+                type="button"
+                className="layer-group-button"
+                disabled={!shapes.some(
+                  (shape) =>
+                    selectedIds.includes(shape.id) &&
+                    Boolean(shape.layerGroupId)
+                )}
+                onClick={ungroupSelectedLayers}
+                title="Ungroup selected layers"
+              >
+                Ungroup
+              </button>
+            </div>
+
             {shapes.length === 0 && (
               <div className="empty-layers">
                 Your canvas is empty.
@@ -2274,112 +3240,117 @@ function App() {
               </div>
             )}
 
-            {[...shapes].reverse().map((shape) => {
-              const Icon =
-                shape.type === "rect"
-                  ? Square
-                  : shape.type === "ellipse"
-                    ? Circle
-                    : shape.type === "freehand"
-                      ? Pencil
-                      : Type;
+            {layerStackEntries.map((entry) => {
+              if (entry.type === "shape") {
+                return renderLayerRow(entry.shape);
+              }
 
-              const layerIndex =
-                shapes.findIndex((item) => item.id === shape.id);
-
-              const visible = shape.visible !== false;
-              const locked = shape.locked === true;
-
-              const fallbackName =
-                shape.type === "text"
-                  ? shape.text || "Text"
-                  : shape.type === "freehand"
-                    ? `Brush stroke ${layerIndex + 1}`
-                    : `${shape.type === "rect" ? "Rectangle" : "Ellipse"} ${layerIndex + 1}`;
-
-              const layerName = shape.name || fallbackName;
+              const group = entry;
+              const collapsed = collapsedLayerGroups.includes(group.groupId);
+              const visible = group.members.every(
+                (shape) => shape.visible !== false
+              );
+              const locked = group.members.every(
+                (shape) => shape.locked === true
+              );
+              const selected = group.members.some(
+                (shape) => selectedIds.includes(shape.id)
+              );
 
               return (
-                <div
-                  className={`layer-row ${selectedIds.includes(shape.id) ? "selected" : ""} ${!visible ? "layer-hidden" : ""} ${locked ? "layer-locked" : ""}`}
-                  key={shape.id}
-                >
-                  {renamingId === shape.id ? (
-                    <input
-                      className="layer-rename-input"
-                      autoFocus
-                      value={renameDraft}
-                      onChange={(event) => setRenameDraft(event.currentTarget.value)}
-                      onBlur={() => finishLayerRename(shape.id)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") finishLayerRename(shape.id);
-                        if (event.key === "Escape") {
-                          setRenamingId(null);
-                          setRenameDraft("");
+                <div className="layer-group-container" key={group.groupId}>
+                  <div
+                    className={`layer-row layer-group-row ${selected ? "selected" : ""} ${!visible ? "layer-hidden" : ""} ${locked ? "layer-locked" : ""}`}
+                  >
+                    {renamingId === group.groupId ? (
+                      <input
+                        className="layer-rename-input"
+                        autoFocus
+                        value={renameDraft}
+                        onChange={(event) =>
+                          setRenameDraft(event.currentTarget.value)
                         }
-                      }}
-                    />
-                  ) : (
-                    <button
-                      className="layer-select"
-                      onClick={(event) => {
-                        if (event.shiftKey) {
-                          setSelectedIds(
-                            selectedIds.includes(shape.id)
-                              ? selectedIds.filter((id) => id !== shape.id)
-                              : [...selectedIds, shape.id]
+                        onBlur={() => finishGroupRename(group.groupId)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            finishGroupRename(group.groupId);
+                          }
+                          if (event.key === "Escape") {
+                            setRenamingId(null);
+                            setRenameDraft("");
+                          }
+                        }}
+                      />
+                    ) : (
+                      <button
+                        className="layer-select"
+                        onClick={(event) => {
+                          const ids = group.members.map((shape) => shape.id);
+                          const allSelected = ids.every((id) =>
+                            selectedIds.includes(id)
                           );
-                        } else {
-                          setSelectedIds([shape.id]);
+
+                          if (event.shiftKey && allSelected) {
+                            setSelectedIds(
+                              selectedIds.filter((id) => !ids.includes(id))
+                            );
+                          } else if (event.shiftKey) {
+                            setSelectedIds([...selectedIds, ...ids]);
+                          } else {
+                            setSelectedIds(ids);
+                          }
+                        }}
+                        onDoubleClick={() =>
+                          beginGroupRename(group.groupId, group.groupName)
                         }
-                      }}
-                      onDoubleClick={() => beginLayerRename(shape, fallbackName)}
-                      title="Click to select. Double-click to rename."
-                    >
-                      <Icon size={15} />
-                      <span>{layerName}</span>
-                    </button>
-                  )}
+                        title="Click to select the group. Double-click to rename."
+                      >
+                        {collapsed
+                          ? <Folder size={15} />
+                          : <FolderOpen size={15} />}
+                        <span>{group.groupName}</span>
+                        <small className="layer-group-count">
+                          {group.members.length}
+                        </small>
+                      </button>
+                    )}
 
-                  <div className="layer-actions">
-                    <button
-                      className="layer-action"
-                      title={visible ? "Hide layer" : "Show layer"}
-                      aria-label={visible ? "Hide layer" : "Show layer"}
-                      onClick={() => toggleLayerVisibility(shape.id)}
-                    >
-                      {visible ? <Eye size={14} /> : <EyeOff size={14} />}
-                    </button>
+                    <div className="layer-actions">
+                      <button
+                        className="layer-action"
+                        title={collapsed ? "Expand group" : "Collapse group"}
+                        aria-label={collapsed ? "Expand group" : "Collapse group"}
+                        aria-expanded={!collapsed}
+                        onClick={() => toggleGroupCollapsed(group.groupId)}
+                      >
+                        {collapsed
+                          ? <ChevronDown size={14} />
+                          : <ChevronUp size={14} />}
+                      </button>
 
-                    <button
-                      className={`layer-action ${locked ? "layer-action-locked" : ""}`}
-                      title={locked ? "Unlock layer" : "Lock layer"}
-                      aria-label={locked ? "Unlock layer" : "Lock layer"}
-                      onClick={() => toggleLayerLock(shape.id)}
-                    >
-                      {locked ? <Lock size={14} /> : <Unlock size={14} />}
-                    </button>
+                      <button
+                        className="layer-action"
+                        title={visible ? "Hide group" : "Show group"}
+                        aria-label={visible ? "Hide group" : "Show group"}
+                        onClick={() => toggleGroupVisibility(group.groupId)}
+                      >
+                        {visible ? <Eye size={14} /> : <EyeOff size={14} />}
+                      </button>
 
-                    <button
-                      className="layer-action"
-                      title="Move forward"
-                      aria-label="Move layer forward"
-                      disabled={layerIndex === shapes.length - 1}
-                      onClick={() => moveLayer(shape.id, 1)}
-                    >
-                      <ChevronUp size={14} />
-                    </button>
-
-                    <button
-                      className="layer-action"
-                      title="Move backward"
-                      aria-label="Move layer backward"
-                      disabled={layerIndex === 0}
-                      onClick={() => moveLayer(shape.id, -1)}
-                    >
-                      <ChevronDown size={14} />
-                    </button>
+                      <button
+                        className={`layer-action ${locked ? "layer-action-locked" : ""}`}
+                        title={locked ? "Unlock group" : "Lock group"}
+                        aria-label={locked ? "Unlock group" : "Lock group"}
+                        onClick={() => toggleGroupLock(group.groupId)}
+                      >
+                        {locked ? <Lock size={14} /> : <Unlock size={14} />}
+                      </button>
+                    </div>
                   </div>
+
+                  {!collapsed && group.members.map((member) =>
+                    renderLayerRow(member, true)
+                  )}
                 </div>
               );
             })}
@@ -2523,6 +3494,39 @@ function App() {
                   </>
                 )}
 
+                {(symmetryMirrorX || symmetryMirrorY) && (
+                  <g
+                    className="symmetry-guides"
+                    pointerEvents="none"
+                    opacity={0.8}
+                  >
+                    {symmetryMirrorX && (
+                      <line
+                        x1={symmetryAxisX}
+                        y1={0}
+                        x2={symmetryAxisX}
+                        y2={CANVAS_HEIGHT}
+                        stroke="#A78BFA"
+                        strokeWidth={1.5}
+                        strokeDasharray="8 5"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                    )}
+                    {symmetryMirrorY && (
+                      <line
+                        x1={0}
+                        y1={symmetryAxisY}
+                        x2={CANVAS_WIDTH}
+                        y2={symmetryAxisY}
+                        stroke="#38BDF8"
+                        strokeWidth={1.5}
+                        strokeDasharray="8 5"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                    )}
+                  </g>
+                )}
+
                 {/* EXISTING DOCUMENT OBJECTS */}
 
                 {displayShapes.map((shape) => {
@@ -2530,6 +3534,10 @@ function App() {
 
                   const rotation = shape.rotation ?? 0;
                   const brushAppearance = getBrushAppearance(shape.brushType);
+                  const fillGradient = normalizeFillGradient(shape.fillGradient);
+                  const shapeFill = fillGradient
+                    ? `url(#${getShapeGradientId(shape.id)})`
+                    : shape.fill;
 
                   const transform = rotation
                     ? `rotate(${rotation} ${shape.x + shape.width / 2} ${shape.y + shape.height / 2})`
@@ -2544,8 +3552,54 @@ function App() {
                       }
                       style={{
                         cursor: activeTool === "select" ? "move" : "inherit",
+                        opacity: getLayerOpacity(shape) / 100,
+                        mixBlendMode: getLayerBlendMode(shape),
                       }}
                     >
+
+                      {fillGradient && (
+                        <defs>
+                          {fillGradient.type === "linear" ? (() => {
+                            const coordinates = getLinearGradientCoordinates(
+                              fillGradient.angle
+                            );
+                            return (
+                              <linearGradient
+                                id={getShapeGradientId(shape.id)}
+                                gradientUnits="objectBoundingBox"
+                                x1={`${coordinates.x1 * 100}%`}
+                                y1={`${coordinates.y1 * 100}%`}
+                                x2={`${coordinates.x2 * 100}%`}
+                                y2={`${coordinates.y2 * 100}%`}
+                              >
+                                {fillGradient.stops.map((stop) => (
+                                  <stop
+                                    key={stop.id}
+                                    offset={`${stop.offset}%`}
+                                    stopColor={stop.color}
+                                  />
+                                ))}
+                              </linearGradient>
+                            );
+                          })() : (
+                            <radialGradient
+                              id={getShapeGradientId(shape.id)}
+                              gradientUnits="objectBoundingBox"
+                              cx={`${fillGradient.centerX}%`}
+                              cy={`${fillGradient.centerY}%`}
+                              r={`${fillGradient.radius}%`}
+                            >
+                              {fillGradient.stops.map((stop) => (
+                                <stop
+                                  key={stop.id}
+                                  offset={`${stop.offset}%`}
+                                  stopColor={stop.color}
+                                />
+                              ))}
+                            </radialGradient>
+                          )}
+                        </defs>
+                      )}
 
                       {shape.type === "rect" && (
                         <rect
@@ -2553,7 +3607,7 @@ function App() {
                           y={shape.y}
                           width={shape.width}
                           height={shape.height}
-                          fill={shape.fill}
+                          fill={shapeFill}
                           stroke={shape.stroke}
                           strokeWidth={shape.strokeWidth}
                           vectorEffect="non-scaling-stroke"
@@ -2566,7 +3620,7 @@ function App() {
                           cy={shape.y + shape.height / 2}
                           rx={shape.width / 2}
                           ry={shape.height / 2}
-                          fill={shape.fill}
+                          fill={shapeFill}
                           stroke={shape.stroke}
                           strokeWidth={shape.strokeWidth}
                           vectorEffect="non-scaling-stroke"
@@ -2579,34 +3633,81 @@ function App() {
                           y={shape.y + (shape.fontSize ?? 32)}
                           fontSize={shape.fontSize ?? 32}
                           fontFamily="Arial, sans-serif"
-                          fill={shape.fill}
+                          fill={shapeFill}
                         >
                           {shape.text}
                         </text>
                       )}
 
                       {shape.type === "freehand" && (
-                        <polyline
-                          points={(shape.points ?? [])
-                            .map((point) =>
-                              `${point.x * shape.width},${point.y * shape.height}`
-                            )
-                            .join(" ")}
+                        <g
                           transform={`translate(${shape.x} ${shape.y})`}
-                          fill="none"
-                          stroke={shape.stroke}
-                          strokeWidth={shape.strokeWidth * brushAppearance.widthMultiplier}
-                          opacity={brushAppearance.opacity}
                           filter={brushAppearance.filter}
                           style={
                             brushAppearance.blendMode
                               ? { mixBlendMode: brushAppearance.blendMode }
                               : undefined
                           }
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          vectorEffect="non-scaling-stroke"
-                        />
+                        >
+                          {shape.points?.length === 1 && (() => {
+                            const point = shape.points![0];
+                            const metrics = getStrokeMetrics(
+                              point,
+                              shape.strokeWidth * brushAppearance.widthMultiplier,
+                              brushAppearance.opacity,
+                              {
+                                pressureSizeSensitivity: shape.pressureSizeSensitivity ?? 0,
+                                pressureOpacitySensitivity: shape.pressureOpacitySensitivity ?? 0,
+                                speedSizeSensitivity: shape.speedSizeSensitivity ?? 0,
+                                tiltSensitivity: shape.tiltSensitivity ?? 0,
+                              }
+                            );
+
+                            return (
+                              <circle
+                                key={`${shape.id}-dab`}
+                                cx={point.x * shape.width}
+                                cy={point.y * shape.height}
+                                r={metrics.width / 2}
+                                fill={shape.stroke}
+                                opacity={metrics.opacity}
+                              />
+                            );
+                          })()}
+
+                          {buildStrokeSegments(
+                            (shape.points ?? []).map((point) => ({
+                              ...point,
+                              x: point.x * shape.width,
+                              y: point.y * shape.height,
+                            })),
+                            shape.strokeWidth * brushAppearance.widthMultiplier,
+                            brushAppearance.opacity,
+                            {
+                              pressureSizeSensitivity: shape.pressureSizeSensitivity ?? 0,
+          speedSizeSensitivity: shape.speedSizeSensitivity ?? 0,
+                              pressureOpacitySensitivity: shape.pressureOpacitySensitivity ?? 0,
+                              tiltSensitivity: shape.tiltSensitivity ?? 0,
+                              taperStart: shape.strokeTaperStart ?? 0,
+                              taperEnd: shape.strokeTaperEnd ?? 0,
+                              calligraphy: shape.brushType === "calligraphy",
+                            }
+                          ).map((segment, index) => (
+                            <line
+                              key={`${shape.id}-stroke-${index}`}
+                              x1={segment.x1}
+                              y1={segment.y1}
+                              x2={segment.x2}
+                              y2={segment.y2}
+                              fill="none"
+                              stroke={shape.stroke}
+                              strokeWidth={segment.width}
+                              strokeOpacity={segment.opacity}
+                              strokeLinecap="round"
+                              vectorEffect="non-scaling-stroke"
+                            />
+                          ))}
+                        </g>
                       )}
 
                     </g>
@@ -2646,25 +3747,93 @@ function App() {
                 {/* FREEHAND BRUSH PREVIEW */}
 
                 {freehandPoints.length > 0 && (
-                  <polyline
-                    points={freehandPoints
-                      .map((point) => `${point.x},${point.y}`)
-                      .join(" ")}
-                    fill="none"
-                    stroke={strokeColor}
-                    strokeWidth={strokeWidth * getBrushAppearance(brushType).widthMultiplier}
-                    opacity={getBrushAppearance(brushType).opacity}
+                  <g
+                    id="katz-freehand-live-preview"
                     filter={getBrushAppearance(brushType).filter}
                     style={
                       getBrushAppearance(brushType).blendMode
                         ? { mixBlendMode: getBrushAppearance(brushType).blendMode }
                         : undefined
                     }
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
+                    pointerEvents="none"
+                  >
+                    {freehandPoints.length === 1 && (() => {
+                      const point = freehandPoints[0];
+                      const brush = getBrushAppearance(brushType);
+                      const metrics = getStrokeMetrics(
+                        point,
+                        strokeWidth * brush.widthMultiplier,
+                        brush.opacity,
+                        {
+                          pressureSizeSensitivity,
+                          pressureOpacitySensitivity,
+                          speedSizeSensitivity,
+                          tiltSensitivity,
+                        }
+                      );
+
+                      return (
+                        <circle
+                          cx={point.x}
+                          cy={point.y}
+                          r={metrics.width / 2}
+                          fill={strokeColor}
+                          opacity={metrics.opacity}
+                        />
+                      );
+                    })()}
+
+                    {buildStrokeSegments(
+                      freehandPoints,
+                      strokeWidth * getBrushAppearance(brushType).widthMultiplier,
+                      getBrushAppearance(brushType).opacity,
+                      {
+                        pressureSizeSensitivity,
+                        pressureOpacitySensitivity,
+                        tiltSensitivity,
+                        speedSizeSensitivity,
+                        taperStart: strokeTaperStart,
+                        taperEnd: strokeTaperEnd,
+                        calligraphy: brushType === "calligraphy",
+                      }
+                    ).map((segment, index) => (
+                      <line
+                        key={`preview-stroke-${index}`}
+                        x1={segment.x1}
+                        y1={segment.y1}
+                        x2={segment.x2}
+                        y2={segment.y2}
+                        fill="none"
+                        stroke={strokeColor}
+                        strokeWidth={segment.width}
+                        strokeOpacity={segment.opacity}
+                        strokeLinecap="round"
+                      />
+                    ))}
+                  </g>
+                )}
+                {freehandPoints.length > 0 && symmetryMirrorX && (
+                  <use
+                    href="#katz-freehand-live-preview"
+                    transform={`translate(${2 * symmetryAxisX} 0) scale(-1 1)`}
                     pointerEvents="none"
                   />
                 )}
+                {freehandPoints.length > 0 && symmetryMirrorY && (
+                  <use
+                    href="#katz-freehand-live-preview"
+                    transform={`translate(0 ${2 * symmetryAxisY}) scale(1 -1)`}
+                    pointerEvents="none"
+                  />
+                )}
+                {freehandPoints.length > 0 && symmetryMirrorX && symmetryMirrorY && (
+                  <use
+                    href="#katz-freehand-live-preview"
+                    transform={`translate(${2 * symmetryAxisX} ${2 * symmetryAxisY}) scale(-1 -1)`}
+                    pointerEvents="none"
+                  />
+                )}
+
 
                 {/* MARQUEE AND LASSO PREVIEW */}
 
@@ -2767,6 +3936,80 @@ function App() {
                         />
                       );
                     })}
+
+                    {/* ON-CANVAS GRADIENT CONTROLS */}
+
+                    {selectedGradientHandlePoints?.type === "linear" && (
+                      <g className="gradient-canvas-handles">
+                        <line
+                          x1={selectedGradientHandlePoints.start.x}
+                          y1={selectedGradientHandlePoints.start.y}
+                          x2={selectedGradientHandlePoints.end.x}
+                          y2={selectedGradientHandlePoints.end.y}
+                          className="gradient-handle-line"
+                        />
+
+                        <circle
+                          className="gradient-handle"
+                          cx={selectedGradientHandlePoints.start.x}
+                          cy={selectedGradientHandlePoints.start.y}
+                          r="7"
+                          onPointerDown={(event) =>
+                            startGradientHandle(event, "linear-start")
+                          }
+                        >
+                          <title>Drag to change the gradient direction</title>
+                        </circle>
+
+                        <circle
+                          className="gradient-handle"
+                          cx={selectedGradientHandlePoints.end.x}
+                          cy={selectedGradientHandlePoints.end.y}
+                          r="7"
+                          onPointerDown={(event) =>
+                            startGradientHandle(event, "linear-end")
+                          }
+                        >
+                          <title>Drag to change the gradient direction</title>
+                        </circle>
+                      </g>
+                    )}
+
+                    {selectedGradientHandlePoints?.type === "radial" && (
+                      <g className="gradient-canvas-handles">
+                        <line
+                          x1={selectedGradientHandlePoints.center.x}
+                          y1={selectedGradientHandlePoints.center.y}
+                          x2={selectedGradientHandlePoints.radius.x}
+                          y2={selectedGradientHandlePoints.radius.y}
+                          className="gradient-handle-line"
+                        />
+
+                        <circle
+                          className="gradient-handle gradient-handle-center"
+                          cx={selectedGradientHandlePoints.center.x}
+                          cy={selectedGradientHandlePoints.center.y}
+                          r="7"
+                          onPointerDown={(event) =>
+                            startGradientHandle(event, "radial-center")
+                          }
+                        >
+                          <title>Drag to move the radial gradient center</title>
+                        </circle>
+
+                        <circle
+                          className="gradient-handle gradient-handle-radius"
+                          cx={selectedGradientHandlePoints.radius.x}
+                          cy={selectedGradientHandlePoints.radius.y}
+                          r="7"
+                          onPointerDown={(event) =>
+                            startGradientHandle(event, "radial-radius")
+                          }
+                        >
+                          <title>Drag to change the radial gradient radius</title>
+                        </circle>
+                      </g>
+                    )}
 
                     {/* ROTATION HANDLE */}
 
@@ -2914,6 +4157,76 @@ function App() {
               </div>
             )}
 
+            {selectedIds.length > 0 && (
+              <div className="inspector-section layer-appearance-controls">
+                <span className="section-heading">LAYER APPEARANCE</span>
+
+                <label className="property-field">
+                  <span>
+                    Layer opacity
+                    {mixedLayerOpacity ? " · mixed values" : ""}
+                  </span>
+                  <div className="brush-size-row">
+                    <input
+                      type="range"
+                      min="0"
+                      max="100"
+                      step="1"
+                      value={selectedLayerOpacity}
+                      onChange={(event) =>
+                        applySelectedLayerAppearance({
+                          opacity: Number(event.currentTarget.value),
+                        })
+                      }
+                      aria-label="Layer opacity"
+                    />
+                    <strong>{Math.round(selectedLayerOpacity)}%</strong>
+                  </div>
+                </label>
+
+                <label className="property-field">
+                  <span>
+                    Blend mode
+                    {mixedLayerBlendMode ? " · mixed values" : ""}
+                  </span>
+                  <select
+                    className="layer-blend-select"
+                    value={mixedLayerBlendMode
+                      ? "__mixed__"
+                      : selectedLayerBlendMode}
+                    onChange={(event) =>
+                      applySelectedLayerAppearance({
+                        blendMode: event.currentTarget.value as
+                          typeof LAYER_BLEND_MODES[number],
+                      })
+                    }
+                    aria-label="Layer blend mode"
+                  >
+                    {mixedLayerBlendMode && (
+                      <option value="__mixed__" disabled>
+                        Mixed blend modes
+                      </option>
+                    )}
+                    {LAYER_BLEND_MODES.map((mode) => (
+                      <option value={mode} key={mode}>
+                        {mode === "normal"
+                          ? "Normal"
+                          : mode.replaceAll("-", " ").replace(
+                              /\b\w/g,
+                              (letter) => letter.toUpperCase()
+                            )}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <p className="muted-copy">
+                  Changes apply to all selected, visible and unlocked layers.
+                  Use Normal to remove a blend effect.
+                </p>
+              </div>
+            )}
+
             {selectedIds.length > 1 && (
               <div className="inspector-section">
                 <span className="section-heading">SELECTION</span>
@@ -2971,6 +4284,18 @@ function App() {
               <ColorEditor
                 color={colorTarget === "fill" ? selectedFillColor : selectedStrokeColor}
                 onChange={colorTarget === "fill" ? handleFillChange : handleStrokeChange}
+              />
+
+              <GradientEditor
+                gradient={selectedLayerShapes[0]?.fillGradient}
+                baseColor={selectedFillColor}
+                disabled={
+                  selectedLayerShapes.length === 0 ||
+                  selectedLayerShapes.some((shape) => shape.type === "freehand")
+                }
+                onChange={(gradient) =>
+                  applyPatch({ fillGradient: gradient })
+                }
               />
 
               <label className="color-field">
@@ -3040,6 +4365,7 @@ function App() {
                         setBrushType(preset.id);
                         setActiveTool("freehand");
                         setColorTarget("stroke");
+                        setColorTarget("stroke");
                       }}
                     >
                       <span className={`brush-preview brush-preview-${preset.id}`} />
@@ -3047,6 +4373,142 @@ function App() {
                     </button>
                   ))}
                 </div>
+              </div>
+
+              <div className="brush-preset-manager">
+                <span className="palette-heading">Saved brush presets</span>
+
+                <div className="brush-preset-select-row">
+                  <select
+                    value={selectedBrushPresetId}
+                    onChange={(event) => setSelectedBrushPresetId(event.currentTarget.value)}
+                    aria-label="Choose a brush preset"
+                  >
+                    <option value="">Choose a preset…</option>
+                    <optgroup label="Built-in presets">
+                      {BUILT_IN_BRUSH_PRESETS.map((preset) => (
+                        <option key={preset.id} value={preset.id}>
+                          {preset.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                    {customBrushPresets.length > 0 && (
+                      <optgroup label="My presets">
+                        {customBrushPresets.map((preset) => (
+                          <option key={preset.id} value={preset.id}>
+                            {preset.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+
+                  <button
+                    type="button"
+                    className="brush-preset-button"
+                    disabled={!selectedBrushPreset}
+                    onClick={() => {
+                      if (selectedBrushPreset) applyBrushPreset(selectedBrushPreset);
+                    }}
+                  >
+                    Apply
+                  </button>
+                </div>
+
+                <div className="brush-preset-name-row">
+                  <input
+                    type="text"
+                    value={brushPresetName}
+                    maxLength={48}
+                    placeholder="Preset name"
+                    aria-label="Brush preset name"
+                    onChange={(event) => setBrushPresetName(event.currentTarget.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && brushPresetName.trim()) {
+                        event.preventDefault();
+                        saveCurrentBrushPreset();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="brush-preset-button"
+                    disabled={!brushPresetName.trim()}
+                    onClick={saveCurrentBrushPreset}
+                  >
+                    Save current
+                  </button>
+                </div>
+
+                <div className="brush-preset-actions">
+                  <button
+                    type="button"
+                    className="brush-preset-button"
+                    disabled={!selectedBrushPreset || !brushPresetName.trim()}
+                    onClick={duplicateSelectedBrushPreset}
+                  >
+                    Duplicate
+                  </button>
+                  <button
+                    type="button"
+                    className="brush-preset-button"
+                    disabled={!selectedBrushPresetIsCustom || !brushPresetName.trim()}
+                    onClick={renameSelectedBrushPreset}
+                  >
+                    Rename
+                  </button>
+                  <button
+                    type="button"
+                    className="brush-preset-button"
+                    disabled={!selectedBrushPresetIsCustom}
+                    onClick={updateSelectedBrushPreset}
+                  >
+                    Update
+                  </button>
+                  <button
+                    type="button"
+                    className="brush-preset-button danger"
+                    disabled={!selectedBrushPresetIsCustom}
+                    onClick={deleteSelectedBrushPreset}
+                  >
+                    Delete
+                  </button>
+                </div>
+
+                <div className="brush-preset-actions">
+                  <button
+                    type="button"
+                    className="brush-preset-button"
+                    disabled={customBrushPresets.length === 0}
+                    onClick={exportCustomBrushPresets}
+                  >
+                    Export library
+                  </button>
+                  <button
+                    type="button"
+                    className="brush-preset-button"
+                    onClick={() => brushPresetImportInputRef.current?.click()}
+                  >
+                    Import library
+                  </button>
+                  <input
+                    ref={brushPresetImportInputRef}
+                    type="file"
+                    accept=".katzbrushes,.json,application/json"
+                    aria-label="Import brush preset library"
+                    style={{ display: "none" }}
+                    onChange={(event) => {
+                      const file = event.currentTarget.files?.[0];
+                      event.currentTarget.value = "";
+                      if (file) void importCustomBrushPresets(file);
+                    }}
+                  />
+                </div>
+
+                <span className="muted-copy" role="status" aria-live="polite">
+                  {brushPresetTransferMessage ||
+                    "Built-in presets are read-only. Save or duplicate one to create your own."}
+                </span>
               </div>
 
               <div className="brush-controls">
@@ -3071,8 +4533,161 @@ function App() {
                   </div>
                 </label>
 
+                <label className="property-field">
+                  <span>Stroke stabilization</span>
+                  <div className="brush-size-row">
+                    <input
+                      type="range"
+                      min="0"
+                      max="100"
+                      step="5"
+                      value={strokeSmoothing}
+                      onChange={(event) =>
+                        setStrokeSmoothing(Number(event.currentTarget.value))
+                      }
+                    />
+                    <strong>{strokeSmoothing}%</strong>
+                  </div>
+                  <span className="muted-copy">
+                    0% is raw input. Higher values smooth hand movement while
+                    keeping faster strokes responsive.
+                  </span>
+                </label>
+
+                <label className="property-field">
+                  <span>Pen pressure · brush size</span>
+                  <div className="brush-size-row">
+                    <input type="range" min="0" max="100" step="5"
+                      value={pressureSizeSensitivity}
+                      onChange={event => setPressureSizeSensitivity(Number(event.currentTarget.value))}/>
+                    <strong>{pressureSizeSensitivity}%</strong>
+                  </div>
+                </label>
+
+                <label className="property-field">
+                  <span>Pen pressure · opacity</span>
+                  <div className="brush-size-row">
+                    <input type="range" min="0" max="100" step="5"
+                      value={pressureOpacitySensitivity}
+                      onChange={event => setPressureOpacitySensitivity(Number(event.currentTarget.value))}/>
+                    <strong>{pressureOpacitySensitivity}%</strong>
+                  </div>
+                </label>
+
+                <label className="property-field">
+                  <span>Pen tilt · brush width</span>
+                  <div className="brush-size-row">
+                    <input type="range" min="0" max="100" step="5"
+                      value={tiltSensitivity}
+                      onChange={event => setTiltSensitivity(Number(event.currentTarget.value))}/>
+                    <strong>{tiltSensitivity}%</strong>
+                  </div>
+                </label>
+
+                <label className="property-field">
+                  <span>Stroke taper · start</span>
+                  <div className="brush-size-row">
+                    <input type="range" min="0" max="49" step="1"
+                      value={strokeTaperStart}
+                      onChange={event => setStrokeTaperStart(Number(event.currentTarget.value))}/>
+                    <strong>{strokeTaperStart}%</strong>
+                  </div>
+                  <span className="muted-copy">
+                    Gradually narrows the beginning of each new stroke. 0% disables taper.
+                  </span>
+                </label>
+
+                <label className="property-field">
+                  <span>Stroke taper · end</span>
+                  <div className="brush-size-row">
+                    <input type="range" min="0" max="49" step="1"
+                      value={strokeTaperEnd}
+                      onChange={event => setStrokeTaperEnd(Number(event.currentTarget.value))}/>
+                    <strong>{strokeTaperEnd}%</strong>
+                  </div>
+                  <span className="muted-copy">
+                    Gradually narrows the end of each new stroke. 0% disables taper.
+                  </span>
+                </label>
+
+                <label className="property-field">
+                  <span>Drawing speed · brush width</span>
+                  <div className="brush-size-row">
+                    <input type="range" min="0" max="100" step="5"
+                      value={speedSizeSensitivity}
+                      onChange={event => setSpeedSizeSensitivity(Number(event.currentTarget.value))}/>
+                    <strong>{speedSizeSensitivity}%</strong>
+                  </div>
+                  <span className="muted-copy">
+                    Faster movements create thinner strokes. 0% disables speed dynamics.
+                  </span>
+                </label>
+
+                <div className="muted-copy" role="status" aria-live="polite">
+                  {pointerTelemetry.device === "pen"
+                    ? `Stylus detected · Pressure ${Math.round(pointerTelemetry.pressure * 100)}% · Tilt ${Math.round(pointerTelemetry.tiltX)}° / ${Math.round(pointerTelemetry.tiltY)}° · Rotation ${Math.round(pointerTelemetry.twist)}°`
+                    : pointerTelemetry.device === "touch"
+                      ? "Touch input detected · No stylus pressure or tilt data"
+                      : "Mouse input · Constant width. Use a compatible drawing pen for pressure and tilt."}
+                </div>
+
               </div>
 
+            </div>
+
+            <div className="inspector-section symmetry-controls">
+              <span className="section-heading">SYMMETRY DRAWING</span>
+
+              <label className="symmetry-toggle">
+                <input
+                  type="checkbox"
+                  checked={symmetryMirrorX}
+                  onChange={event => setSymmetryMirrorX(event.currentTarget.checked)}
+                />
+                <span>Mirror left ↔ right</span>
+              </label>
+
+              {symmetryMirrorX && (
+                <label className="property-field">
+                  <span>Vertical axis · {Math.round(symmetryAxisX)} px</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max={CANVAS_WIDTH}
+                    step="1"
+                    value={symmetryAxisX}
+                    onChange={event => setSymmetryAxisX(Number(event.currentTarget.value))}
+                  />
+                </label>
+              )}
+
+              <label className="symmetry-toggle">
+                <input
+                  type="checkbox"
+                  checked={symmetryMirrorY}
+                  onChange={event => setSymmetryMirrorY(event.currentTarget.checked)}
+                />
+                <span>Mirror top ↕ bottom</span>
+              </label>
+
+              {symmetryMirrorY && (
+                <label className="property-field">
+                  <span>Horizontal axis · {Math.round(symmetryAxisY)} px</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max={CANVAS_HEIGHT}
+                    step="1"
+                    value={symmetryAxisY}
+                    onChange={event => setSymmetryAxisY(Number(event.currentTarget.value))}
+                  />
+                </label>
+              )}
+
+              <p className="muted-copy">
+                New brush strokes are mirrored into separate editable layers.
+                Existing artwork is not changed.
+              </p>
             </div>
 
             {activeTool === "eraser" && (
@@ -3159,25 +4774,7 @@ function App() {
 
       </main>
 
-      {workspaceMode === "animating" && (
-        <main className="mode-workspace">
-          <section className="mode-workspace-card">
-            <span className="mode-workspace-tag">GIF WORKSPACE</span>
-            <div className="mode-workspace-symbol">GIF</div>
-            <h1>Animating</h1>
-            <p>Create frame-by-frame animations and turn your artwork into animated GIFs.</p>
-            <div className="mode-feature-list">
-              <span>Frame timeline</span>
-              <span>Frame duration controls</span>
-              <span>Onion-skin preview</span>
-              <span>Animated GIF export</span>
-            </div>
-            <p className="mode-workspace-note">
-              Animation editing tools are the next development step. Your Drawing workspace is preserved.
-            </p>
-          </section>
-        </main>
-      )}
+      {workspaceMode === "animating" && <AnimationStudio /> }
 
       {workspaceMode === "video" && (
         <main className="video-studio-viewport">

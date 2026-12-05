@@ -701,6 +701,40 @@
   fill: #8797ff;
 }
 
+.gradient-canvas-handles {
+  pointer-events: none;
+}
+
+.gradient-handle-line {
+  stroke: #f0abfc;
+  stroke-width: 2;
+  stroke-dasharray: 5 4;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
+.gradient-handle {
+  fill: #f0abfc;
+  stroke: #4c1d95;
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+  cursor: grab;
+  pointer-events: all;
+}
+
+.gradient-handle:hover {
+  fill: #ffffff;
+  stroke: #7c3aed;
+}
+
+.gradient-handle-center {
+  fill: #ffffff;
+}
+
+.gradient-handle-radius {
+  cursor: nwse-resize;
+}
+
 .danger-button {
   color: #f18c8c;
 }
@@ -2552,4 +2586,290 @@
   --app-brand-text: #ffffff;
   --app-selection-border: #bdbdbd;
   --app-selection-text: #ffffff;
+}
+
+
+/* Drawing symmetry controls */
+.symmetry-toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 32px;
+  cursor: pointer;
+  color: inherit;
+  font-size: 13px;
+}
+
+.symmetry-toggle input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex: 0 0 16px;
+  accent-color: #8B5CF6;
+}
+
+.symmetry-controls .property-field input[type="range"] {
+  width: 100%;
+}
+
+
+/* Saved brush presets */
+.brush-preset-manager {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin: 12px 0;
+  padding: 12px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 10px;
+}
+
+.brush-preset-select-row,
+.brush-preset-name-row,
+.brush-preset-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+}
+
+.brush-preset-manager select,
+.brush-preset-manager input {
+  box-sizing: border-box;
+  min-width: 0;
+  flex: 1 1 130px;
+  height: 34px;
+  padding: 6px 9px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  border-radius: 7px;
+  background: rgba(128, 128, 128, 0.09);
+  color: inherit;
+  font: inherit;
+}
+
+.brush-preset-manager select option,
+.brush-preset-manager select optgroup {
+  color: #20232b;
+  background: #ffffff;
+}
+
+.brush-preset-button {
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 7px;
+  background: rgba(128, 128, 128, 0.1);
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.brush-preset-button:hover:not(:disabled) {
+  background: rgba(128, 128, 128, 0.2);
+}
+
+.brush-preset-button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.brush-preset-button.danger {
+  border-color: rgba(239, 68, 68, 0.4);
+}
+
+
+/* Layer groups and folder controls */
+.layer-group-toolbar {
+  display: flex;
+  gap: 7px;
+  padding: 0 9px 9px;
+}
+
+.layer-group-button {
+  min-height: 29px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: 1;
+  padding: 5px 8px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  border-radius: 6px;
+  background: rgba(128, 128, 128, 0.1);
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.layer-group-button:hover:not(:disabled) {
+  background: rgba(128, 128, 128, 0.2);
+}
+
+.layer-group-button:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.layer-group-container {
+  min-width: 0;
+}
+
+.layer-group-row {
+  border-color: rgba(129, 140, 248, 0.2);
+  background: rgba(99, 102, 241, 0.055);
+}
+
+.layer-group-row .layer-select {
+  font-weight: 600;
+}
+
+.layer-group-row .layer-select svg {
+  color: #a5b4fc;
+}
+
+.layer-group-count {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: #929dbc;
+  font-size: 10px;
+  font-weight: 400;
+}
+
+.layer-child-row {
+  margin-left: 13px;
+  padding-left: 5px;
+  border-left: 2px solid rgba(129, 140, 248, 0.25);
+}
+
+.layer-child-row .layer-select {
+  padding-left: 5px;
+}
+
+.layer-child-row .layer-actions .layer-action {
+  width: 19px;
+}
+
+
+/* Gradient fill editor */
+.gradient-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin: 10px 0 14px;
+  padding: 11px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 9px;
+}
+
+.gradient-select {
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  border-radius: 6px;
+  background: rgba(128, 128, 128, 0.09);
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+}
+
+.gradient-select option {
+  color: #20232b;
+  background: #ffffff;
+}
+
+.gradient-stops-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.gradient-stop {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(70px, 1fr) 25px;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.gradient-stop-color {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.gradient-stop-color input[type="color"] {
+  width: 27px;
+  height: 27px;
+  flex-shrink: 0;
+  padding: 2px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.gradient-stop-color span {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 10px;
+  text-overflow: ellipsis;
+}
+
+.gradient-stop-position {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.gradient-stop-position input,
+.gradient-editor .property-field input[type="range"] {
+  width: 100%;
+  min-width: 0;
+}
+
+.gradient-stop-remove {
+  width: 24px;
+  height: 25px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.gradient-stop-remove:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.gradient-add-stop {
+  min-height: 29px;
+  border: 1px dashed rgba(148, 163, 184, 0.4);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.gradient-add-stop:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.gradient-editor input:disabled,
+.gradient-editor select:disabled {
+  opacity: 0.45;
 }

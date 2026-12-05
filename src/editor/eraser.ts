@@ -1,4 +1,5 @@
 import type { CanvasShape, Point } from "./types";
+import { getStrokeMetrics, interpolateStrokePoint } from "./stroke";
 
 export interface EraseResult {
   changed: boolean;
@@ -61,6 +62,7 @@ function rotatePoint(
   const dy = point.y - center.y;
 
   return {
+    ...point,
     x: center.x + dx * Math.cos(radians) - dy * Math.sin(radians),
     y: center.y + dx * Math.sin(radians) + dy * Math.cos(radians),
   };
@@ -95,6 +97,7 @@ function createFragment(
     height,
     rotation: 0,
     points: points.map((point) => ({
+      ...point,
       x: (point.x - minX) / width,
       y: (point.y - minY) / height,
     })),
@@ -115,10 +118,50 @@ export function eraseFreehandShape(
   if (
     shape.type !== "freehand" ||
     !shape.points ||
-    shape.points.length < 2 ||
+    shape.points.length === 0 ||
     trail.length === 0
   ) {
     return { changed: false, fragments: [shape] };
+  }
+
+  // A single-point freehand shape is a brush dab, not a path.
+  if (shape.points.length === 1) {
+    const point = shape.points[0];
+    const center = {
+      x: shape.x + shape.width / 2,
+      y: shape.y + shape.height / 2,
+    };
+    const absolute = {
+      ...point,
+      x: shape.x + point.x * shape.width,
+      y: shape.y + point.y * shape.height,
+    };
+    const rotated = rotatePoint(absolute, center, shape.rotation ?? 0);
+
+    const brushMultiplier =
+      shape.brushType === "marker" ? 2.2 :
+      shape.brushType === "highlighter" ? 4 :
+      shape.brushType === "airbrush" ? 3 :
+      shape.brushType === "calligraphy" ? 2.6 :
+      shape.brushType === "pencil" ? 0.7 : 1;
+
+    const metrics = getStrokeMetrics(
+      point,
+      shape.strokeWidth * brushMultiplier,
+      1,
+      {
+        pressureSizeSensitivity: shape.pressureSizeSensitivity ?? 0,
+        speedSizeSensitivity: shape.speedSizeSensitivity ?? 0,
+        tiltSensitivity: shape.tiltSensitivity ?? 0,
+      }
+    );
+
+    const eraseRadius = Math.max(0, radius) + metrics.width / 2;
+    const erased = distanceToTrail(rotated, trail) <= eraseRadius;
+
+    return erased
+      ? { changed: true, fragments: [] }
+      : { changed: false, fragments: [shape] };
   }
 
   const center = {
@@ -132,6 +175,7 @@ export function eraseFreehandShape(
   // Account for any rotation before erasing.
   const sourcePoints = shape.points.map((point) => {
     const absolute = {
+      ...point,
       x: shape.x + point.x * shape.width,
       y: shape.y + point.y * shape.height,
     };
@@ -152,22 +196,43 @@ export function eraseFreehandShape(
     for (let step = 1; step <= steps; step++) {
       const t = step / steps;
 
-      samples.push({
-        x: a.x + (b.x - a.x) * t,
-        y: a.y + (b.y - a.y) * t,
-      });
+      samples.push(interpolateStrokePoint(a, b, t));
     }
   }
 
-  const eraseRadius = Math.max(0, radius) + shape.strokeWidth / 2;
+  const brushMultiplier =
+    shape.brushType === "marker" ? 2.2 :
+    shape.brushType === "highlighter" ? 4 :
+    shape.brushType === "airbrush" ? 3 :
+    shape.brushType === "calligraphy" ? 2.6 :
+    shape.brushType === "pencil" ? 0.7 : 1;
 
   const fragments: Point[][] = [];
   let current: Point[] = [];
   let changed = false;
 
-  for (const point of samples) {
-    const erased =
-      distanceToTrail(point, trail) <= eraseRadius;
+  for (let sampleIndex = 0; sampleIndex < samples.length; sampleIndex++) {
+    const point = samples[sampleIndex];
+    const before = samples[Math.max(0, sampleIndex - 1)];
+    const after = samples[Math.min(samples.length - 1, sampleIndex + 1)];
+    const angle = Math.atan2(after.y - before.y, after.x - before.x);
+    const metrics = getStrokeMetrics(
+      point,
+      shape.strokeWidth * brushMultiplier,
+      1,
+      {
+        pressureSizeSensitivity: shape.pressureSizeSensitivity ?? 0,
+        tiltSensitivity: shape.tiltSensitivity ?? 0,
+        speedSizeSensitivity: shape.speedSizeSensitivity ?? 0,
+        calligraphy: shape.brushType === "calligraphy",
+        taperStart: shape.strokeTaperStart ?? 0,
+        taperEnd: shape.strokeTaperEnd ?? 0,
+      },
+      angle,
+      samples.length > 1 ? sampleIndex / (samples.length - 1) : 0.5
+    );
+    const eraseRadius = Math.max(0, radius) + metrics.width / 2;
+    const erased = distanceToTrail(point, trail) <= eraseRadius;
 
     if (erased) {
       changed = true;
