@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -19,25 +19,40 @@ jobs:
           - id: linux-x64
             os: ubuntu-24.04
             script: package:linux
+            electron_arch: x64
           - id: windows-x64
             os: windows-2025
             script: package:windows
+            electron_arch: x64
           - id: macos-intel-x64
             os: macos-26-intel
             script: package:mac
+            electron_arch: x64
           - id: macos-apple-silicon-arm64
             os: macos-26
             script: package:mac
+            electron_arch: arm64
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out source
         uses: actions/checkout@v6.0.3
 
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
+
+      - name: Verify release tag matches package version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          expected="v${version}"
+          if [[ "$GITHUB_REF_NAME" != "$expected" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package version $expected"
+            exit 1
+          fi
 
       - name: Use npm with package allowScripts support
         run: npm install --global npm@12.2.3
@@ -45,11 +60,57 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Download Steinberg VST3 SDK 3.8.1
+        shell: bash
+        run: |
+          git clone --depth 1 --recurse-submodules --shallow-submodules \
+            --branch v3.8.1_build_84 \
+            https://github.com/steinbergmedia/vst3sdk.git \
+            "$RUNNER_TEMP/vst3sdk"
+          expected_sha="3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96"
+          actual_sha="$(git -C "$RUNNER_TEMP/vst3sdk" rev-parse HEAD)"
+          if [[ "$actual_sha" != "$expected_sha" ]]; then
+            echo "::error::Unexpected VST3 SDK commit: $actual_sha"
+            exit 1
+          fi
+          echo "VST3_SDK_ROOT=$RUNNER_TEMP/vst3sdk" >> "$GITHUB_ENV"
+
+      - name: Verify macOS architecture
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          EXPECTED_ELECTRON_ARCH: ${{ matrix.electron_arch }}
+        run: |
+          case "$EXPECTED_ELECTRON_ARCH" in
+            x64) expected="x86_64" ;;
+            arm64) expected="arm64" ;;
+            *) echo "::error::Unsupported macOS architecture"; exit 1 ;;
+          esac
+          actual="$(uname -m)"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::Expected $expected runner, got $actual"
+            exit 1
+          fi
+          echo "KATZ_MAC_ARCH=$expected" >> "$GITHUB_ENV"
+
+      - name: Build native VST3 host
+        shell: bash
+        run: |
+          cmake_args=()
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            cmake_args+=("-DCMAKE_OSX_ARCHITECTURES=$KATZ_MAC_ARCH")
+          fi
+          cmake -S native/vst3-host -B native/vst3-host/build \
+            -DVST3_SDK_ROOT="$VST3_SDK_ROOT" \
+            -DCMAKE_BUILD_TYPE=Release "${cmake_args[@]}"
+          cmake --build native/vst3-host/build --config Release \
+            --target katz-vst3-server --parallel 2
+
       - name: Build desktop package
-        run: npm run ${{ matrix.script }}
+        run: npm run ${{ matrix.script }} -- --${{ matrix.electron_arch }}
 
       - name: Upload installers
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: katz-studio-${{ matrix.id }}
           path: |
@@ -68,63 +129,24 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Check out release notes
+        uses: actions/checkout@v6.0.3
+
       - name: Download platform installers
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
 
       - name: Create draft release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ github.ref_name }}
           name: KatZ Studio ${{ github.ref_name }}
-          generate_release_notes: false
+          generate_release_notes: true
           draft: true
           files: release-assets/*
           fail_on_unmatched_files: true
-          body: |
-            ## What's New in KatZ Studio 0.3.0
-
-            KatZ Studio 0.3.0 adds a dedicated 2D animation workspace and expands
-            the drawing, brush, layer, and gradient toolsets.
-
-            ### 2D Animation Studio
-            - Editable vector, text, and image layers
-            - Keyframed position, size, rotation, and opacity
-            - Linear, ease-in, ease-out, ease-in-out, and hold interpolation
-            - Bezier motion paths, orient-to-path, and onion-skin preview
-            - Export to GIF, animated WebP, APNG, H.264 MP4, PNG sequence ZIP,
-              and Lottie JSON
-
-            ### Drawing and brushes
-            - Pressure-, tilt-, and speed-aware brush dynamics for supported pen input
-            - Brush stabilization, stroke tapering, and calligraphy support
-            - Left-right and top-bottom symmetry drawing
-            - Custom brush presets with library import and export
-
-            ### Layers and gradients
-            - Layer groups with visibility and locking controls
-            - Per-layer opacity and blend modes
-            - Linear and radial gradients with editable color stops
-            - On-canvas gradient handles, including rotated-object support
-
-            ### Video and audio editing
-            - Multitrack timeline, clip splitting, trimming, and ripple editing
-            - Timeline snapping, track locking, and undo/redo
-            - Paired audio/video edge snapping and dedicated audio lane
-
-            ### Desktop downloads
-            - Windows x64: installer and portable executable
-            - Linux x64: AppImage
-            - macOS Intel: x64 DMG
-            - macOS Apple Silicon: ARM64 DMG
-
-            **These desktop builds are not code-signed or notarized.**
-            Windows may display a SmartScreen warning. macOS may require the
-            user to approve the app in Privacy & Security.
-
-            Review `THIRD_PARTY_NOTICES.md` and accompanying licence files
-            for bundled FFmpeg, FFprobe, and other third-party components.
+          body_path: RELEASE_NOTES_0.4.0.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

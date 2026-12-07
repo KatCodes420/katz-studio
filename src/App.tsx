@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import type { PointerEvent, WheelEvent } from "react";
 
 import {
@@ -59,8 +59,9 @@ import { BUILT_IN_BRUSH_PRESETS, parseCustomBrushPresets, parseBrushPresetFile, 
 
 import ColorEditor from "./components/ColorEditor";
 import GradientEditor from "./components/GradientEditor";
-import VideoStudio from "./components/VideoStudio";
-import AnimationStudio from "./components/AnimationStudio";
+const VideoStudio = lazy(() => import("./components/VideoStudio"));
+const MusicStudio = lazy(() => import("./components/MusicStudio"));
+const AnimationStudio = lazy(() => import("./components/AnimationStudio"));
 import { exportDocumentImage } from "./editor/export";
 import type { ExportFormat } from "./editor/export";
 
@@ -643,12 +644,12 @@ function downloadSvg(shapes: CanvasShape[]) {
 
 function App() {
   const legacyStoragePrefix = ["kite", "canvas"].join("");
-  const [workspaceMode, setWorkspaceMode] = useState<"drawing" | "animating" | "video">(() => {
+  const [workspaceMode, setWorkspaceMode] = useState<"drawing" | "animating" | "video" | "music">(() => {
     try {
       const saved =
         window.localStorage.getItem("katz-studio.workspaceMode") ??
         window.localStorage.getItem(`${legacyStoragePrefix}.workspaceMode`);
-      return saved === "animating" || saved === "video" ? saved : "drawing";
+      return saved === "animating" || saved === "video" || saved === "music" ? saved : "drawing";
     } catch { return "drawing"; }
   });
 
@@ -2961,6 +2962,7 @@ function App() {
             ["drawing", "Drawing"],
             ["animating", "2D Animation"],
             ["video", "Video"],
+            ["music", "Music"],
           ] as const).map(([mode, label]) => (
             <button
               key={mode}
@@ -2971,7 +2973,8 @@ function App() {
               title={
                 mode === "drawing" ? "Main SVG drawing workspace" :
                 mode === "animating" ? "2D animation workspace" :
-                "Video editing workspace"
+                mode === "video" ? "Video editing workspace" :
+                "Music production workspace"
               }
             >
               {label}
@@ -2980,9 +2983,9 @@ function App() {
         </nav>
 
         <div className="document-title">
-          <span>Untitled design</span>
+          <span>{workspaceMode === "music" ? "Untitled music project" : "Untitled design"}</span>
           <span className="document-format">
-            {workspaceMode === "drawing" ? "SVG" : workspaceMode === "animating" ? "2D ANIMATION" : "VIDEO"}
+            {workspaceMode === "drawing" ? "SVG" : workspaceMode === "animating" ? "2D ANIMATION" : workspaceMode === "video" ? "VIDEO" : "MUSIC"}
           </span>
         </div>
 
@@ -4774,12 +4777,24 @@ function App() {
 
       </main>
 
-      {workspaceMode === "animating" && <AnimationStudio /> }
+      {workspaceMode === "animating" && (
+        <Suspense fallback={<div style={{ padding: 24 }}>Loading Animation Studio...</div>}>
+          <AnimationStudio />
+        </Suspense>
+      )}
 
       {workspaceMode === "video" && (
         <main className="video-studio-viewport">
-          <VideoStudio />
+          <Suspense fallback={<div style={{ padding: 24 }}>Loading Video Studio...</div>}>
+            <VideoStudio />
+          </Suspense>
         </main>
+      )}
+
+      {workspaceMode === "music" && (
+        <Suspense fallback={<div style={{ padding: 24 }}>Loading Music Studio...</div>}>
+          <MusicStudio />
+        </Suspense>
       )}
 
     </div>

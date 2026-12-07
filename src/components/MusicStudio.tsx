@@ -1,0 +1,3068 @@
+import {useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent} from "react";
+import { AudioLines, Circle, Minus, Play, Plus, RotateCcw, Square, Volume2, Undo2, Redo2 } from "lucide-react";
+import "./MusicStudio.css";
+import { Vst3Panel, type Vst3SavedState } from "./Vst3Panel";
+import { createWavBlob, downloadAudio, encodeFlac } from "../music/export";
+import {
+  MUSIC_BARS,
+  MUSIC_STEPS as STEPS,
+  MUSIC_TRACKS as TRACKS,
+  clampMusicBpm,
+  clampMusicMasterVolume,
+  clampMusicSwing,
+  cloneMusicBar,
+  createDefaultMusicPattern,
+  createEmptyMusicPattern,
+  getMusicNoteFrequency,
+  MUSIC_BUILT_IN_PRESETS,
+  getMusicAutomationValue,
+  getMusicNotesForStep,
+  getMusicStepDuration,
+  getMusicStepTime,
+  getMusicTapBpm,
+  getMusicTracksForStep,
+  parseMusicProject,
+  toggleMusicBar,
+  toggleMusicNote,
+  moveMusicNote,
+  quantizeMusicNote,
+  toggleMusicStep,
+  updateMusicNote,
+  type MusicNote,
+  type MusicAutomationPoint,
+  type MusicAutomationTarget,
+  type MusicDrumSampleSettings,
+  type MusicMixer,
+  type MusicMixerTrack,
+  type MusicProject as Project,
+  type MusicTrack as Track,
+} from "../music/model";
+
+const STORAGE_KEY = "katz-studio.music-project.v1";
+const RECOVERY_KEY = "katz-studio.music-project.recovery.v1";
+const SESSION_KEY = "katz-studio.music-project.session.v1";
+function loadProject(): Project {
+  try {
+    return parseMusicProject(window.localStorage.getItem(STORAGE_KEY));
+  } catch {
+    return parseMusicProject(null);
+  }
+}
+
+function parseSavedVst3States(value: unknown): Vst3SavedState[] {
+  const entries = value == null ? [] : Array.isArray(value) ? value : [value];
+  if (entries.length > 16) return [];
+
+  const states: Vst3SavedState[] = [];
+  let total = 0;
+
+  for (const item of entries) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+    const state = item as Record<string, unknown>;
+    const valid = (v: unknown): v is string =>
+      typeof v === "string" && v.length > 0 && v.length <= 90000000 &&
+      (v === "-" || (v.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(v)));
+
+    if (state.version !== 1 || typeof state.classId !== "string" ||
+        !state.classId || !valid(state.component) || !valid(state.controller) ||
+        states.some(saved => saved.classId === state.classId)) return [];
+
+    total += state.component.length + state.controller.length;
+    if (total > 90000000) return [];
+
+    states.push({
+      version: 1,
+      classId: state.classId,
+      component: state.component,
+      controller: state.controller,
+    });
+  }
+  return states;
+}
+
+function loadVst3ProjectStates(): Vst3SavedState[] {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
+    const record = parsed as Record<string, unknown>;
+    return parseSavedVst3States(record.vst3States ?? record.vst3);
+  } catch {
+    return [];
+  }
+}
+
+function makeNoise(context: BaseAudioContext): AudioBuffer {
+  const length = Math.floor(context.sampleRate * 0.5);
+  const buffer = context.createBuffer(1, length, context.sampleRate);
+  const samples = buffer.getChannelData(0);
+  for (let i = 0; i < length; i += 1) samples[i] = Math.random() * 2 - 1;
+  return buffer;
+}
+
+type MixerNodes = {
+  channels: Record<MusicMixerTrack, {
+    gain: GainNode;
+    pan: StereoPannerNode;
+    delaySend: GainNode;
+    reverbSend: GainNode;
+  }>;
+  delay: DelayNode;
+  delayFeedback: GainNode;
+  delayWet: GainNode;
+  reverb: ConvolverNode;
+  reverbWet: GainNode;
+  eqLow: BiquadFilterNode;
+  eqMid: BiquadFilterNode;
+  eqHigh: BiquadFilterNode;
+  compressor: DynamicsCompressorNode;
+  vst3Input: GainNode;
+  vst3Output: GainNode;
+  vst3Worklet: AudioWorkletNode | null;
+  vst3WorkletPromise: Promise<void> | null;
+  vst3Enabled: boolean;
+  vst3Instrument: boolean;
+  master: GainNode;
+};
+
+const MIXER_TRACKS: MusicMixerTrack[] = ["kick", "snare", "hat", "melody"];
+
+const AUTOMATION_TARGETS: {
+  value: MusicAutomationTarget;
+  label: string;
+  min: number;
+  max: number;
+}[] = [
+  { value: "masterVolume", label: "Master Volume", min: 0, max: 1 },
+  { value: "kickVolume", label: "Kick Volume", min: 0, max: 1 },
+  { value: "snareVolume", label: "Snare Volume", min: 0, max: 1 },
+  { value: "hatVolume", label: "Closed Hat Volume", min: 0, max: 1 },
+  { value: "melodyVolume", label: "Melody Volume", min: 0, max: 1 },
+  { value: "kickPan", label: "Kick Pan", min: -1, max: 1 },
+  { value: "snarePan", label: "Snare Pan", min: -1, max: 1 },
+  { value: "hatPan", label: "Closed Hat Pan", min: -1, max: 1 },
+  { value: "melodyPan", label: "Melody Pan", min: -1, max: 1 },
+  { value: "filterCutoff", label: "Synth Filter Cutoff", min: 100, max: 12000 },
+];
+
+type MusicStarterTemplate = {
+  id: string;
+  name: string;
+  bpm: number;
+  kick: number[];
+  snare: number[];
+  hat: number[];
+  notes: MusicNote[];
+  waveform: Project["instrument"]["waveform"];
+  filterCutoff: number;
+};
+
+const MUSIC_STARTER_TEMPLATES: MusicStarterTemplate[] = [
+  {
+    id: "hip-hop", name: "Hip-Hop", bpm: 92,
+    kick: [0, 7, 10], snare: [4, 12],
+    hat: [0, 2, 4, 6, 8, 10, 12, 14],
+    notes: [
+      { pitch: 60, start: 0, length: 3, velocity: 92 },
+      { pitch: 67, start: 8, length: 2, velocity: 78 },
+      { pitch: 70, start: 11, length: 1, velocity: 84 },
+      { pitch: 67, start: 14, length: 2, velocity: 76 },
+    ],
+    waveform: "triangle", filterCutoff: 4200,
+  },
+  {
+    id: "trap", name: "Trap", bpm: 140,
+    kick: [0, 6, 10, 14], snare: [4, 12],
+    hat: [0, 2, 3, 4, 6, 7, 8, 10, 11, 12, 14, 15],
+    notes: [
+      { pitch: 60, start: 0, length: 1, velocity: 100 },
+      { pitch: 63, start: 6, length: 1, velocity: 84 },
+      { pitch: 67, start: 10, length: 1, velocity: 92 },
+      { pitch: 70, start: 14, length: 2, velocity: 86 },
+    ],
+    waveform: "square", filterCutoff: 1600,
+  },
+  {
+    id: "house", name: "House", bpm: 124,
+    kick: [0, 4, 8, 12], snare: [4, 12],
+    hat: [2, 6, 10, 14],
+    notes: [
+      { pitch: 67, start: 0, length: 2, velocity: 82 },
+      { pitch: 72, start: 4, length: 2, velocity: 88 },
+      { pitch: 74, start: 8, length: 2, velocity: 82 },
+      { pitch: 72, start: 12, length: 2, velocity: 88 },
+    ],
+    waveform: "sawtooth", filterCutoff: 3800,
+  },
+  {
+    id: "techno", name: "Techno", bpm: 132,
+    kick: [0, 4, 8, 12], snare: [4, 12],
+    hat: [0, 2, 4, 6, 8, 10, 12, 14],
+    notes: [
+      { pitch: 60, start: 0, length: 4, velocity: 96 },
+      { pitch: 60, start: 8, length: 4, velocity: 86 },
+    ],
+    waveform: "sawtooth", filterCutoff: 2500,
+  },
+  {
+    id: "blank", name: "Blank", bpm: 110,
+    kick: [], snare: [], hat: [], notes: [],
+    waveform: "triangle", filterCutoff: 5200,
+  },
+];
+
+function createStarterPattern(template: MusicStarterTemplate): Project["pattern"] {
+  return {
+    kick: Array.from({ length: STEPS }, (_, step) => template.kick.includes(step)),
+    snare: Array.from({ length: STEPS }, (_, step) => template.snare.includes(step)),
+    hat: Array.from({ length: STEPS }, (_, step) => template.hat.includes(step)),
+  };
+}
+
+function createReverbImpulse(context: BaseAudioContext): AudioBuffer {
+  const length = Math.floor(context.sampleRate * 1.8);
+  const buffer = context.createBuffer(2, length, context.sampleRate);
+  for (let channel = 0; channel < 2; channel++) {
+    const data = buffer.getChannelData(channel);
+    for (let i = 0; i < length; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / length, 2.5);
+    }
+  }
+  return buffer;
+}
+
+function createMixerNodes(context: BaseAudioContext): MixerNodes {
+  const master = context.createGain();
+
+  const eqLow = context.createBiquadFilter();
+  eqLow.type = "lowshelf";
+  eqLow.frequency.setValueAtTime(120, context.currentTime);
+
+  const eqMid = context.createBiquadFilter();
+  eqMid.type = "peaking";
+  eqMid.frequency.setValueAtTime(1000, context.currentTime);
+  eqMid.Q.setValueAtTime(0.9, context.currentTime);
+
+  const eqHigh = context.createBiquadFilter();
+  eqHigh.type = "highshelf";
+  eqHigh.frequency.setValueAtTime(8000, context.currentTime);
+
+  const compressor = context.createDynamicsCompressor();
+  compressor.knee.setValueAtTime(24, context.currentTime);
+
+  const vst3Input = context.createGain();
+  const vst3Output = context.createGain();
+
+  master.connect(eqLow);
+  eqLow.connect(eqMid);
+  eqMid.connect(eqHigh);
+  eqHigh.connect(compressor);
+  compressor.connect(vst3Input);
+  vst3Input.connect(vst3Output);
+  vst3Output.connect(context.destination);
+
+  const delay = context.createDelay(1.5);
+  const delayFeedback = context.createGain();
+  const delayWet = context.createGain();
+  delay.connect(delayFeedback);
+  delayFeedback.connect(delay);
+  delay.connect(delayWet);
+  delayWet.connect(master);
+
+  const reverb = context.createConvolver();
+  const reverbWet = context.createGain();
+  reverb.buffer = createReverbImpulse(context);
+  reverb.connect(reverbWet);
+  reverbWet.connect(master);
+
+  const channel = () => {
+    const gain = context.createGain();
+    const pan = context.createStereoPanner();
+    const delaySend = context.createGain();
+    const reverbSend = context.createGain();
+
+    gain.connect(pan);
+    pan.connect(master);
+
+    pan.connect(delaySend);
+    delaySend.connect(delay);
+
+    pan.connect(reverbSend);
+    reverbSend.connect(reverb);
+
+    return { gain, pan, delaySend, reverbSend };
+  };
+
+  return {
+    channels: { kick: channel(), snare: channel(), hat: channel(), melody: channel() },
+    delay, delayFeedback, delayWet, reverb, reverbWet,
+    eqLow, eqMid, eqHigh, compressor,
+    vst3Input, vst3Output, vst3Worklet: null,
+    vst3WorkletPromise: null, vst3Enabled: false,
+    vst3Instrument: false, master,
+  };
+}
+
+async function connectVst3Processor(context: AudioContext, nodes: MixerNodes) {
+  if (nodes.vst3Worklet) return;
+
+  const bridge = window.katzVst3;
+  if (!bridge) return;
+
+  const status = await bridge.getStatus();
+  if (!status.loaded) return;
+  nodes.vst3Instrument = status.instrument;
+  if (!status.audioReady) {
+    throw new Error("The loaded VST3 plugin has no active audio processor.");
+  }
+  if (context.sampleRate !== 48000) {
+    throw new Error("VST3 audio processing currently requires a 48 kHz audio device.");
+  }
+  if (!context.audioWorklet) {
+    throw new Error("This audio environment does not support AudioWorklet.");
+  }
+
+  nodes.vst3Enabled = true;
+
+  if (!nodes.vst3WorkletPromise) {
+    nodes.vst3WorkletPromise = (async () => {
+      const workletUrl = new URL("vst3-audio-processor.js", window.location.href);
+      await context.audioWorklet.addModule(workletUrl.href);
+
+      const latestStatus = await bridge.getStatus();
+      if (!nodes.vst3Enabled || !latestStatus.loaded || !latestStatus.audioReady) return;
+      nodes.vst3Instrument = latestStatus.instrument;
+
+      const worklet = new AudioWorkletNode(context, "katz-vst3-processor", {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+        channelCount: 2,
+        channelCountMode: "explicit",
+      });
+
+      worklet.port.onmessage = ({ data }: MessageEvent<{
+        type: string;
+        id: number;
+        left: ArrayBuffer;
+        right: ArrayBuffer;
+        events?: Array<{
+          sampleOffset: number;
+          type: "noteOn" | "noteOff";
+          channel: number;
+          pitch: number;
+          velocity: number;
+        }>;
+      }>) => {
+        if (data?.type !== "process") return;
+
+        const sendBack = (left: ArrayBuffer, right: ArrayBuffer) => {
+          try {
+            worklet.port.postMessage(
+              { type: "processed", id: data.id, left, right },
+              [left, right],
+            );
+          } catch {
+            // The worklet may have closed while a block was processing.
+          }
+        };
+
+        const audioBridge = window.katzVst3;
+        if (!audioBridge) {
+          sendBack(data.left, data.right);
+          return;
+        }
+
+        void audioBridge.processAudioBlock(data.left, data.right, data.events ?? [])
+          .then(result => {
+            if (!result.ok || !result.left || !result.right) {
+              throw new Error(result.error || "VST3 audio processing failed.");
+            }
+            sendBack(result.left, result.right);
+          })
+          .catch(() => sendBack(data.left, data.right));
+      };
+
+      if (!nodes.vst3Enabled) {
+        worklet.port.close();
+        worklet.disconnect();
+        return;
+      }
+
+      nodes.vst3Input.disconnect();
+      nodes.vst3Input.connect(worklet);
+      worklet.connect(nodes.vst3Output);
+      nodes.vst3Worklet = worklet;
+    })();
+  }
+
+  const pending = nodes.vst3WorkletPromise;
+  try {
+    await pending;
+  } finally {
+    if (nodes.vst3WorkletPromise === pending) {
+      nodes.vst3WorkletPromise = null;
+    }
+  }
+}
+
+function disconnectVst3Processor(nodes: MixerNodes) {
+  nodes.vst3Enabled = false;
+  nodes.vst3Instrument = false;
+                    const worklet = nodes.vst3Worklet;
+  if (!worklet) return;
+
+  nodes.vst3Worklet = null;
+  worklet.port.onmessage = null;
+  worklet.port.close();
+  worklet.disconnect();
+
+  nodes.vst3Input.disconnect();
+  nodes.vst3Input.connect(nodes.vst3Output);
+}
+
+function applyMasterVolumeSettings(nodes: MixerNodes, volume: number) {
+  const now = nodes.master.context.currentTime;
+  nodes.master.gain.setTargetAtTime(clampMusicMasterVolume(volume), now, 0.015);
+}
+
+function applyMixerSettings(nodes: MixerNodes, mixer: MusicMixer) {
+  const hasSolo = MIXER_TRACKS.some((track) => mixer[track].solo);
+  for (const track of MIXER_TRACKS) {
+    const settings = mixer[track];
+    const node = nodes.channels[track];
+    const now = node.gain.context.currentTime;
+    const audible = !settings.muted && (!hasSolo || settings.solo);
+    node.gain.gain.setTargetAtTime(audible ? settings.volume : 0, now, 0.015);
+    node.pan.pan.setTargetAtTime(settings.pan, now, 0.015);
+    node.delaySend.gain.setTargetAtTime(settings.delaySend, now, 0.015);
+    node.reverbSend.gain.setTargetAtTime(settings.reverbSend, now, 0.015);
+  }
+}
+
+function applyEffectsSettings(nodes: MixerNodes, effects: Project["effects"]) {
+  const now = nodes.delay.context.currentTime;
+  nodes.delay.delayTime.setTargetAtTime(effects.delayTime, now, 0.02);
+  nodes.delayFeedback.gain.setTargetAtTime(effects.delayFeedback, now, 0.02);
+  nodes.delayWet.gain.setTargetAtTime(effects.delayMix, now, 0.02);
+  nodes.reverbWet.gain.setTargetAtTime(effects.reverbMix, now, 0.02);
+
+  nodes.eqLow.gain.setTargetAtTime(effects.eqLow, now, 0.025);
+  nodes.eqMid.gain.setTargetAtTime(effects.eqMid, now, 0.025);
+  nodes.eqHigh.gain.setTargetAtTime(effects.eqHigh, now, 0.025);
+
+  const compressor = nodes.compressor;
+  compressor.threshold.setTargetAtTime(effects.compressorThreshold, now, 0.025);
+  compressor.ratio.setTargetAtTime(
+    effects.compressorEnabled ? effects.compressorRatio : 1,
+    now,
+    0.025,
+  );
+  compressor.attack.setTargetAtTime(effects.compressorAttack, now, 0.025);
+  compressor.release.setTargetAtTime(effects.compressorRelease, now, 0.025);
+}
+
+function applyMusicAutomation(
+  nodes: MixerNodes,
+  lanes: Project["automation"],
+  mixer: MusicMixer,
+  masterVolume: number,
+  instrument: Project["instrument"],
+  time: number,
+  step: number,
+): number {
+  const master = getMusicAutomationValue(lanes, "masterVolume", step, masterVolume);
+  nodes.master.gain.setTargetAtTime(master, time, 0.01);
+
+  const hasSolo = MIXER_TRACKS.some((track) => mixer[track].solo);
+  for (const track of MIXER_TRACKS) {
+    const settings = mixer[track];
+    const channel = nodes.channels[track];
+    const volume = getMusicAutomationValue(
+      lanes, `${track}Volume` as MusicAutomationTarget, step, settings.volume
+    );
+    const pan = getMusicAutomationValue(
+      lanes, `${track}Pan` as MusicAutomationTarget, step, settings.pan
+    );
+
+    const audible = !settings.muted && (!hasSolo || settings.solo);
+    channel.gain.gain.setTargetAtTime(audible ? volume : 0, time, 0.01);
+    channel.pan.pan.setTargetAtTime(pan, time, 0.01);
+  }
+
+  return getMusicAutomationValue(lanes, "filterCutoff", step, instrument.filterCutoff);
+}
+
+function kick(context: BaseAudioContext, time: number, output: AudioNode) {
+  const oscillator = context.createOscillator();
+  const gain = context.createGain();
+  oscillator.type = "sine";
+  oscillator.frequency.setValueAtTime(150, time);
+  oscillator.frequency.exponentialRampToValueAtTime(45, time + 0.15);
+  gain.gain.setValueAtTime(0.0001, time);
+  gain.gain.exponentialRampToValueAtTime(0.85, time + 0.005);
+  gain.gain.exponentialRampToValueAtTime(0.0001, time + 0.28);
+  oscillator.connect(gain);
+  gain.connect(output);
+  oscillator.start(time);
+  oscillator.stop(time + 0.3);
+}
+
+function noiseHit(context: BaseAudioContext, noise: AudioBuffer, time: number, kind: "snare" | "hat", output: AudioNode) {
+  const source = context.createBufferSource();
+  const filter = context.createBiquadFilter();
+  const gain = context.createGain();
+  source.buffer = noise;
+  filter.type = "highpass";
+  filter.frequency.setValueAtTime(kind === "snare" ? 950 : 7200, time);
+  gain.gain.setValueAtTime(0.0001, time);
+  gain.gain.exponentialRampToValueAtTime(kind === "snare" ? 0.32 : 0.13, time + 0.002);
+  gain.gain.exponentialRampToValueAtTime(0.0001, time + (kind === "snare" ? 0.17 : 0.055));
+  source.connect(filter);
+  filter.connect(gain);
+  gain.connect(output);
+  source.start(time);
+  source.stop(time + (kind === "snare" ? 0.19 : 0.06));
+
+  if (kind === "snare") {
+    const body = context.createOscillator();
+    const bodyGain = context.createGain();
+    body.type = "triangle";
+    body.frequency.setValueAtTime(185, time);
+    bodyGain.gain.setValueAtTime(0.0001, time);
+    bodyGain.gain.exponentialRampToValueAtTime(0.16, time + 0.002);
+    bodyGain.gain.exponentialRampToValueAtTime(0.0001, time + 0.1);
+    body.connect(bodyGain);
+    bodyGain.connect(output);
+    body.start(time);
+    body.stop(time + 0.12);
+  }
+}
+
+function dataUrlToArrayBuffer(dataUrl: string): ArrayBuffer {
+  const binary = atob(dataUrl.slice(dataUrl.indexOf(",") + 1));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes.buffer;
+}
+
+type DecodedDrumSamples = Record<Track, AudioBuffer | null>;
+
+async function decodeDrumSamples(
+  context: BaseAudioContext,
+  samples: Project["drumSamples"],
+): Promise<DecodedDrumSamples> {
+  const decoded: DecodedDrumSamples = { kick: null, snare: null, hat: null };
+  for (const track of TRACKS) {
+    const data = samples[track.id];
+    if (!data) continue;
+    try {
+      decoded[track.id] = await context.decodeAudioData(dataUrlToArrayBuffer(data));
+    } catch {
+      decoded[track.id] = null;
+    }
+  }
+  return decoded;
+}
+
+function playHit(
+  context: BaseAudioContext,
+  noise: AudioBuffer,
+  track: Track,
+  time: number,
+  output: AudioNode,
+  sample: AudioBuffer | null = null,
+  settings: MusicDrumSampleSettings = { start: 0, end: 1, volume: 1, slices: 1 },
+  step = 0,
+) {
+  if (sample) {
+    const source = context.createBufferSource();
+    const gain = context.createGain();
+    const offset = Math.min(sample.duration, sample.duration * settings.start);
+    const end = Math.min(sample.duration, Math.max(offset + 0.001, sample.duration * settings.end));
+    source.buffer = sample;
+    gain.gain.setValueAtTime(settings.volume, time);
+    source.connect(gain);
+    gain.connect(output);
+    const sliceCount = Math.max(1, Math.min(16, Math.round(settings.slices)));
+    const sliceIndex = ((step % sliceCount) + sliceCount) % sliceCount;
+    const sliceDuration = (end - offset) / sliceCount;
+    const sliceStart = offset + sliceDuration * sliceIndex;
+    const sliceEnd = sliceIndex === sliceCount - 1
+      ? end : Math.min(end, sliceStart + sliceDuration);
+    source.start(time, sliceStart, Math.max(0.001, sliceEnd - sliceStart));
+    return;
+  }
+  if (track === "kick") kick(context, time, output);
+  else noiseHit(context, noise, time, track, output);
+}
+
+function playMetronomeClick(
+  context: BaseAudioContext,
+  time: number,
+  accent: boolean,
+  output: AudioNode,
+) {
+  const oscillator = context.createOscillator();
+  const gain = context.createGain();
+  oscillator.type = "sine";
+  oscillator.frequency.setValueAtTime(accent ? 1760 : 1320, time);
+  gain.gain.setValueAtTime(0.0001, time);
+  gain.gain.exponentialRampToValueAtTime(accent ? 0.14 : 0.085, time + 0.001);
+  gain.gain.exponentialRampToValueAtTime(0.0001, time + 0.035);
+  oscillator.connect(gain);
+  gain.connect(output);
+  oscillator.start(time);
+  oscillator.stop(time + 0.04);
+}
+
+function playMelodyNote(
+  context: BaseAudioContext,
+  note: MusicNote,
+  time: number,
+  noteDuration: number,
+  output: AudioNode,
+  instrument: Project["instrument"],
+) {
+  const oscillator = context.createOscillator();
+  const oscillators: OscillatorNode[] = [oscillator];
+  const filter = context.createBiquadFilter();
+  const gain = context.createGain();
+  const duration = Math.max(0.06, noteDuration);
+  const frequency = getMusicNoteFrequency(note.pitch);
+  const amplitude = Math.max(0.0001, (note.velocity / 127) * 0.22);
+
+  oscillator.type = instrument.waveform;
+  oscillator.frequency.setValueAtTime(frequency, time);
+
+  if (instrument.layerWaveform !== "off" && instrument.layerMix > 0) {
+    const layer = context.createOscillator();
+    const layerGain = context.createGain();
+    layer.type = instrument.layerWaveform;
+    layer.frequency.setValueAtTime(
+      frequency * Math.pow(2, instrument.layerDetune / 1200),
+      time,
+    );
+    layerGain.gain.setValueAtTime(instrument.layerMix, time);
+    layer.connect(layerGain);
+    layerGain.connect(filter);
+    oscillators.push(layer);
+  }
+
+  filter.type = "lowpass";
+  filter.frequency.setValueAtTime(instrument.filterCutoff, time);
+  filter.Q.setValueAtTime(instrument.resonance, time);
+
+  const attackTime = Math.min(instrument.attack, duration * 0.35);
+  const decayTime = Math.min(instrument.decay, duration * 0.35);
+  const sustainLevel = Math.max(0.0001, amplitude * instrument.sustain);
+  const releaseEnd = time + duration + instrument.release;
+
+  gain.gain.setValueAtTime(0.0001, time);
+  gain.gain.linearRampToValueAtTime(amplitude, time + attackTime);
+  gain.gain.linearRampToValueAtTime(
+    sustainLevel,
+    time + attackTime + decayTime,
+  );
+  gain.gain.setValueAtTime(sustainLevel, time + duration);
+  gain.gain.exponentialRampToValueAtTime(0.0001, releaseEnd);
+
+  oscillator.connect(filter);
+  filter.connect(gain);
+  gain.connect(output);
+
+  oscillators.forEach((source) => {
+    source.start(time);
+    source.stop(releaseEnd + 0.04);
+  });
+}
+
+
+type MusicRenderOptions = {
+  sampleRate?: number;
+  stemTrack?: MusicMixerTrack;
+  barIndex?: number;
+};
+
+async function renderMusicProject(
+  project: Project,
+  options: MusicRenderOptions = {},
+): Promise<AudioBuffer> {
+  const sampleRate = options.sampleRate ?? 44100;
+  const renderBarCount = options.barIndex === undefined ? MUSIC_BARS : 1;
+  const stepDuration = getMusicStepDuration(project.bpm);
+  const songDuration = renderBarCount * STEPS * stepDuration + stepDuration * clampMusicSwing(project.swing) / 300;
+  const context = new OfflineAudioContext(
+    2, Math.ceil((songDuration + 6) * sampleRate), sampleRate
+  );
+  const noise = makeNoise(context);
+  const nodes = createMixerNodes(context);
+  const decodedSamples = await decodeDrumSamples(context, project.drumSamples);
+  const renderMixer: MusicMixer = options.stemTrack
+    ? Object.fromEntries(MIXER_TRACKS.map((track) => [
+        track,
+        { ...project.mixer[track], solo: track === options.stemTrack },
+      ])) as MusicMixer
+    : project.mixer;
+
+  applyMixerSettings(nodes, renderMixer);
+  applyMasterVolumeSettings(nodes, project.masterVolume);
+  applyEffectsSettings(nodes, project.effects);
+
+  for (let outputBar = 0; outputBar < renderBarCount; outputBar++) {
+    const bar = options.barIndex ?? outputBar;
+    if (options.barIndex === undefined && !project.arrangement[bar]) continue;
+
+    for (let step = 0; step < STEPS; step++) {
+      const barStartTime = outputBar * STEPS * stepDuration;
+      const time = getMusicStepTime(barStartTime, step, project.bpm, project.swing);
+      const filterCutoff = applyMusicAutomation(
+        nodes, project.automation, renderMixer, project.masterVolume,
+        project.instrument, time, bar * STEPS + step
+      );
+
+      const clip = project.bars[bar] ?? {
+        pattern: project.pattern, notes: project.notes,
+        startStep: 0, endStep: STEPS,
+      };
+      const isClipStep = step >= clip.startStep && step < clip.endStep;
+      for (const track of isClipStep ? getMusicTracksForStep(clip.pattern, step) : []) {
+        playHit(context, noise, track, time, nodes.channels[track].gain, decodedSamples[track], project.drumSampleSettings[track], step);
+      }
+
+      for (const note of isClipStep ? getMusicNotesForStep(clip.notes, step) : []) {
+        const noteEnd = getMusicStepTime(
+          barStartTime, Math.min(clip.endStep, step + note.length), project.bpm, project.swing
+        );
+        playMelodyNote(
+          context, note, time, noteEnd - time,
+          nodes.channels.melody.gain,
+          { ...project.instrument, filterCutoff }
+        );
+      }
+    }
+  }
+
+  const rendered = await context.startRendering();
+  const channels = Array.from(
+    { length: rendered.numberOfChannels },
+    (_, index) => rendered.getChannelData(index)
+  );
+
+  let peak = 0;
+  for (const channel of channels) {
+    for (const sample of channel) peak = Math.max(peak, Math.abs(sample));
+  }
+
+  const threshold = Math.max(1e-7, peak * 0.0001);
+  let lastAudibleSample = -1;
+
+  for (let i = rendered.length - 1; i >= 0; i--) {
+    if (channels.some((channel) => Math.abs(channel[i]) > threshold)) {
+      lastAudibleSample = i;
+      break;
+    }
+  }
+
+  const padding = Math.floor(sampleRate * 0.25);
+  const length = Math.min(
+    rendered.length,
+    Math.max(1, lastAudibleSample + 1 + padding)
+  );
+
+  if (length === rendered.length) return rendered;
+
+  const trimmed = context.createBuffer(
+    rendered.numberOfChannels, length, rendered.sampleRate
+  );
+  channels.forEach((channel, index) => {
+    trimmed.copyToChannel(channel.subarray(0, length), index);
+  });
+
+  return trimmed;
+}
+
+import MusicPianoRoll from "./MusicPianoRoll";
+import MusicAutomationEditor from "./MusicAutomationEditor";
+
+function updateMusicPlayhead(root: HTMLElement | null, bar: number, step: number) {
+  if (!root) return;
+  root.querySelectorAll(".is-playhead").forEach((el) => el.classList.remove("is-playhead"));
+  if (bar < 0 || step < 0) return;
+  root.querySelectorAll(`[data-step="${step}"]`).forEach((el) => el.classList.add("is-playhead"));
+  root.querySelector(`[data-bar="${bar}"]`)?.classList.add("is-playhead");
+}
+
+export default function MusicStudio() {
+  const [project, setProject] = useState<Project>(loadProject);
+  const [selectedBar, setSelectedBar] = useState(0);
+  const [selectedBars, setSelectedBars] = useState<number[]>([0]);
+  const [selectedTemplateId, setSelectedTemplateId] = useState("hip-hop");
+  const [selectedAutomationTarget, setSelectedAutomationTarget] =
+    useState<MusicAutomationTarget>("masterVolume");
+  const [dropTargetBar, setDropTargetBar] = useState<number | null>(null);
+  const [clipClipboard, setClipClipboard] = useState<Project["bars"][number] | null>(null);
+  const [selectedInstrumentPreset, setSelectedInstrumentPreset] = useState("manual");
+  const [newInstrumentPresetName, setNewInstrumentPresetName] = useState("My Preset");
+  const { bpm, swing, metronome, masterVolume, drumSamples, drumSampleSettings, arrangement, mixer, instrument, effects } = project;
+  const activeClip = useMemo(
+    () => project.bars[selectedBar] ?? { pattern: project.pattern, notes: project.notes, startStep: 0, endStep: STEPS },
+    [project.bars, selectedBar, project.pattern, project.notes],
+  );
+  const { pattern, notes } = activeClip;
+  const [playing, setPlaying] = useState(false);
+
+  const [audioError, setAudioError] = useState("");
+  const [exporting, setExporting] = useState<"wav" | "flac" | "stem" | "bar" | null>(null);
+  const [exportSampleRate, setExportSampleRate] = useState(44100);
+  const [exportBitDepth, setExportBitDepth] = useState<16 | 24 | 32>(16);
+  const [exportStemTrack, setExportStemTrack] = useState<MusicMixerTrack>("kick");
+  const [exportError, setExportError] = useState("");
+  const [recording, setRecording] = useState(false);
+  const [historyAvailability, setHistoryAvailability] = useState({ canUndo: false, canRedo: false });
+  const contextRef = useRef<AudioContext | null>(null);
+  const studioRef = useRef<HTMLElement | null>(null);
+  const noiseRef = useRef<AudioBuffer | null>(null);
+  const drumSampleSettingsRef = useRef(project.drumSampleSettings);
+  const drumSamplesRef = useRef<DecodedDrumSamples>({ kick: null, snare: null, hat: null });
+  const mixerNodesRef = useRef<MixerNodes | null>(null);
+  const [initialVst3States] = useState<Vst3SavedState[]>(loadVst3ProjectStates);
+  const vst3ProjectStatesRef = useRef<Vst3SavedState[]>(initialVst3States);
+  const [vst3StateRevision, setVst3StateRevision] = useState(0);
+  const mixerRef = useRef(mixer);
+  const effectsRef = useRef(effects);
+  const automationRef = useRef(project.automation);
+  const masterVolumeRef = useRef(masterVolume);
+  const bpmRef = useRef(bpm);
+  const tapTimesRef = useRef<number[]>([]);
+  const swingRef = useRef(swing);
+  const metronomeRef = useRef(metronome);
+  const barsRef = useRef(project.bars);
+  const instrumentRef = useRef(instrument);
+  const arrangementRef = useRef(arrangement);
+  const uiTimersRef = useRef(new Set<number>());
+  const projectFileInputRef = useRef<HTMLInputElement | null>(null);
+  const midiFileInputRef = useRef<HTMLInputElement | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recordDestinationRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+  const projectHistoryRef = useRef<Project[]>([project]);
+  const historyIndexRef = useRef(0);
+
+  const commitProject = useCallback((updater: (current: Project) => Project) => {
+    const current = projectHistoryRef.current[historyIndexRef.current];
+    if (!current) return;
+    const next = updater(current);
+    if (next === current) return;
+
+    const history = projectHistoryRef.current.slice(0, historyIndexRef.current + 1);
+    history.push(next);
+    if (history.length > 101) history.shift();
+
+    projectHistoryRef.current = history;
+    historyIndexRef.current = history.length - 1;
+    setProject(next);
+    setHistoryAvailability({
+      canUndo: historyIndexRef.current > 0,
+      canRedo: historyIndexRef.current < projectHistoryRef.current.length - 1,
+    });
+  }, []);
+
+  const undoProject = useCallback(() => {
+    if (historyIndexRef.current <= 0) return;
+    historyIndexRef.current -= 1;
+    setProject(projectHistoryRef.current[historyIndexRef.current]);
+    setHistoryAvailability({
+      canUndo: historyIndexRef.current > 0,
+      canRedo: historyIndexRef.current < projectHistoryRef.current.length - 1,
+    });
+  }, []);
+
+  const redoProject = useCallback(() => {
+    if (historyIndexRef.current >= projectHistoryRef.current.length - 1) return;
+    historyIndexRef.current += 1;
+    setProject(projectHistoryRef.current[historyIndexRef.current]);
+    setHistoryAvailability({
+      canUndo: historyIndexRef.current > 0,
+      canRedo: historyIndexRef.current < projectHistoryRef.current.length - 1,
+    });
+  }, []);
+
+  const { canUndo, canRedo } = historyAvailability;
+  useEffect(() => {
+    const handleHistoryShortcut = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable ||
+          ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
+      ) return;
+
+      const key = event.key.toLowerCase();
+      if (key === "z") {
+        event.preventDefault();
+        if (recording || exporting) return;
+        if (event.shiftKey) redoProject();
+        else undoProject();
+      } else if (key === "y") {
+        event.preventDefault();
+        if (!recording && !exporting) redoProject();
+      }
+    };
+
+    window.addEventListener("keydown", handleHistoryShortcut);
+    return () => window.removeEventListener("keydown", handleHistoryShortcut);
+  }, [undoProject, redoProject, recording, exporting]);
+
+
+  useEffect(() => {
+    bpmRef.current = bpm;
+    swingRef.current = swing;
+    metronomeRef.current = metronome;
+    barsRef.current = project.bars;
+    instrumentRef.current = instrument;
+    arrangementRef.current = arrangement;
+    automationRef.current = project.automation;
+    masterVolumeRef.current = masterVolume;
+  }, [bpm, swing, metronome, project.bars, arrangement, instrument, project.automation, masterVolume]);
+
+  useEffect(() => {
+    mixerRef.current = mixer;
+    if (mixerNodesRef.current) applyMixerSettings(mixerNodesRef.current, mixer);
+  }, [mixer]);
+
+  useEffect(() => {
+    drumSampleSettingsRef.current = drumSampleSettings;
+  }, [drumSampleSettings]);
+
+  useEffect(() => {
+    const context = contextRef.current;
+    if (!context || context.state === "closed") return;
+    let cancelled = false;
+    void decodeDrumSamples(context, drumSamples).then((decoded) => {
+      if (!cancelled) drumSamplesRef.current = decoded;
+    });
+    return () => { cancelled = true; };
+  }, [drumSamples]);
+
+  useEffect(() => {
+    if (mixerNodesRef.current) {
+      applyMasterVolumeSettings(mixerNodesRef.current, masterVolume);
+    }
+  }, [masterVolume]);
+
+  useEffect(() => {
+    effectsRef.current = effects;
+    if (mixerNodesRef.current) applyEffectsSettings(mixerNodesRef.current, effects);
+  }, [effects]);
+
+  // Detect an interrupted previous session and offer the latest recovery snapshot.
+  useEffect(() => {
+    let recoveryTimer: number | undefined;
+    try {
+      const previousSessionWasActive =
+        window.localStorage.getItem(SESSION_KEY) === "active";
+
+      if (previousSessionWasActive) {
+        const rawSnapshot = window.localStorage.getItem(RECOVERY_KEY);
+        if (rawSnapshot) {
+          const snapshot: unknown = JSON.parse(rawSnapshot);
+
+          if (
+            snapshot &&
+            typeof snapshot === "object" &&
+            "project" in snapshot &&
+            snapshot.project
+          ) {
+            const recovered = parseMusicProject(
+              JSON.stringify(snapshot.project)
+            );
+            const savedAt =
+              "savedAt" in snapshot && typeof snapshot.savedAt === "string"
+                ? new Date(snapshot.savedAt).toLocaleString()
+                : "the previous session";
+
+            const shouldRecover = window.confirm(
+              `KatZ Studio did not close normally.\\n\\n` +
+              `A recovery snapshot from ${savedAt} is available.\\n\\n` +
+              `Restore the recovered project?`
+            );
+
+            if (shouldRecover) {
+              projectHistoryRef.current = [recovered];
+              historyIndexRef.current = 0;
+              const recovery = snapshot as Record<string, unknown>;
+              const recoveryProject = recovery.project &&
+                typeof recovery.project === "object"
+                ? recovery.project as Record<string, unknown> : {};
+              vst3ProjectStatesRef.current = parseSavedVst3States(
+                recovery.vst3States ??
+                recoveryProject.vst3States ??
+                recoveryProject.vst3
+              );
+              recoveryTimer = window.setTimeout(() => {
+                setProject(recovered);
+                setVst3StateRevision(revision => revision + 1);
+              }, 0);
+            }
+          }
+        }
+      }
+
+      window.localStorage.setItem(SESSION_KEY, "active");
+    } catch {
+      // Recovery storage is optional; the normal project remains available.
+      try {
+        window.localStorage.setItem(SESSION_KEY, "active");
+      } catch {
+        // Ignore storage failures; recovery storage is optional.
+      }
+    }
+
+    const markSessionClosed = () => {
+      try {
+        window.localStorage.setItem(SESSION_KEY, "closed");
+      } catch {
+        // Ignore storage failures during shutdown.
+      }
+    };
+
+    window.addEventListener("beforeunload", markSessionClosed);
+    return () => {
+      window.removeEventListener("beforeunload", markSessionClosed);
+      if (recoveryTimer !== undefined) {
+        window.clearTimeout(recoveryTimer);
+      }
+      markSessionClosed();
+    };
+  }, []);
+
+  // Maintain the normal autosave and a separate timestamped recovery snapshot.
+  useEffect(() => {
+    const vst3States = vst3ProjectStatesRef.current;
+    const serialized = JSON.stringify({ ...project, vst3States });
+
+    try {
+      window.localStorage.setItem(STORAGE_KEY, serialized);
+    } catch {
+      // Keep recovery storage independent from normal project autosave.
+    }
+
+    try {
+      window.localStorage.setItem(
+        RECOVERY_KEY,
+        JSON.stringify({
+          savedAt: new Date().toISOString(),
+          project,
+          vst3States,
+        }),
+      );
+    } catch {
+      // Recovery snapshots may exceed available browser storage.
+    }
+  }, [project, vst3StateRevision]);
+
+  const setTempo = (value: number) =>
+    commitProject((current) => ({ ...current, bpm: clampMusicBpm(value) }));
+
+  const tapTempo = () => {
+    const now = performance.now();
+    const previous = tapTimesRef.current;
+    const lastTap = previous[previous.length - 1];
+
+    if (lastTap !== undefined && now - lastTap > 2000) {
+      tapTimesRef.current = [now];
+      return;
+    }
+    if (lastTap !== undefined && now - lastTap < 200) return;
+
+    const taps = [...previous, now].slice(-5);
+    tapTimesRef.current = taps;
+    const tappedBpm = getMusicTapBpm(taps);
+    if (tappedBpm !== null) setTempo(tappedBpm);
+  };
+
+  const setSwing = (value: number) =>
+    commitProject((current) => ({ ...current, swing: clampMusicSwing(value) }));
+
+  const setMetronome = (enabled: boolean) =>
+    commitProject((current) => ({ ...current, metronome: enabled }));
+
+  const setMasterVolume = (value: number) =>
+    commitProject((current) => ({
+      ...current, masterVolume: clampMusicMasterVolume(value),
+    }));
+
+  const updateMixer = (track: MusicMixerTrack, patch: Partial<MusicMixer["kick"]>) =>
+    commitProject((current) => ({
+      ...current,
+      mixer: {
+        ...current.mixer,
+        [track]: { ...current.mixer[track], ...patch },
+      },
+    }));
+
+  const updateAutomationPoint = useCallback((
+    target: MusicAutomationTarget,
+    previousStep: number | null,
+    point: MusicAutomationPoint,
+  ) => commitProject((current) => {
+    const lane = current.automation.find((item) => item.target === target);
+    const points = (lane?.points ?? []).filter(
+      (item) => item.step !== previousStep && item.step !== point.step
+    );
+    points.push(point);
+    points.sort((a, b) => a.step - b.step);
+
+    const automation = current.automation.filter((item) => item.target !== target);
+    automation.push({ target, points });
+    return { ...current, automation };
+  }), [commitProject]);
+
+  const deleteAutomationPoint = useCallback((
+    target: MusicAutomationTarget,
+    step: number,
+  ) => commitProject((current) => {
+    const lane = current.automation.find((item) => item.target === target);
+    if (!lane) return current;
+
+    const points = lane.points.filter((point) => point.step !== step);
+    const automation = current.automation.filter((item) => item.target !== target);
+    if (points.length) automation.push({ target, points });
+    return { ...current, automation };
+  }), [commitProject]);
+
+  const clearAutomationLane = useCallback((target: MusicAutomationTarget) =>
+    commitProject((current) => {
+      const automation = current.automation.filter((item) => item.target !== target);
+      return automation.length === current.automation.length
+        ? current : { ...current, automation };
+    }), [commitProject]);
+
+  const applySelectedTemplate = () => {
+    const template = MUSIC_STARTER_TEMPLATES.find(
+      (item) => item.id === selectedTemplateId
+    );
+    if (!template) return;
+
+    const pattern = createStarterPattern(template);
+    const notes = template.notes.map((note) => ({ ...note }));
+
+    commitProject((current) => {
+      const bars = Array.from({ length: MUSIC_BARS }, () =>
+        cloneMusicBar({ pattern, notes, startStep: 0, endStep: STEPS })
+      );
+
+      return {
+        ...current,
+        bpm: template.bpm,
+        pattern: bars[0].pattern,
+        notes: bars[0].notes,
+        bars,
+        arrangement: Array(MUSIC_BARS).fill(true),
+        instrument: {
+          ...current.instrument,
+          waveform: template.waveform,
+          filterCutoff: template.filterCutoff,
+        },
+        automation: [],
+      };
+    });
+
+    setSelectedBar(0);
+    setSelectedInstrumentPreset("manual");
+  };
+
+  const updateInstrument = (patch: Partial<Project["instrument"]>) => {
+    setSelectedInstrumentPreset("manual");
+    commitProject((current) => ({
+      ...current,
+      instrument: { ...current.instrument, ...patch },
+    }));
+  };
+
+  const applyInstrumentPreset = (id: string) => {
+    if (id === "manual") {
+      setSelectedInstrumentPreset("manual");
+      return;
+    }
+
+    const isBuiltIn = id.startsWith("builtin:");
+    const name = id.slice(id.indexOf(":") + 1);
+    const preset = isBuiltIn
+      ? MUSIC_BUILT_IN_PRESETS.find((item) => item.name === name)
+      : instrument.presets.find((item) => item.name === name);
+
+    if (!preset) return;
+
+    commitProject((current) => ({
+      ...current,
+      instrument: { ...current.instrument, ...preset.settings },
+    }));
+    setSelectedInstrumentPreset(id);
+  };
+
+  const saveInstrumentPreset = () => {
+    const name = newInstrumentPresetName.trim().slice(0, 32);
+    if (!name) return;
+
+    const { presets, ...settings } = instrument;
+    const nextPresets = [
+      ...presets.filter((preset) => preset.name.toLowerCase() !== name.toLowerCase()),
+      { name, settings },
+    ].slice(-32);
+
+    updateInstrument({ presets: nextPresets });
+    setSelectedInstrumentPreset(`custom:${name}`);
+  };
+
+  const deleteSelectedInstrumentPreset = () => {
+    if (!selectedInstrumentPreset.startsWith("custom:")) return;
+    const name = selectedInstrumentPreset.slice("custom:".length);
+    updateInstrument({
+      presets: instrument.presets.filter((preset) => preset.name !== name),
+    });
+  };
+
+  const updateEffects = (patch: Partial<Project["effects"]>) =>
+    commitProject((current) => ({
+      ...current,
+      effects: { ...current.effects, ...patch },
+    }));
+
+  const updateSelectedBar = useCallback((
+    updater: (bar: Project["bars"][number]) => Project["bars"][number],
+  ) => commitProject((current) => {
+    const currentBar = current.bars[selectedBar];
+    if (!currentBar) return current;
+    const updatedBar = updater(currentBar);
+    if (updatedBar === currentBar) return current;
+    const bars = [...current.bars];
+    bars[selectedBar] = updatedBar;
+    return { ...current, bars, pattern: bars[0].pattern, notes: bars[0].notes };
+  }), [selectedBar, commitProject]);
+
+  const cloneClip = (clip: Project["bars"][number]): Project["bars"][number] =>
+    cloneMusicBar(clip);
+
+  const copySelectedClip = useCallback(
+    () => setClipClipboard(cloneMusicBar(activeClip)),
+    [activeClip],
+  );
+
+  const pasteClip = useCallback(() => {
+    if (!clipClipboard) return;
+
+    commitProject((current) => {
+      const bars = current.bars.map((bar, index) =>
+        index === selectedBar ? cloneMusicBar(clipClipboard) : bar
+      );
+      return { ...current, bars, pattern: bars[0].pattern, notes: bars[0].notes };
+    });
+  }, [clipClipboard, selectedBar, commitProject]);
+
+  const moveClipBetweenBars = (sourceIndex: number, destinationIndex: number) => {
+    if (
+      sourceIndex === destinationIndex ||
+      sourceIndex < 0 || sourceIndex >= MUSIC_BARS ||
+      destinationIndex < 0 || destinationIndex >= MUSIC_BARS
+    ) return;
+
+    commitProject((current) => {
+      const bars = [...current.bars];
+      if (!bars[sourceIndex] || !bars[destinationIndex]) return current;
+
+      [bars[sourceIndex], bars[destinationIndex]] =
+        [bars[destinationIndex], bars[sourceIndex]];
+
+      return { ...current, bars, pattern: bars[0].pattern, notes: bars[0].notes };
+    });
+    setSelectedBar(destinationIndex);
+  };
+
+  const clearSelectedClip = useCallback(() => {
+    updateSelectedBar((bar) => {
+      const hasDrums = Object.values(bar.pattern).some((steps) =>
+        steps.some(Boolean)
+      );
+      if (!hasDrums && bar.notes.length === 0 &&
+          bar.startStep === 0 && bar.endStep === STEPS) return bar;
+
+      return {
+        ...bar,
+        pattern: createEmptyMusicPattern(),
+        notes: [],
+        startStep: 0,
+        endStep: STEPS,
+      };
+    });
+  }, [updateSelectedBar]);
+
+  const updateClipTrim = (
+    index: number,
+    values: { startStep?: number; endStep?: number },
+  ) => commitProject((current) => {
+    const clip = current.bars[index];
+    if (!clip) return current;
+    const startStep = values.startStep === undefined
+      ? clip.startStep
+      : Math.min(clip.endStep - 1, Math.max(0, Math.round(values.startStep)));
+    const endStep = values.endStep === undefined
+      ? clip.endStep
+      : Math.max(startStep + 1, Math.min(STEPS, Math.round(values.endStep)));
+    const bars = [...current.bars];
+    bars[index] = { ...clip, startStep, endStep };
+    return { ...current, bars };
+  });
+
+  const clearSelectedClips = () => {
+    const selected = new Set(selectedBars);
+    if (!selected.size) return;
+    commitProject((current) => {
+      let changed = false;
+      const bars = current.bars.map((clip, index) => {
+        if (!selected.has(index)) return clip;
+        changed = true;
+        return {
+          ...clip,
+          pattern: createEmptyMusicPattern(),
+          notes: [],
+          startStep: 0,
+          endStep: STEPS,
+        };
+      });
+      return changed
+        ? { ...current, bars, pattern: bars[0].pattern, notes: bars[0].notes }
+        : current;
+    });
+  };
+
+  const updateSelectedClipsMute = (muted: boolean) => {
+    const selected = new Set(selectedBars);
+    if (!selected.size) return;
+    commitProject((current) => ({
+      ...current,
+      arrangement: current.arrangement.map((active, index) =>
+        selected.has(index) ? !muted : active
+      ),
+    }));
+  };
+
+  const duplicateClipToNextBar = () => {
+    const nextBar = selectedBar + 1;
+    if (nextBar >= MUSIC_BARS) return;
+
+    commitProject((current) => {
+      const source = current.bars[selectedBar] ?? activeClip;
+      const bars = current.bars.map((bar, index) =>
+        index === nextBar ? cloneClip(source) : bar
+      );
+      return { ...current, bars, pattern: bars[0].pattern, notes: bars[0].notes };
+    });
+    setSelectedBar(nextBar);
+  };
+
+  useEffect(() => {
+    const handleClipShortcut = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable ||
+          ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
+      ) return;
+
+      if (recording || exporting) return;
+
+      const key = event.key.toLowerCase();
+      if (key === "c") {
+        event.preventDefault();
+        copySelectedClip();
+      } else if (key === "v" && clipClipboard) {
+        event.preventDefault();
+        pasteClip();
+      }
+    };
+
+    window.addEventListener("keydown", handleClipShortcut);
+    return () => window.removeEventListener("keydown", handleClipShortcut);
+  }, [copySelectedClip, pasteClip, clipClipboard, recording, exporting]);
+
+  const toggleStep = (track: Track, index: number) => {
+    updateSelectedBar((bar) => ({
+      ...bar, pattern: toggleMusicStep(bar.pattern, track, index),
+    }));
+  };
+
+  const toggleNote = useCallback((pitch: number, start: number) => {
+    updateSelectedBar((bar) => ({
+      ...bar, notes: toggleMusicNote(bar.notes, pitch, start),
+    }));
+  }, [updateSelectedBar]);
+
+  const updateNote = useCallback((
+    pitch: number,
+    start: number,
+    patch: Partial<Pick<MusicNote, "length" | "velocity">>,
+  ) => updateSelectedBar((bar) => {
+    const notes = updateMusicNote(bar.notes, pitch, start, patch);
+    return notes === bar.notes ? bar : { ...bar, notes };
+  }), [updateSelectedBar]);
+
+  const moveNote = useCallback((
+    pitch: number,
+    start: number,
+    nextPitch: number,
+    nextStart: number,
+  ): boolean => {
+    let moved = false;
+    commitProject((current) => {
+      const currentBar = current.bars[selectedBar];
+      if (!currentBar) return current;
+      const notes = moveMusicNote(currentBar.notes, pitch, start, nextPitch, nextStart);
+      if (notes === currentBar.notes) return current;
+      moved = true;
+      const bars = [...current.bars];
+      bars[selectedBar] = { ...currentBar, notes };
+      return { ...current, bars, pattern: bars[0].pattern, notes: bars[0].notes };
+    });
+    return moved;
+  }, [selectedBar, commitProject]);
+
+  const quantizeNote = useCallback((
+    pitch: number, start: number, gridSteps: number,
+  ): number | null => {
+    let resultStart: number | null = null;
+
+    commitProject(current => {
+      const currentBar = current.bars[selectedBar];
+      if (!currentBar) return current;
+
+      const notes = quantizeMusicNote(currentBar.notes, pitch, start, gridSteps);
+      if (notes === currentBar.notes) return current;
+
+      const expectedStart = Math.max(
+        0, Math.min(15, Math.round(start / gridSteps) * gridSteps)
+      );
+      const result = notes.find(n => n.pitch === pitch && n.start === expectedStart);
+      if (!result) return current;
+
+      resultStart = result.start;
+      const bars = [...current.bars];
+      bars[selectedBar] = { ...currentBar, notes };
+      return { ...current, bars, pattern: bars[0].pattern, notes: bars[0].notes };
+    });
+
+    return resultStart;
+  }, [selectedBar, commitProject]);
+
+  const deleteNotes = useCallback((
+    targets: Array<Pick<MusicNote, "pitch" | "start">>,
+  ) => {
+    const keys = new Set(targets.map(({ pitch, start }) => `${pitch}:${start}`));
+    updateSelectedBar((bar) => {
+      const remaining = bar.notes.filter(
+        (note) => !keys.has(`${note.pitch}:${note.start}`)
+      );
+      return remaining.length === bar.notes.length
+        ? bar : { ...bar, notes: remaining };
+    });
+  }, [updateSelectedBar]);
+
+  const duplicateNotes = useCallback((
+    targets: MusicNote[],
+  ): Array<{ pitch: number; start: number }> | null => {
+    let created: Array<{ pitch: number; start: number }> | null = null;
+
+    commitProject((current) => {
+      const bar = current.bars[selectedBar];
+      if (!bar || !targets.length) return current;
+
+      const keys = new Set(targets.map(({ pitch, start }) => `${pitch}:${start}`));
+      const source = bar.notes.filter(
+        (note) => keys.has(`${note.pitch}:${note.start}`)
+      );
+      if (source.length !== keys.size) return current;
+
+      const firstStart = Math.min(...source.map((note) => note.start));
+      const lastEnd = Math.max(...source.map((note) => note.start + note.length));
+      const span = lastEnd - firstStart;
+
+      for (let offset = span; offset <= STEPS - lastEnd; offset += 1) {
+        const copies = source.map((note) => ({ ...note, start: note.start + offset }));
+        const collision = copies.some((copy) =>
+          bar.notes.some((existing) =>
+            existing.pitch === copy.pitch &&
+            copy.start < existing.start + existing.length &&
+            copy.start + copy.length > existing.start
+          )
+        );
+        if (collision) continue;
+
+        const notes = [...bar.notes, ...copies].sort(
+          (a, b) => a.start - b.start || a.pitch - b.pitch
+        );
+        created = copies.map(({ pitch, start }) => ({ pitch, start }));
+
+        const bars = [...current.bars];
+        bars[selectedBar] = { ...bar, notes };
+        return { ...current, bars, pattern: bars[0].pattern, notes: bars[0].notes };
+      }
+      return current;
+    });
+    return created;
+  }, [selectedBar, commitProject]);
+
+  const pasteNotes = useCallback((
+    sourceNotes: MusicNote[],
+  ): Array<{ pitch: number; start: number }> | null => {
+    let created: Array<{ pitch: number; start: number }> | null = null;
+
+    commitProject((current) => {
+      const bar = current.bars[selectedBar];
+      if (!bar || !sourceNotes.length) return current;
+
+      const firstStart = Math.min(...sourceNotes.map((note) => note.start));
+      const lastEnd = Math.max(...sourceNotes.map((note) => note.start + note.length));
+      const span = lastEnd - firstStart;
+
+      for (let offset = span; offset <= STEPS - lastEnd; offset += 1) {
+        const copies = sourceNotes.map((note) => ({
+          ...note,
+          start: note.start + offset,
+        }));
+        const collision = copies.some((copy) =>
+          bar.notes.some((existing) =>
+            existing.pitch === copy.pitch &&
+            copy.start < existing.start + existing.length &&
+            copy.start + copy.length > existing.start
+          )
+        );
+        if (collision) continue;
+
+        const notes = [...bar.notes, ...copies].sort(
+          (a, b) => a.start - b.start || a.pitch - b.pitch
+        );
+        created = copies.map(({ pitch, start }) => ({ pitch, start }));
+        const bars = [...current.bars];
+        bars[selectedBar] = { ...bar, notes };
+        return { ...current, bars, pattern: bars[0].pattern, notes: bars[0].notes };
+      }
+      return current;
+    });
+
+    return created;
+  }, [selectedBar, commitProject]);
+
+  const transposeNotes = useCallback((
+    targets: MusicNote[],
+    semitones: number,
+  ): Array<{ pitch: number; start: number }> | null => {
+    let movedKeys: Array<{ pitch: number; start: number }> | null = null;
+    if (!Number.isInteger(semitones) || semitones === 0) return null;
+
+    const keys = new Set(targets.map(({ pitch, start }) => `${pitch}:${start}`));
+    commitProject((current) => {
+      const bar = current.bars[selectedBar];
+      if (!bar || !keys.size) return current;
+
+      const moving = bar.notes.filter((note) => keys.has(`${note.pitch}:${note.start}`));
+      if (moving.length !== keys.size) return current;
+
+      const moved = moving.map((note) => ({ ...note, pitch: note.pitch + semitones }));
+      if (moved.some((note) => note.pitch < 60 || note.pitch > 83)) return current;
+
+      const remaining = bar.notes.filter(
+        (note) => !keys.has(`${note.pitch}:${note.start}`)
+      );
+      const collision = moved.some((candidate) =>
+        remaining.some((existing) =>
+          existing.pitch === candidate.pitch &&
+          candidate.start < existing.start + existing.length &&
+          candidate.start + candidate.length > existing.start
+        )
+      );
+      if (collision) return current;
+
+      const notes = [...remaining, ...moved].sort(
+        (a, b) => a.start - b.start || a.pitch - b.pitch
+      );
+      movedKeys = moved.map(({ pitch, start }) => ({ pitch, start }));
+      const bars = [...current.bars];
+      bars[selectedBar] = { ...bar, notes };
+      return { ...current, bars, pattern: bars[0].pattern, notes: bars[0].notes };
+    });
+
+    return movedKeys;
+  }, [selectedBar, commitProject]);
+
+  const start = async () => {
+    try {
+      let context = contextRef.current;
+      if (!context || context.state === "closed") {
+        context = new AudioContext();
+        contextRef.current = context;
+        noiseRef.current = makeNoise(context);
+        mixerNodesRef.current = createMixerNodes(context);
+      }
+      if (!mixerNodesRef.current) mixerNodesRef.current = createMixerNodes(context);
+      if (context.state === "suspended") await context.resume();
+      await connectVst3Processor(context, mixerNodesRef.current!);
+      drumSamplesRef.current = await decodeDrumSamples(context, project.drumSamples);
+      applyMixerSettings(mixerNodesRef.current, mixerRef.current);
+      applyMasterVolumeSettings(mixerNodesRef.current, masterVolume);
+      applyEffectsSettings(mixerNodesRef.current, effectsRef.current);
+      setAudioError("");
+      setPlaying(true);
+    } catch (error) {
+      setAudioError(error instanceof Error
+        ? `Audio could not start: ${error.message}`
+        : "Audio could not start. Check the system audio output and try again.");
+    }
+  };
+
+  const handleVst3PluginStateSave = useCallback((saved: Vst3SavedState) => {
+    const current = vst3ProjectStatesRef.current;
+    const index = current.findIndex(state => state.classId === saved.classId);
+    const next = [...current];
+
+    if (index >= 0) next[index] = saved;
+    else next.push(saved);
+
+    if (next.length > 16) {
+      throw new Error("A project can store state for up to 16 VST3 plugins.");
+    }
+    const totalSize = next.reduce(
+      (sum, state) => sum + state.component.length + state.controller.length, 0
+    );
+    if (totalSize > 90000000) {
+      throw new Error("Saved VST3 states exceed the project size limit.");
+    }
+
+    vst3ProjectStatesRef.current = next;
+    setVst3StateRevision(revision => revision + 1);
+  }, []);
+
+  const handleVst3PluginChange = useCallback(async (
+    loaded: boolean,
+    audioReady: boolean,
+    instrument: boolean,
+    classId: string | null
+  ) => {
+    const nodes = mixerNodesRef.current;
+    if (!loaded) {
+      if (nodes) disconnectVst3Processor(nodes);
+      return;
+    }
+
+    const savedStates = vst3ProjectStatesRef.current;
+    const pendingState = savedStates.find(state => state.classId === classId);
+    const stateMismatch = savedStates.length > 0 && !pendingState;
+    if (pendingState) {
+      const bridge = window.katzVst3;
+      if (!bridge) return;
+      const restored = await bridge.sendCommand({
+        action: "loadState",
+        component: pendingState.component,
+        controller: pendingState.controller,
+      });
+      if (!restored.ok) {
+        throw new Error(restored.error || "Could not restore the saved VST3 state.");
+      }
+      // Retain the restored snapshot for future autosaves and recovery.
+    }
+
+    if (!nodes) return;
+    nodes.vst3Instrument = instrument;
+
+    const context = contextRef.current;
+    if (!context || context.state === "closed") return;
+    if (!audioReady) {
+      nodes.vst3Instrument = false;
+      setAudioError("The loaded VST3 plugin does not have an active audio processor.");
+      return;
+    }
+
+    try {
+      await connectVst3Processor(context, nodes);
+      setAudioError(stateMismatch
+        ? "The project has saved settings for a different VST3 plugin."
+        : "");
+    } catch (error) {
+      setAudioError(error instanceof Error
+        ? error.message : "Could not connect the VST3 audio processor.");
+    }
+  }, []);
+
+  const stop = () => {
+    setPlaying(false);
+    updateMusicPlayhead(studioRef.current, -1, -1);
+  };
+
+  // Capture Space before the focused control handles it.
+  useEffect(() => {
+    const handlePlaybackShortcut = (event: KeyboardEvent) => {
+      if (
+        (event.code !== "Space" && event.key !== " ") ||
+        event.repeat ||
+        event.defaultPrevented ||
+        event.shiftKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.metaKey
+      ) return;
+
+      const target = event.target;
+      if (target instanceof Element) {
+        const editing = target.closest(
+          'input, textarea, select, [role="textbox"], ' +
+          "[contenteditable]:not([contenteditable='false'])"
+        );
+        const playButton = target.closest(".music-play-button");
+        const otherControl = target.closest(
+          "button, a[href], [role='button'], [role='slider'], " +
+          "[role='checkbox'], [role='switch']"
+        );
+
+        if (editing || (otherControl && !playButton)) return;
+      }
+
+      event.preventDefault();
+      event.stopPropagation();
+
+      if (playing) stop();
+      else void start();
+    };
+
+    document.addEventListener("keydown", handlePlaybackShortcut, true);
+    return () => {
+      document.removeEventListener("keydown", handlePlaybackShortcut, true);
+    };
+  });
+
+  const loadDrumSample = async (
+    track: Track,
+    event: ChangeEvent<HTMLInputElement>,
+  ) => {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return;
+
+    try {
+      const isWav = file.name.toLowerCase().endsWith(".wav") ||
+        ["audio/wav", "audio/x-wav", "audio/wave"].includes(file.type);
+      if (!isWav) throw new Error("Please choose a WAV audio file.");
+      if (file.size === 0 || file.size > 512 * 1024) {
+        throw new Error("Drum WAV files must be between 1 byte and 512 KB.");
+      }
+
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => typeof reader.result === "string"
+          ? resolve(reader.result) : reject(new Error("Could not read WAV file."));
+        reader.onerror = () => reject(new Error("Could not read WAV file."));
+        reader.readAsDataURL(file);
+      });
+
+      const totalSize = Object.values(project.drumSamples).reduce(
+        (total, sample) => total + (sample?.length ?? 0), 0
+      ) - (project.drumSamples[track]?.length ?? 0) + dataUrl.length;
+      if (totalSize > 2_200_000) {
+        throw new Error("The combined drum samples exceed the project storage limit.");
+      }
+
+      const validationContext = contextRef.current ??
+        new OfflineAudioContext(1, 1, 44100);
+      await validationContext.decodeAudioData(dataUrlToArrayBuffer(dataUrl));
+
+      commitProject((current) => ({
+        ...current,
+        drumSamples: { ...current.drumSamples, [track]: dataUrl },
+      }));
+      setAudioError("");
+    } catch (error) {
+      setAudioError(error instanceof Error ? error.message : "Could not load drum sample.");
+    } finally {
+      input.value = "";
+    }
+  };
+
+  const previewDrum = async (track: Track, sliceIndex = 0) => {
+    try {
+      let context = contextRef.current;
+      if (!context || context.state === "closed") {
+        context = new AudioContext();
+        contextRef.current = context;
+        noiseRef.current = makeNoise(context);
+        mixerNodesRef.current = createMixerNodes(context);
+      }
+
+      if (!noiseRef.current) noiseRef.current = makeNoise(context);
+      if (!mixerNodesRef.current) mixerNodesRef.current = createMixerNodes(context);
+      if (context.state === "suspended") await context.resume();
+      await connectVst3Processor(context, mixerNodesRef.current!);
+
+      applyMixerSettings(mixerNodesRef.current, mixer);
+      applyMasterVolumeSettings(mixerNodesRef.current, masterVolume);
+      applyEffectsSettings(mixerNodesRef.current, effects);
+
+      let sample = drumSamplesRef.current[track];
+      const sampleData = project.drumSamples[track];
+
+      if (sampleData && !sample) {
+        sample = await context.decodeAudioData(dataUrlToArrayBuffer(sampleData));
+        drumSamplesRef.current = { ...drumSamplesRef.current, [track]: sample };
+      }
+
+      playHit(
+        context,
+        noiseRef.current,
+        track,
+        context.currentTime + 0.02,
+        mixerNodesRef.current.channels[track].gain,
+        sample,
+        project.drumSampleSettings[track],
+        sliceIndex,
+      );
+      setAudioError("");
+    } catch (error) {
+      setAudioError(error instanceof Error ? error.message : "Could not preview drum sound.");
+    }
+  };
+
+  const updateDrumSampleSettings = (
+    track: Track,
+    patchValues: Partial<MusicDrumSampleSettings>,
+  ) => commitProject((current) => {
+    const previous = current.drumSampleSettings[track];
+    const next = { ...previous, ...patchValues };
+
+    if (patchValues.start !== undefined) {
+      next.start = Math.min(0.99, Math.max(0, Math.min(patchValues.start, previous.end - 0.01)));
+    }
+    if (patchValues.end !== undefined) {
+      next.end = Math.min(1, Math.max(patchValues.end, previous.start + 0.01));
+    }
+    if (patchValues.volume !== undefined) {
+      next.volume = Math.min(1, Math.max(0, patchValues.volume));
+    }
+    if (patchValues.slices !== undefined) {
+      const choices = [1, 2, 4, 8, 16];
+      next.slices = choices.reduce((best, candidate) =>
+        Math.abs(candidate - patchValues.slices!) < Math.abs(best - patchValues.slices!)
+          ? candidate : best, 1);
+    }
+
+    return {
+      ...current,
+      drumSampleSettings: { ...current.drumSampleSettings, [track]: next },
+    };
+  });
+
+  const clearDrumSample = (track: Track) => {
+    commitProject((current) => ({
+      ...current,
+      drumSamples: { ...current.drumSamples, [track]: null },
+    }));
+    setAudioError("");
+  };
+
+  const saveProjectFile = async () => {
+    setExportError("");
+    try {
+      const vst3States = [...vst3ProjectStatesRef.current];
+      let activeVst3State: Vst3SavedState | undefined;
+      const bridge = window.katzVst3;
+
+      if (bridge) {
+        const status = await bridge.getStatus();
+        if (status.loaded) {
+          if (!status.classId) {
+            throw new Error("The loaded VST3 plugin has no class ID.");
+          }
+          const state = await bridge.sendCommand({ action: "saveState" });
+          if (!state.ok || typeof state.component !== "string" ||
+              typeof state.controller !== "string") {
+            throw new Error(state.error || "Could not save VST3 plugin state.");
+          }
+          activeVst3State = {
+            version: 1,
+            classId: status.classId,
+            component: state.component,
+            controller: state.controller,
+          };
+          const index = vst3States.findIndex(
+            saved => saved.classId === activeVst3State!.classId
+          );
+          if (index >= 0) vst3States[index] = activeVst3State;
+          else vst3States.push(activeVst3State);
+        }
+      }
+
+      const totalStateSize = vst3States.reduce(
+        (sum, state) => sum + state.component.length + state.controller.length, 0
+      );
+      if (vst3States.length > 16 || totalStateSize > 90000000) {
+        throw new Error("VST3 plugin states exceed the project storage limit.");
+      }
+
+      const file = {
+        format: "katz-studio-project",
+        version: 1,
+        ...project,
+        ...(vst3States.length ? { vst3States } : {}),
+        ...(activeVst3State ? { vst3: activeVst3State } : {}),
+      };
+      downloadAudio(
+        new Blob([JSON.stringify(file, null, 2)], { type: "application/json" }),
+        "katz-studio-project.json"
+      );
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : "Could not save project.");
+    }
+  };
+
+  const loadProjectFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return;
+
+    try {
+      const parsed: unknown = JSON.parse(await file.text());
+      if (
+        !parsed || typeof parsed !== "object" || Array.isArray(parsed) ||
+        (parsed as Record<string, unknown>).format !== "katz-studio-project" ||
+        (parsed as Record<string, unknown>).version !== 1
+      ) {
+        throw new Error("Not a supported KatZ Studio project file.");
+      }
+
+      const projectRecord = parsed as Record<string, unknown>;
+      const rawStates = projectRecord.vst3States;
+      const rawEntries: unknown[] = rawStates === undefined
+        ? projectRecord.vst3 === undefined ? [] : [projectRecord.vst3]
+        : Array.isArray(rawStates) ? rawStates : [];
+
+      if (rawStates !== undefined && !Array.isArray(rawStates)) {
+        throw new Error("Invalid VST3 state list in project file.");
+      }
+      if (rawEntries.length > 16) {
+        throw new Error("Project contains too many VST3 plugin states.");
+      }
+
+      const validBase64 = (value: unknown): value is string =>
+        typeof value === "string" &&
+        value.length > 0 &&
+        value.length <= 90000000 &&
+        (value === "-" ||
+          (value.length % 4 === 0 &&
+           /^[A-Za-z0-9+/]*={0,2}$/.test(value)));
+
+      const importedVst3States: Vst3SavedState[] = [];
+      let totalImportedStateSize = 0;
+
+      for (const rawState of rawEntries) {
+        if (!rawState || typeof rawState !== "object" || Array.isArray(rawState)) {
+          throw new Error("Invalid VST3 state in project file.");
+        }
+        const state = rawState as Record<string, unknown>;
+        if (
+          state.version !== 1 ||
+          typeof state.classId !== "string" || !state.classId ||
+          !validBase64(state.component) ||
+          !validBase64(state.controller)
+        ) {
+          throw new Error("Invalid VST3 state in project file.");
+        }
+
+        totalImportedStateSize += state.component.length + state.controller.length;
+        if (totalImportedStateSize > 90000000) {
+          throw new Error("VST3 states exceed the project size limit.");
+        }
+
+        if (importedVst3States.some(saved => saved.classId === state.classId)) {
+          throw new Error("Project contains duplicate VST3 plugin states.");
+        }
+
+        importedVst3States.push({
+          version: 1,
+          classId: state.classId,
+          component: state.component,
+          controller: state.controller,
+        });
+      }
+
+      stop();
+      vst3ProjectStatesRef.current = importedVst3States;
+      setVst3StateRevision(revision => revision + 1);
+      const nextProject = parseMusicProject(JSON.stringify(parsed));
+      projectHistoryRef.current = [nextProject];
+      historyIndexRef.current = 0;
+      setHistoryAvailability({ canUndo: false, canRedo: false });
+      setProject(nextProject);
+      setSelectedBar(0);
+      setExportError("");
+
+      if (importedVst3States.length && window.katzVst3) {
+        const status = await window.katzVst3.getStatus();
+        if (status.loaded) {
+          try {
+            await handleVst3PluginChange(
+              status.loaded, status.audioReady, status.instrument, status.classId
+            );
+          } catch (restoreError) {
+            setAudioError(
+              restoreError instanceof Error
+                ? restoreError.message
+                : "Could not restore the project's VST3 state."
+            );
+          }
+        }
+      }
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : "Could not load project.");
+    } finally {
+      input.value = "";
+    }
+  };
+
+  const saveMidiFile = async () => {
+    const { exportMusicMidi } = await import("../music/midi");
+    const bytes = exportMusicMidi(project);
+    const buffer = bytes.slice().buffer as ArrayBuffer;
+    downloadAudio(
+      new Blob([buffer], { type: "audio/midi" }),
+      "katz-studio-pattern.mid"
+    );
+  };
+
+  const loadMidiFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return;
+
+    try {
+      const { importMusicMidi } = await import("../music/midi");
+      const imported = importMusicMidi(await file.arrayBuffer());
+      const nextProject: Project = {
+        ...project,
+        bpm: imported.bpm,
+        pattern: imported.pattern,
+        notes: imported.notes,
+        bars: imported.bars,
+        arrangement: Array.from({ length: MUSIC_BARS }, () => true),
+      };
+
+      stop();
+      projectHistoryRef.current = [nextProject];
+      historyIndexRef.current = 0;
+      setHistoryAvailability({ canUndo: false, canRedo: false });
+      setProject(nextProject);
+      setExportError("");
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : "Could not import MIDI file.");
+    } finally {
+      input.value = "";
+    }
+  };
+
+  const exportAudio = async (format: "wav" | "flac") => {
+    if (exporting) return;
+    setExporting(format);
+    setExportError("");
+    try {
+      const rendered = await renderMusicProject(project, {
+        sampleRate: exportSampleRate,
+      });
+      const blob = format === "wav"
+        ? createWavBlob(rendered, exportBitDepth)
+        : await encodeFlac(rendered);
+      downloadAudio(blob, `katz-studio-mix.${format}`);
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : "Audio export failed.");
+    } finally {
+      setExporting(null);
+    }
+  };
+
+  const exportStem = async () => {
+    if (exporting) return;
+    setExporting("stem");
+    setExportError("");
+    try {
+      const rendered = await renderMusicProject(project, {
+        sampleRate: exportSampleRate,
+        stemTrack: exportStemTrack,
+      });
+      downloadAudio(
+        createWavBlob(rendered, exportBitDepth),
+        `katz-studio-${exportStemTrack}-stem.wav`,
+      );
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : "Stem export failed.");
+    } finally {
+      setExporting(null);
+    }
+  };
+
+  const exportSelectedBar = async () => {
+    if (exporting) return;
+    setExporting("bar");
+    setExportError("");
+    try {
+      const rendered = await renderMusicProject(project, {
+        sampleRate: exportSampleRate,
+        barIndex: selectedBar,
+      });
+      downloadAudio(
+        createWavBlob(rendered, exportBitDepth),
+        `katz-studio-bar-${String(selectedBar + 1).padStart(2, "0")}.wav`,
+      );
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : "Bar export failed.");
+    } finally {
+      setExporting(null);
+    }
+  };
+
+  const startRecording = async () => {
+    if (recording || exporting) return;
+
+    let destination: MediaStreamAudioDestinationNode | null = null;
+
+    try {
+      await start();
+
+      const context = contextRef.current;
+      const mixerNodes = mixerNodesRef.current;
+      if (!context || context.state !== "running" || !mixerNodes) {
+        throw new Error("Audio playback must be running to record.");
+      }
+      if (typeof MediaRecorder === "undefined") {
+        throw new Error("Live recording is not supported in this environment.");
+      }
+
+      destination = context.createMediaStreamDestination();
+      const captureDestination = destination;
+      mixerNodes.vst3Output.connect(captureDestination);
+
+      const mimeType = [
+        "audio/webm;codecs=opus",
+        "audio/ogg;codecs=opus",
+      ].find((type) => MediaRecorder.isTypeSupported(type));
+
+      const recorder = mimeType
+        ? new MediaRecorder(captureDestination.stream, { mimeType })
+        : new MediaRecorder(captureDestination.stream);
+
+      const chunks: Blob[] = [];
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) chunks.push(event.data);
+      };
+
+      recorder.onstop = async () => {
+        try {
+          const blob = new Blob(chunks, {
+            type: recorder.mimeType || mimeType || "audio/webm",
+          });
+          if (!blob.size) throw new Error("No audio was captured.");
+
+          const audio = await context.decodeAudioData(await blob.arrayBuffer());
+          downloadAudio(createWavBlob(audio), "katz-studio-recording.wav");
+          setExportError("");
+        } catch (error) {
+          setExportError(error instanceof Error
+            ? `Recording conversion failed: ${error.message}`
+            : "Recording conversion failed.");
+        } finally {
+          try { mixerNodes.vst3Output.disconnect(captureDestination); } catch { /* Already disconnected. */ }
+          captureDestination.stream.getTracks().forEach((track) => track.stop());
+          if (recordDestinationRef.current === captureDestination) recordDestinationRef.current = null;
+          if (recorderRef.current === recorder) recorderRef.current = null;
+          setRecording(false);
+        }
+      };
+
+      recorder.onerror = () => {
+        setExportError("Live recording failed.");
+        if (recorder.state === "recording") recorder.stop();
+      };
+
+      recorderRef.current = recorder;
+      recordDestinationRef.current = captureDestination;
+      recorder.start(250);
+      setRecording(true);
+      setExportError("");
+    } catch (error) {
+      if (destination) {
+        try { mixerNodesRef.current?.master.disconnect(destination); } catch { /* Already disconnected. */ }
+        destination.stream.getTracks().forEach((track) => track.stop());
+      }
+      setRecording(false);
+      setExportError(error instanceof Error ? error.message : "Could not start recording.");
+    }
+  };
+
+  const stopRecording = () => {
+    const recorder = recorderRef.current;
+    if (recorder && recorder.state !== "inactive") recorder.stop();
+  };
+
+  useEffect(() => {
+    if (!playing) return;
+    const context = contextRef.current;
+    const noise = noiseRef.current;
+    const mixerNodes = mixerNodesRef.current;
+    if (!context || !noise || !mixerNodes || context.state === "closed") return;
+
+    const uiTimers = uiTimersRef.current;
+    let songStep = 0;
+    let nextTime = context.currentTime + 0.05;
+    const scheduleAhead = () => {
+      while (nextTime < context.currentTime + 0.12) {
+        const currentBar = Math.floor(songStep / STEPS);
+        const currentStep = songStep % STEPS;
+        const stepDuration = getMusicStepDuration(bpmRef.current);
+        const barStartTime = nextTime - currentStep * stepDuration;
+        const scheduledTime = getMusicStepTime(
+          barStartTime, currentStep, bpmRef.current, swingRef.current
+        );
+
+        const filterCutoff = applyMusicAutomation(
+          mixerNodes,
+          automationRef.current,
+          mixerRef.current,
+          masterVolumeRef.current,
+          instrumentRef.current,
+          scheduledTime,
+          songStep,
+        );
+
+        if (metronomeRef.current && currentStep % 4 === 0) {
+          playMetronomeClick(
+            context, scheduledTime, currentStep === 0, mixerNodes.master
+          );
+        }
+
+        if (arrangementRef.current[currentBar]) {
+          const clip = barsRef.current[currentBar];
+          const isClipStep = currentStep >= clip.startStep && currentStep < clip.endStep;
+          for (const track of isClipStep ? getMusicTracksForStep(clip.pattern, currentStep) : []) {
+            playHit(context, noise, track, scheduledTime, mixerNodes.channels[track].gain, drumSamplesRef.current[track], drumSampleSettingsRef.current[track], currentStep);
+          }
+          for (const note of isClipStep ? getMusicNotesForStep(clip.notes, currentStep) : []) {
+            const noteEnd = getMusicStepTime(
+              barStartTime, Math.min(clip.endStep, currentStep + note.length), bpmRef.current, swingRef.current
+            );
+            if (mixerNodes.vst3Instrument && mixerNodes.vst3Worklet) {
+              const port = mixerNodes.vst3Worklet.port;
+              port.postMessage({
+                type: "midi",
+                eventType: "noteOn",
+                time: scheduledTime,
+                pitch: note.pitch,
+                velocity: Math.max(0, Math.min(1, note.velocity / 127)),
+                channel: 0,
+              });
+              port.postMessage({
+                type: "midi",
+                eventType: "noteOff",
+                time: noteEnd,
+                pitch: note.pitch,
+                velocity: 0,
+                channel: 0,
+              });
+            } else {
+              playMelodyNote(
+                context, note, scheduledTime, noteEnd - scheduledTime,
+                mixerNodes.channels.melody.gain,
+                { ...instrumentRef.current, filterCutoff }
+              );
+            }
+          }
+        }
+
+        const delay = Math.max(0, (scheduledTime - context.currentTime) * 1000);
+        let timer = 0;
+        timer = window.setTimeout(() => {
+          updateMusicPlayhead(studioRef.current, currentBar, currentStep);
+          if (currentStep === 0) setSelectedBar(currentBar);
+          uiTimersRef.current.delete(timer);
+        }, delay);
+        uiTimersRef.current.add(timer);
+
+        nextTime += stepDuration;
+        songStep = (songStep + 1) % (MUSIC_BARS * STEPS);
+      }
+    };
+    const interval = window.setInterval(scheduleAhead, 25);
+    scheduleAhead();
+
+    return () => {
+      window.clearInterval(interval);
+      uiTimers.forEach((timer) => window.clearTimeout(timer));
+      uiTimers.clear();
+    };
+  }, [playing]);
+
+  useEffect(() => {
+    const uiTimers = uiTimersRef.current;
+    return () => {
+      uiTimers.forEach((timer) => window.clearTimeout(timer));
+      uiTimers.clear();
+      if (contextRef.current && contextRef.current.state !== "closed") {
+        void contextRef.current.close();
+      }
+    };
+  }, []);
+
+  const clearPattern = () => updateSelectedBar((bar) => ({
+    ...bar, pattern: createEmptyMusicPattern(),
+  }));
+
+  const resetPattern = () => updateSelectedBar((bar) => ({
+    ...bar, pattern: createDefaultMusicPattern(),
+  }));
+
+  return (
+    <main className="music-studio" ref={studioRef}>
+      <header className="music-toolbar">
+        <div className="music-heading">
+          <div className="music-mark"><AudioLines size={22} /></div>
+          <div><span className="music-eyebrow">KATZ STUDIO / PRODUCTION</span><h1>Music Studio</h1></div>
+        </div>
+
+        <div className="music-transport">
+          <button className={`music-play-button ${playing ? "is-playing" : ""}`} onClick={playing ? stop : start} type="button" aria-label={playing ? "Stop playback" : "Start playback"} title="Play / Stop (Space)">
+            {playing ? <Square size={14} fill="currentColor" /> : <Play size={15} fill="currentColor" />}
+            {playing ? "Stop" : "Play"}
+          </button>
+
+          <div className="music-tempo">
+            <span className="music-control-label">TEMPO</span>
+            <div className="music-tempo-input">
+              <button type="button" aria-label="Decrease tempo" onClick={() => setTempo(bpm - 1)} disabled={bpm <= 60}><Minus size={13} /></button>
+              <input aria-label="Tempo in beats per minute" type="number" min="60" max="200" value={bpm}
+                onChange={(event) => { if (event.target.value !== "" && Number.isFinite(Number(event.target.value))) setTempo(Number(event.target.value)); }}
+                onBlur={() => setTempo(bpm)} />
+              <button type="button" aria-label="Increase tempo" onClick={() => setTempo(bpm + 1)} disabled={bpm >= 200}><Plus size={13} /></button>
+            </div>
+            <button type="button" className="music-tempo-tap" onClick={tapTempo}
+              title="Tap the beat; tempo averages the last four intervals">TAP TEMPO</button>
+          </div>
+
+          <div className="music-swing">
+            <label className="music-control-label" htmlFor="music-swing">SWING <strong>{swing}%</strong></label>
+            <input id="music-swing" type="range" min="0" max="100" step="1"
+              value={swing} aria-label="Swing amount"
+              onChange={(event) => setSwing(Number(event.target.value))} />
+          </div>
+
+          <div className="music-metronome">
+            <span className="music-control-label">METRONOME</span>
+            <button type="button" aria-pressed={metronome}
+              className={metronome ? "is-enabled" : ""}
+              onClick={() => setMetronome(!metronome)}>
+              {metronome ? "ON" : "OFF"}
+            </button>
+          </div>
+
+          <div className="music-meter"><span className="music-control-label">TIME</span><strong>4/4</strong></div>
+        </div>
+      </header>
+
+      <div className="music-export-controls">
+        <span className="music-control-label">EDIT</span>
+        <button type="button" disabled={!canUndo || exporting !== null || recording}
+          onClick={undoProject} title="Undo">
+          <Undo2 size={12} /> Undo
+        </button>
+        <button type="button" disabled={!canRedo || exporting !== null || recording}
+          onClick={redoProject} title="Redo">
+          <Redo2 size={12} /> Redo
+        </button>
+        <span className="music-control-label">PROJECT</span>
+        <label className="music-template-picker">
+          <span>STARTER</span>
+          <select
+            value={selectedTemplateId}
+            onChange={(event) => setSelectedTemplateId(event.currentTarget.value)}
+            aria-label="Starter project template"
+          >
+            {MUSIC_STARTER_TEMPLATES.map((template) => (
+              <option key={template.id} value={template.id}>{template.name}</option>
+            ))}
+          </select>
+        </label>
+        <button type="button" disabled={exporting !== null || recording}
+          onClick={applySelectedTemplate}>Apply Template</button>
+        <button type="button" disabled={exporting !== null || recording}
+          onClick={saveProjectFile}>Save Project</button>
+        <button type="button" disabled={exporting !== null || recording}
+          onClick={() => projectFileInputRef.current?.click()}>Load Project</button>
+        <input ref={projectFileInputRef} type="file" accept=".json,application/json"
+          hidden onChange={(event) => void loadProjectFile(event)} />
+        <span className="music-control-label">MIDI</span>
+        <button type="button" disabled={exporting !== null || recording}
+          onClick={saveMidiFile}>Export MIDI</button>
+        <button type="button" disabled={exporting !== null || recording}
+          onClick={() => midiFileInputRef.current?.click()}>Import MIDI</button>
+        <input ref={midiFileInputRef} type="file" accept=".mid,.midi,audio/midi,audio/x-midi"
+          hidden onChange={(event) => void loadMidiFile(event)} />
+        <span className="music-control-label">RENDER</span>
+        <label className="music-template-picker">
+          <span>RATE</span>
+          <select
+            value={exportSampleRate}
+            onChange={(event) => setExportSampleRate(Number(event.currentTarget.value))}
+            aria-label="Export sample rate"
+          >
+            <option value={44100}>44.1 kHz</option>
+            <option value={48000}>48 kHz</option>
+            <option value={96000}>96 kHz</option>
+          </select>
+        </label>
+        <label className="music-template-picker">
+          <span>WAV</span>
+          <select
+            value={exportBitDepth}
+            onChange={(event) => setExportBitDepth(Number(event.currentTarget.value) as 16 | 24 | 32)}
+            aria-label="WAV bit depth"
+          >
+            <option value={16}>16-bit</option>
+            <option value={24}>24-bit</option>
+            <option value={32}>32-bit</option>
+          </select>
+        </label>
+        <label className="music-template-picker">
+          <span>STEM</span>
+          <select
+            value={exportStemTrack}
+            onChange={(event) => setExportStemTrack(event.currentTarget.value as MusicMixerTrack)}
+            aria-label="Stem track"
+          >
+            {MIXER_TRACKS.map((track) => (
+              <option key={track} value={track}>
+                {track.charAt(0).toUpperCase() + track.slice(1)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button type="button" disabled={exporting !== null || recording}
+          onClick={() => void exportStem()}>
+          {exporting === "stem" ? "Rendering Stem..." : "Export Stem"}
+        </button>
+        <button type="button" disabled={exporting !== null || recording}
+          onClick={() => void exportSelectedBar()}>
+          {exporting === "bar" ? "Rendering Bar..." : "Export Selected Bar"}
+        </button>
+        <span className="music-control-label">EXPORT MIX</span>
+        <button type="button" disabled={exporting !== null}
+          onClick={() => recording ? stopRecording() : void startRecording()}>
+          {recording ? <><Square size={12} /> Stop Recording</> : <><Circle size={12} /> Record WAV</>}
+        </button>
+        <button type="button" disabled={exporting !== null}
+          onClick={() => void exportAudio("wav")}>
+          {exporting === "wav" ? "Rendering WAV..." : "Export WAV"}
+        </button>
+        <button type="button" disabled={exporting !== null}
+          onClick={() => void exportAudio("flac")}>
+          {exporting === "flac" ? "Rendering FLAC..." : "Export FLAC"}
+        </button>
+        {exportError && <span className="music-export-error" role="alert">{exportError}</span>}
+      </div>
+
+      <div className="music-content">
+        <div className="music-main-column">
+        <section className="music-rack">
+          <div className="music-rack-header">
+            <div><span className="music-eyebrow">STEP SEQUENCER</span><h2>Channel Rack</h2></div>
+            <span className="music-pattern-tag"><i /> PATTERN 01</span>
+          </div>
+
+          <div className="music-step-header">
+            <span>CHANNEL</span>
+            <div className="music-step-numbers">
+              {Array.from({ length: STEPS }, (_, i) => <span key={i}>{i % 4 === 0 ? i / 4 + 1 : ""}</span>)}
+            </div>
+          </div>
+
+          <div className="music-tracks">
+            {TRACKS.map((track) => {
+              const sampleSettings = drumSampleSettings[track.id];
+              return (
+              <div className="music-track-row" key={track.id}>
+                <div className="music-track-name">
+                  <i className={`music-track-color color-${track.id}`} />
+                  <div>
+                    <strong>{track.name}</strong>
+                    <small>{track.hint}</small>
+                    <div className="music-sample-actions">
+                      <span>{drumSamples[track.id] ? "CUSTOM WAV" : "SYNTH"}</span>
+                      <button
+                        type="button"
+                        onClick={() => void previewDrum(track.id)}
+                        title={`Preview ${track.name}`}
+                      >
+                        <Play size={9} /> Preview
+                      </button>
+                      <label htmlFor={`drum-sample-${track.id}`}>
+                        {drumSamples[track.id] ? "Replace" : "Load WAV"}
+                      </label>
+                      {drumSamples[track.id] && (
+                        <button type="button" onClick={() => clearDrumSample(track.id)}>
+                          Reset
+                        </button>
+                      )}
+                      <input
+                        id={`drum-sample-${track.id}`}
+                        className="music-sample-file"
+                        type="file"
+                        accept=".wav,audio/wav,audio/x-wav"
+                        onChange={(event) => void loadDrumSample(track.id, event)}
+                      />
+                    </div>
+                    {drumSamples[track.id] && (
+                      <>
+                      <div className="music-sample-settings">
+                        <label>
+                          <span>START</span>
+                          <input type="range" min="0"
+                            max={Math.max(0, sampleSettings.end - 0.01)} step="0.01"
+                            value={sampleSettings.start}
+                            onChange={(event) => updateDrumSampleSettings(track.id, { start: Number(event.currentTarget.value) })} />
+                          <output>{Math.round(sampleSettings.start * 100)}%</output>
+                        </label>
+                        <label>
+                          <span>END</span>
+                          <input type="range" min={Math.min(1, sampleSettings.start + 0.01)}
+                            max="1" step="0.01" value={sampleSettings.end}
+                            onChange={(event) => updateDrumSampleSettings(track.id, { end: Number(event.currentTarget.value) })} />
+                          <output>{Math.round(sampleSettings.end * 100)}%</output>
+                        </label>
+                        <label>
+                          <span>VOLUME</span>
+                          <input type="range" min="0" max="1" step="0.01"
+                            value={sampleSettings.volume}
+                            onChange={(event) => updateDrumSampleSettings(track.id, { volume: Number(event.currentTarget.value) })} />
+                          <output>{Math.round(sampleSettings.volume * 100)}%</output>
+                        </label>
+                      </div>
+                      <div className="music-slice-browser">
+                        <label className="music-slice-count">
+                          <span>SLICES</span>
+                          <select
+                            value={sampleSettings.slices}
+                            onChange={(event) => updateDrumSampleSettings(track.id, {
+                              slices: Number(event.currentTarget.value),
+                            })}
+                          >
+                            {[1, 2, 4, 8, 16].map((count) => (
+                              <option key={count} value={count}>{count}</option>
+                            ))}
+                          </select>
+                        </label>
+                        <div className="music-slice-buttons">
+                          {Array.from({ length: sampleSettings.slices }, (_, sliceIndex) => (
+                            <button
+                              key={sliceIndex}
+                              type="button"
+                              title={`Preview slice ${sliceIndex + 1}`}
+                              onClick={() => void previewDrum(track.id, sliceIndex)}
+                            >
+                              {String(sliceIndex + 1).padStart(2, "0")}
+                            </button>
+                          ))}
+                        </div>
+                        <small>Sequencer steps cycle through slices in order</small>
+                      </div>
+                      </>
+                    )}
+                  </div>
+                </div>
+                <div className="music-steps">
+                  {pattern[track.id].map((enabled, index) => (
+                    <button
+                      key={index}
+                      type="button"
+                      className={`music-step color-step-${track.id} ${enabled ? "is-on" : ""}`} data-step={index}
+                      onClick={() => toggleStep(track.id, index)}
+                      aria-label={`${track.name}, step ${index + 1}, ${enabled ? "on" : "off"}`}
+                      aria-pressed={enabled}
+                      title={`${track.name} · Step ${index + 1}`}
+                    />
+                  ))}
+                </div>
+              </div>
+              );
+            })}
+          </div>
+
+          <div className="music-rack-footer">
+            <div className="music-legend"><i /> Active step <span /> Playback position</div>
+            <div className="music-pattern-actions">
+              <button type="button" onClick={clearPattern}>Clear</button>
+              <button type="button" onClick={resetPattern}><RotateCcw size={12} /> Reset</button>
+            </div>
+          </div>
+        </section>
+
+        <MusicPianoRoll
+          notes={notes}
+          onToggleNote={toggleNote}
+          onUpdateNote={updateNote}
+          onMoveNote={moveNote}
+          onQuantizeNote={quantizeNote}
+          onDeleteNotes={deleteNotes}
+          onDuplicateNotes={duplicateNotes}
+          onPasteNotes={pasteNotes}
+          onTransposeNotes={transposeNotes}
+        />
+
+        <section className="music-playlist">
+          <div className="music-playlist-header">
+            <div><span className="music-eyebrow">ARRANGEMENT</span><h2>Playlist</h2></div>
+            <div className="music-playlist-actions">
+              <button type="button" className="music-playlist-action" onClick={copySelectedClip} title="Copy clip (Ctrl/Cmd+C)">Copy</button>
+              <button type="button" className="music-playlist-action" onClick={pasteClip} disabled={!clipClipboard} title="Paste clip (Ctrl/Cmd+V)">Paste</button>
+              <button type="button" className="music-playlist-action" onClick={clearSelectedClip} title="Clear selected clip (undo available)">Clear clip</button>
+              <button type="button" className="music-playlist-action" onClick={duplicateClipToNextBar} disabled={selectedBar >= MUSIC_BARS - 1}>Duplicate →</button>
+              <button type="button" className="music-playlist-action" onClick={() => setSelectedBars(Array.from({ length: MUSIC_BARS }, (_, i) => i))}>Select all</button>
+              <button type="button" className="music-playlist-action" onClick={clearSelectedClips} disabled={selectedBars.length === 0}>Clear selected</button>
+              <button type="button" className="music-playlist-action" onClick={() => updateSelectedClipsMute(true)} disabled={selectedBars.length === 0}>Mute selected</button>
+              <button type="button" className="music-playlist-action" onClick={() => updateSelectedClipsMute(false)} disabled={selectedBars.length === 0}>Unmute selected</button>
+            </div>
+          </div>
+          <div className="music-playlist-grid">
+            {arrangement.map((active, index) => (
+              <div
+                className={`music-playlist-item ${dropTargetBar === index ? "is-drop-target" : ""} ${selectedBars.includes(index) ? "is-multi-selected" : ""}`}
+                key={index}
+                onDragOver={(event) => {
+                  event.preventDefault();
+                  event.dataTransfer.dropEffect = "move";
+                  setDropTargetBar(index);
+                }}
+                onDrop={(event) => {
+                  event.preventDefault();
+                  setDropTargetBar(null);
+                  const source = Number.parseInt(event.dataTransfer.getData("text/plain"), 10);
+                  if (Number.isInteger(source)) moveClipBetweenBars(source, index);
+                }}
+              >
+                <button
+                  type="button"
+                  className={`music-playlist-bar ${active ? "is-active" : ""} ${selectedBar === index ? "is-selected" : ""}`} data-bar={index}
+                  onClick={(event) => {
+                    setSelectedBar(index);
+                    if (event.ctrlKey || event.metaKey) {
+                      setSelectedBars((current) => current.includes(index)
+                        ? current.filter((item) => item !== index)
+                        : [...current, index].sort((a, b) => a - b));
+                    } else {
+                      setSelectedBars([index]);
+                    }
+                  }}
+                  draggable
+                  onDragStart={(event) => {
+                    event.dataTransfer.effectAllowed = "move";
+                    event.dataTransfer.setData("text/plain", String(index));
+                  }}
+                  onDragEnd={() => setDropTargetBar(null)}
+                  aria-pressed={selectedBars.includes(index)}
+                  aria-label={`Select bar ${index + 1}`}
+                >
+                  <span>BAR {String(index + 1).padStart(2, "0")}</span>
+                  <strong>{selectedBar === index ? "Editing" : `Clip ${String(index + 1).padStart(2, "0")}`}</strong>
+                </button>
+                <button
+                  type="button"
+                  className={`music-playlist-mute ${active ? "" : "is-muted"}`}
+                  onClick={() => commitProject((current) => ({
+                    ...current,
+                    arrangement: toggleMusicBar(current.arrangement, index),
+                  }))}
+                  aria-pressed={!active}
+                  aria-label={`${active ? "Mute" : "Unmute"} bar ${index + 1}`}
+                >
+                  {active ? "Mute" : "Muted"}
+                </button>
+                <div className="music-clip-trim">
+                  <label>
+                    <span>IN</span>
+                    <input
+                      type="range" min="0" max={project.bars[index].endStep - 1}
+                      value={project.bars[index].startStep}
+                      aria-label={`Bar ${index + 1} trim start`}
+                      onChange={(event) => updateClipTrim(index, { startStep: Number(event.currentTarget.value) })}
+                    />
+                    <output>{project.bars[index].startStep + 1}</output>
+                  </label>
+                  <label>
+                    <span>OUT</span>
+                    <input
+                      type="range" min={project.bars[index].startStep + 1} max={STEPS}
+                      value={project.bars[index].endStep}
+                      aria-label={`Bar ${index + 1} trim end`}
+                      onChange={(event) => updateClipTrim(index, { endStep: Number(event.currentTarget.value) })}
+                    />
+                    <output>{project.bars[index].endStep}</output>
+                  </label>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <section className="music-control-panel music-automation-panel">
+          <div className="music-playlist-header">
+            <div><span className="music-eyebrow">TIMELINE CONTROL</span><h2>Automation</h2></div>
+            <span className="music-playlist-count">8 BARS</span>
+          </div>
+          <div className="music-automation-toolbar">
+            <label className="music-control-field">
+              <span>AUTOMATION TARGET</span>
+              <select
+                value={selectedAutomationTarget}
+                onChange={(event) => setSelectedAutomationTarget(
+                  event.currentTarget.value as MusicAutomationTarget
+                )}
+              >
+                {AUTOMATION_TARGETS.map((item) => (
+                  <option key={item.value} value={item.value}>{item.label}</option>
+                ))}
+              </select>
+            </label>
+            <span className="music-automation-point-count">
+              {project.automation.find((lane) => lane.target === selectedAutomationTarget)?.points.length ?? 0} points
+            </span>
+            <button
+              type="button"
+              className="music-playlist-action"
+              disabled={!project.automation.some((lane) => lane.target === selectedAutomationTarget)}
+              onClick={() => clearAutomationLane(selectedAutomationTarget)}
+            >Clear lane</button>
+          </div>
+          <MusicAutomationEditor
+            points={project.automation.find((lane) => lane.target === selectedAutomationTarget)?.points ?? []}
+            min={AUTOMATION_TARGETS.find((item) => item.value === selectedAutomationTarget)?.min ?? 0}
+            max={AUTOMATION_TARGETS.find((item) => item.value === selectedAutomationTarget)?.max ?? 1}
+            onAddPoint={(point) => updateAutomationPoint(selectedAutomationTarget, null, point)}
+            onMovePoint={(previousStep, point) =>
+              updateAutomationPoint(selectedAutomationTarget, previousStep, point)
+            }
+            onDeletePoint={(step) => deleteAutomationPoint(selectedAutomationTarget, step)}
+          />
+          <p className="music-automation-help">
+            Click the lane to add a point. Drag points to shape automation.
+            Right-click a point to remove it. Values interpolate between points.
+          </p>
+        </section>
+
+        <section className="music-control-panel">
+          <div className="music-playlist-header">
+            <div><span className="music-eyebrow">SOUND DESIGN</span><h2>Instrument</h2></div>
+            <span className="music-playlist-count">MELODY SYNTH</span>
+          </div>
+
+          <div className="music-instrument-preset-toolbar">
+            <label className="music-control-field">
+              <span>PRESET</span>
+              <select
+                value={selectedInstrumentPreset}
+                onChange={(event) => applyInstrumentPreset(event.currentTarget.value)}
+              >
+                <option value="manual">Manual / Current</option>
+                <optgroup label="Built-in">
+                  {MUSIC_BUILT_IN_PRESETS.map((preset) => (
+                    <option key={preset.name} value={`builtin:${preset.name}`}>{preset.name}</option>
+                  ))}
+                </optgroup>
+                <optgroup label="Saved presets">
+                  {instrument.presets.map((preset) => (
+                    <option key={preset.name} value={`custom:${preset.name}`}>{preset.name}</option>
+                  ))}
+                </optgroup>
+              </select>
+            </label>
+            <label className="music-control-field">
+              <span>PRESET NAME</span>
+              <input
+                type="text"
+                maxLength={32}
+                value={newInstrumentPresetName}
+                onChange={(event) => setNewInstrumentPresetName(event.currentTarget.value)}
+              />
+            </label>
+            <button
+              type="button"
+              className="music-playlist-action"
+              disabled={!newInstrumentPresetName.trim()}
+              onClick={saveInstrumentPreset}
+            >Save preset</button>
+            {selectedInstrumentPreset.startsWith("custom:") && (
+              <button
+                type="button"
+                className="music-playlist-action"
+                onClick={deleteSelectedInstrumentPreset}
+              >Delete preset</button>
+            )}
+          </div>
+
+          <div className="music-control-grid">
+            <label className="music-control-field">
+              <span>WAVEFORM</span>
+              <select value={instrument.waveform}
+                onChange={(event) => updateInstrument({ waveform: event.currentTarget.value as Project["instrument"]["waveform"] })}>
+                <option value="sine">Sine</option>
+                <option value="triangle">Triangle</option>
+                <option value="square">Square</option>
+                <option value="sawtooth">Sawtooth</option>
+              </select>
+            </label>
+            <label className="music-control-field">
+              <span>LAYER WAVEFORM</span>
+              <select value={instrument.layerWaveform}
+                onChange={(event) => updateInstrument({ layerWaveform: event.currentTarget.value as Project["instrument"]["layerWaveform"] })}>
+                <option value="off">Off</option>
+                <option value="sine">Sine</option>
+                <option value="triangle">Triangle</option>
+                <option value="square">Square</option>
+                <option value="sawtooth">Sawtooth</option>
+              </select>
+            </label>
+            <label className="music-control-field">
+              <span>LAYER MIX <output>{Math.round(instrument.layerMix * 100)}%</output></span>
+              <input type="range" min="0" max="1" step="0.01"
+                value={instrument.layerMix}
+                disabled={instrument.layerWaveform === "off"}
+                onChange={(event) => updateInstrument({ layerMix: Number(event.currentTarget.value) })} />
+            </label>
+            <label className="music-control-field">
+              <span>LAYER DETUNE <output>{instrument.layerDetune} cents</output></span>
+              <input type="range" min="-100" max="100" step="1"
+                value={instrument.layerDetune}
+                disabled={instrument.layerWaveform === "off"}
+                onChange={(event) => updateInstrument({ layerDetune: Number(event.currentTarget.value) })} />
+            </label>
+            <label className="music-control-field">
+              <span>FILTER CUTOFF <output>{instrument.filterCutoff} Hz</output></span>
+              <input type="range" min="100" max="12000" step="50"
+                value={instrument.filterCutoff}
+                onChange={(event) => updateInstrument({ filterCutoff: Number(event.currentTarget.value) })} />
+            </label>
+            <label className="music-control-field">
+              <span>RESONANCE <output>{instrument.resonance.toFixed(1)}</output></span>
+              <input type="range" min="0.1" max="12" step="0.1"
+                value={instrument.resonance}
+                onChange={(event) => updateInstrument({ resonance: Number(event.currentTarget.value) })} />
+            </label>
+            <label className="music-control-field">
+              <span>ATTACK <output>{instrument.attack.toFixed(2)} s</output></span>
+              <input type="range" min="0.001" max="2" step="0.001"
+                value={instrument.attack}
+                onChange={(event) => updateInstrument({ attack: Number(event.currentTarget.value) })} />
+            </label>
+            <label className="music-control-field">
+              <span>DECAY <output>{instrument.decay.toFixed(2)} s</output></span>
+              <input type="range" min="0.001" max="2" step="0.001"
+                value={instrument.decay}
+                onChange={(event) => updateInstrument({ decay: Number(event.currentTarget.value) })} />
+            </label>
+            <label className="music-control-field">
+              <span>SUSTAIN <output>{Math.round(instrument.sustain * 100)}%</output></span>
+              <input type="range" min="0" max="1" step="0.01"
+                value={instrument.sustain}
+                onChange={(event) => updateInstrument({ sustain: Number(event.currentTarget.value) })} />
+            </label>
+            <label className="music-control-field">
+              <span>RELEASE <output>{instrument.release.toFixed(2)} s</output></span>
+              <input type="range" min="0.005" max="3" step="0.005"
+                value={instrument.release}
+                onChange={(event) => updateInstrument({ release: Number(event.currentTarget.value) })} />
+            </label>
+          </div>
+        </section>
+
+        <section className="music-control-panel">
+          <div className="music-playlist-header">
+            <div><span className="music-eyebrow">AUDIO PROCESSING</span><h2>Effects</h2></div>
+            <span className="music-playlist-count">GLOBAL BUS</span>
+          </div>
+          <div className="music-control-grid">
+            <label className="music-control-field">
+              <span>LOW EQ <output>{effects.eqLow > 0 ? "+" : ""}{effects.eqLow.toFixed(1)} dB</output></span>
+              <input type="range" min="-18" max="18" step="0.5" value={effects.eqLow}
+                onChange={(event) => updateEffects({ eqLow: Number(event.currentTarget.value) })} />
+            </label>
+            <label className="music-control-field">
+              <span>MID EQ <output>{effects.eqMid > 0 ? "+" : ""}{effects.eqMid.toFixed(1)} dB</output></span>
+              <input type="range" min="-18" max="18" step="0.5" value={effects.eqMid}
+                onChange={(event) => updateEffects({ eqMid: Number(event.currentTarget.value) })} />
+            </label>
+            <label className="music-control-field">
+              <span>HIGH EQ <output>{effects.eqHigh > 0 ? "+" : ""}{effects.eqHigh.toFixed(1)} dB</output></span>
+              <input type="range" min="-18" max="18" step="0.5" value={effects.eqHigh}
+                onChange={(event) => updateEffects({ eqHigh: Number(event.currentTarget.value) })} />
+            </label>
+            <label className="music-control-field music-effect-toggle">
+              <span>COMPRESSOR</span>
+              <input type="checkbox" checked={effects.compressorEnabled}
+                onChange={(event) => updateEffects({ compressorEnabled: event.currentTarget.checked })} />
+            </label>
+            <label className="music-control-field">
+              <span>THRESHOLD <output>{effects.compressorThreshold} dB</output></span>
+              <input type="range" min="-60" max="0" step="1" value={effects.compressorThreshold}
+                disabled={!effects.compressorEnabled}
+                onChange={(event) => updateEffects({ compressorThreshold: Number(event.currentTarget.value) })} />
+            </label>
+            <label className="music-control-field">
+              <span>RATIO <output>{effects.compressorRatio.toFixed(1)}:1</output></span>
+              <input type="range" min="1" max="20" step="0.5" value={effects.compressorRatio}
+                disabled={!effects.compressorEnabled}
+                onChange={(event) => updateEffects({ compressorRatio: Number(event.currentTarget.value) })} />
+            </label>
+            <label className="music-control-field">
+              <span>ATTACK <output>{Math.round(effects.compressorAttack * 1000)} ms</output></span>
+              <input type="range" min="0.001" max="0.2" step="0.001" value={effects.compressorAttack}
+                disabled={!effects.compressorEnabled}
+                onChange={(event) => updateEffects({ compressorAttack: Number(event.currentTarget.value) })} />
+            </label>
+            <label className="music-control-field">
+              <span>RELEASE <output>{Math.round(effects.compressorRelease * 1000)} ms</output></span>
+              <input type="range" min="0.01" max="1" step="0.01" value={effects.compressorRelease}
+                disabled={!effects.compressorEnabled}
+                onChange={(event) => updateEffects({ compressorRelease: Number(event.currentTarget.value) })} />
+            </label>
+            <label className="music-control-field">
+              <span>DELAY MIX <output>{Math.round(effects.delayMix * 100)}%</output></span>
+              <input type="range" min="0" max="1" step="0.01" value={effects.delayMix}
+                onChange={(event) => updateEffects({ delayMix: Number(event.currentTarget.value) })} />
+            </label>
+            <label className="music-control-field">
+              <span>DELAY TIME <output>{Math.round(effects.delayTime * 1000)} ms</output></span>
+              <input type="range" min="0.05" max="1" step="0.01" value={effects.delayTime}
+                onChange={(event) => updateEffects({ delayTime: Number(event.currentTarget.value) })} />
+            </label>
+            <label className="music-control-field">
+              <span>FEEDBACK <output>{Math.round(effects.delayFeedback * 100)}%</output></span>
+              <input type="range" min="0" max="0.85" step="0.01" value={effects.delayFeedback}
+                onChange={(event) => updateEffects({ delayFeedback: Number(event.currentTarget.value) })} />
+            </label>
+            <label className="music-control-field">
+              <span>REVERB MIX <output>{Math.round(effects.reverbMix * 100)}%</output></span>
+              <input type="range" min="0" max="1" step="0.01" value={effects.reverbMix}
+                onChange={(event) => updateEffects({ reverbMix: Number(event.currentTarget.value) })} />
+            </label>
+          </div>
+        </section>
+
+        <section className="music-mixer">
+          <div className="music-playlist-header">
+            <div><span className="music-eyebrow">AUDIO CONTROL</span><h2>Mixer</h2></div>
+            <span className="music-playlist-count">4 CHANNELS</span>
+          </div>
+          <div className="music-master-volume">
+            <div className="music-master-heading">
+              <label htmlFor="music-master-volume">MASTER VOLUME</label>
+              <strong>{Math.round(masterVolume * 100)}%</strong>
+            </div>
+            <input id="music-master-volume" type="range" min="0" max="1" step="0.01"
+              value={masterVolume} aria-label="Master volume"
+              onChange={(event) => setMasterVolume(Number(event.currentTarget.value))} />
+          </div>
+          <div className="music-mixer-grid">
+            {MIXER_TRACKS.map((track) => {
+              const settings = mixer[track];
+              return (
+                <div className="music-mixer-channel" key={track}>
+                  <div className="music-mixer-channel-title">
+                    <strong>{track === "hat" ? "Closed Hat" : track[0].toUpperCase() + track.slice(1)}</strong>
+                    <span>{Math.round(settings.volume * 100)}%</span>
+                  </div>
+                  <label className="music-mixer-control">
+                    <span>VOLUME</span>
+                    <input type="range" min="0" max="1" step="0.01"
+                      value={settings.volume}
+                      onChange={(event) => updateMixer(track, { volume: Number(event.currentTarget.value) })}
+                    />
+                  </label>
+                  <label className="music-mixer-control">
+                    <span>PAN</span>
+                    <input type="range" min="-1" max="1" step="0.01"
+                      value={settings.pan}
+                      onChange={(event) => updateMixer(track, { pan: Number(event.currentTarget.value) })}
+                    />
+                  </label>
+                  <label className="music-mixer-control">
+                    <span>DELAY SEND <output>{Math.round(settings.delaySend * 100)}%</output></span>
+                    <input type="range" min="0" max="1" step="0.01"
+                      value={settings.delaySend}
+                      onChange={(event) => updateMixer(track, { delaySend: Number(event.currentTarget.value) })}
+                    />
+                  </label>
+                  <label className="music-mixer-control">
+                    <span>REVERB SEND <output>{Math.round(settings.reverbSend * 100)}%</output></span>
+                    <input type="range" min="0" max="1" step="0.01"
+                      value={settings.reverbSend}
+                      onChange={(event) => updateMixer(track, { reverbSend: Number(event.currentTarget.value) })}
+                    />
+                  </label>
+                  <div className="music-mixer-buttons">
+                    <button type="button" className={settings.muted ? "is-active" : ""}
+                      aria-pressed={settings.muted}
+                      onClick={() => updateMixer(track, { muted: !settings.muted })}>MUTE</button>
+                    <button type="button" className={settings.solo ? "is-active" : ""}
+                      aria-pressed={settings.solo}
+                      onClick={() => updateMixer(track, { solo: !settings.solo })}>SOLO</button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+        </div>
+
+        <aside className="music-sidebar">
+          <section className="music-side-section">
+            <span className="music-eyebrow">PROJECT</span>
+            <h2>Untitled beat</h2>
+            <p>Each Playlist bar has its own drum and melody clip. Select a bar to edit it.</p>
+            <div className="music-stats">
+              <div><small>LENGTH</small><strong>8 BARS</strong></div>
+              <div><small>METER</small><strong>4 / 4</strong></div>
+            </div>
+          </section>
+
+          <section className="music-side-section">
+            <span className="music-eyebrow">SOUND ENGINE</span>
+            <div className="music-synth-label"><Volume2 size={15} /><strong>Built-in drum synth</strong></div>
+            <p>Kick, snare, hi-hat and a melodic synth are generated in real time. No external samples are required.</p>
+          </section>
+
+          <Vst3Panel
+            onPluginChange={handleVst3PluginChange}
+            onPluginStateSave={handleVst3PluginStateSave}
+          />
+
+          <section className="music-side-section music-modules">
+            <span className="music-eyebrow">WORKSPACE MODULES</span>
+            <div><i>01</i><strong>Step Sequencer</strong><em>Ready</em></div>
+            <div><i>02</i><strong>Piano Roll</strong><em>Ready</em></div>
+            <div><i>03</i><strong>Playlist</strong><em>Ready</em></div>
+            <div><i>04</i><strong>Mixer</strong><em>Ready</em></div>
+          </section>
+        </aside>
+      </div>
+
+      <footer className="music-statusbar">
+        <span className="music-engine-state"><i className={playing ? "is-running" : ""} />{playing ? "Audio engine running" : "Audio engine ready"}</span>
+        <span>{bpm} BPM <b>·</b> 4/4 <b>·</b> 8 bars <b>·</b> 16 steps <b>·</b> {notes.length} notes</span>
+        {audioError && <span className="music-error" role="alert">{audioError}</span>}
+      </footer>
+    </main>
+  );
+}

@@ -84,3 +84,4 @@ test-results/
 /src/assets/vite.svg
 /release/
 /desktop-resources/
+/native/vst3-host/build/
