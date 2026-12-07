@@ -514,7 +514,7 @@ static int runServer(const std::string& path)
 {
 #if defined(__APPLE__)
     if (!KatzVst3Mac::initialize()) {
-        std::cout << "{\\"ok\\":false,\\"error\\":\\"Could not initialize Cocoa\\"}"
+        std::cout << "{\"ok\":false,\"error\":\"Could not initialize Cocoa\"}"
                   << std::endl;
         return 1;
     }
@@ -600,7 +600,7 @@ static int runServer(const std::string& path)
             return 1;
         }
 
-        FUnknownPtr<IAudioProcessor> processor = component;
+        FUnknownPtr<IAudioProcessor> processor(component.get());
         if (!processor) {
             std::cout << "{\"ok\":false,\"error\":\"Plugin has no audio processor interface\"}"
                       << std::endl;

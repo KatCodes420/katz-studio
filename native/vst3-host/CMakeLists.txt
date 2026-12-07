@@ -125,6 +125,7 @@ function(configure_katz_vst3_host target source)
     endif()
 
     if(WIN32)
+        target_compile_definitions(${target} PRIVATE NOMINMAX)
         target_link_libraries(${target} PRIVATE ws2_32)
     endif()
 endfunction()
