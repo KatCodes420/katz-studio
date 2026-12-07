@@ -2,11 +2,21 @@
 
 **DRAW • ANIMATE • EDIT • COMPOSE**
 
-A local-first creative workspace for vector drawing, 2D animation, and multitrack video and audio editing.
+A local-first creative workspace for music composition, vector drawing, 2D animation, and multitrack video and audio editing.
 
-**Latest release: 0.3.0** · [Downloads](https://github.com/KatCodes420/katz-studio/releases)
+**Latest release: 0.4.0** · [Downloads](https://github.com/KatCodes420/katz-studio/releases)
 
-## What's New in 0.3.0
+## What's New in 0.4.0
+
+- **Music Studio:** Eight-bar arrangements, independent drum and melody clips, and a 16-step sequencer with tempo, swing and metronome controls.
+- **Piano Roll and MIDI:** Note editing, quantization, velocity controls, MIDI import and export.
+- **Synthesizer and mixer:** ADSR envelopes, oscillator layering, presets, volume, pan and effect sends.
+- **Audio effects and automation:** Delay, reverb, EQ, compressor and automation lanes.
+- **Samples and plugins:** WAV loading, trimming, volume, slicing and VST3 plugin integration through the native host.
+- **Playback workflow:** Sticky transport toolbar and Spacebar Play/Stop shortcut.
+- **Desktop packages:** Linux AppImage, Windows installer and portable executable, macOS Intel DMG and Apple Silicon DMG.
+
+## Other creative tools
 
 - **2D Animation Studio:** Vector, text, and image layers; keyframed transforms and opacity; easing; Bezier motion paths; onion skin; GIF, animated WebP, APNG, H.264 MP4, PNG sequence ZIP, and Lottie exports.
 - **Drawing and brushes:** Pressure-, tilt-, and speed-aware dynamics for supported pens; stabilization; taper; calligraphy; symmetry; custom brush presets with import/export.
