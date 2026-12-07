@@ -1,13 +1,66 @@
-import { app, BrowserWindow, Menu, dialog, shell } from "electron";
+import { app, BrowserWindow, Menu, dialog, ipcMain, shell } from "electron";
 import { once } from "node:events";
 import { createRequire } from "node:module";
 import path from "node:path";
+import {
+  getVst3Status,
+  loadVst3Host,
+  sendVst3Command,
+  processVst3AudioBlock,
+  stopVst3Host
+} from "./vst3-manager.mjs";
 
 const require = createRequire(import.meta.url);
 
 let mainWindow = null;
 let videoServer = null;
 let appUrl = null;
+let vst3ShutdownStarted = false;
+
+
+function assertTrustedVst3Sender(event) {
+  if (!mainWindow || event.sender !== mainWindow.webContents) {
+    throw new Error("Untrusted VST3 IPC sender.");
+  }
+}
+
+ipcMain.handle("katz:vst3:load", async event => {
+  assertTrustedVst3Sender(event);
+
+  const selection = await dialog.showOpenDialog(mainWindow, {
+    title: "Select a VST3 plugin bundle",
+    properties: [
+      "openDirectory",
+      ...(process.platform === "darwin" ? ["treatPackageAsDirectory"] : [])
+    ],
+  });
+
+  if (selection.canceled || !selection.filePaths[0]) {
+    return { ok: false, cancelled: true };
+  }
+
+  return loadVst3Host(selection.filePaths[0]);
+});
+
+ipcMain.handle("katz:vst3:command", (event, request) => {
+  assertTrustedVst3Sender(event);
+  return sendVst3Command(request);
+});
+
+ipcMain.handle("katz:vst3:audio", (event, left, right, events) => {
+  assertTrustedVst3Sender(event);
+  return processVst3AudioBlock(left, right, events);
+});
+
+ipcMain.handle("katz:vst3:status", event => {
+  assertTrustedVst3Sender(event);
+  return getVst3Status();
+});
+
+ipcMain.handle("katz:vst3:unload", async event => {
+  assertTrustedVst3Sender(event);
+  return stopVst3Host();
+});
 
 app.setName("KatZ Studio");
 app.setAppUserModelId("com.katcodes420.katzstudio");
@@ -40,6 +93,7 @@ function createMainWindow() {
     autoHideMenuBar: true,
     backgroundColor: "#111116",
     webPreferences: {
+      preload: path.join(app.getAppPath(), "electron", "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true
@@ -222,7 +276,14 @@ if (!hasSingleInstance) {
     }
   });
 
-  app.on("before-quit", () => {
+  app.on("before-quit", event => {
+    if (getVst3Status().running && !vst3ShutdownStarted) {
+      event.preventDefault();
+      vst3ShutdownStarted = true;
+      void stopVst3Host().finally(() => app.quit());
+      return;
+    }
+
     if (videoServer?.listening) {
       videoServer.close();
     }

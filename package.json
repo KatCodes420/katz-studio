@@ -1,7 +1,7 @@
 {
   "name": "katz-studio",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -21,12 +21,15 @@
     "test:drawing": "node scripts/test-drawing.cjs",
     "test:brush-presets": "node scripts/test-brush-presets.cjs",
     "test:layers": "node scripts/test-layers.cjs",
-    "test:appearance": "node scripts/test-appearance.cjs"
+    "test:appearance": "node scripts/test-appearance.cjs",
+    "test:music": "node scripts/test-music.cjs && node scripts/test-midi.cjs",
+    "test:midi": "node scripts/test-midi.cjs"
   },
   "dependencies": {
     "fflate": "^0.8.3",
     "gifenc": "^1.0.3",
     "idb-keyval": "^6.3.0",
+    "libflacjs": "^5.6.0",
     "lucide-react": "^1.86.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -92,7 +95,13 @@
         }
       ],
       "category": "AudioVideo",
-      "syncDesktopName": true
+      "syncDesktopName": true,
+      "extraResources": [
+        {
+          "from": "desktop-resources/linux/bin",
+          "to": "bin"
+        }
+      ]
     },
     "win": {
       "target": [
@@ -107,6 +116,12 @@
           "arch": [
             "x64"
           ]
+        }
+      ],
+      "extraResources": [
+        {
+          "from": "desktop-resources/win32/bin",
+          "to": "bin"
         }
       ]
     },
@@ -123,7 +138,19 @@
         }
       ],
       "category": "public.app-category.video",
-      "artifactName": "${productName}-${version}-${arch}.${ext}"
+      "artifactName": "${productName}-${version}-${arch}.${ext}",
+      "hardenedRuntime": true,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.inherit.plist",
+      "binaries": [
+        "Contents/Resources/bin/katz-vst3-server"
+      ],
+      "extraResources": [
+        {
+          "from": "desktop-resources/darwin/bin",
+          "to": "bin"
+        }
+      ]
     }
   },
   "description": "Local-first creative studio for drawing, animation, video and audio editing.",

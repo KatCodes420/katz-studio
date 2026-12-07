@@ -1,0 +1,75 @@
+export {};
+
+declare global {
+  interface Vst3Parameter {
+    id: number;
+    name: string;
+    unit: string;
+    normalized: number;
+    plain: number;
+    flags: number;
+    stepCount: number;
+    readOnly: boolean;
+  }
+
+  interface Vst3Response {
+    ok: boolean;
+    error?: string;
+    cancelled?: boolean;
+    event?: string;
+    plugin?: string;
+    classId?: string;
+    parameters?: Vst3Parameter[];
+    id?: number;
+    normalized?: number;
+    plain?: number;
+    audio?: boolean;
+    editorOpen?: boolean;
+    editorAttached?: boolean;
+    parameterRevision?: number;
+    sampleRate?: number;
+    maxBlock?: number;
+    left?: ArrayBuffer;
+    right?: ArrayBuffer;
+    component?: string;
+    controller?: string;
+  }
+
+  interface Window {
+    katzVst3?: {
+      loadPlugin: () => Promise<Vst3Response>;
+      sendCommand: (request:
+        | { action: "parameters" }
+        | { action: "openEditor" }
+        | { action: "closeEditor" }
+        | { action: "editorStatus" }
+        | { action: "saveState" }
+        | { action: "loadState"; component: string; controller: string }
+        | { action: "get"; id: number }
+        | { action: "set"; id: number; value: number }
+      ) => Promise<Vst3Response>;
+      processAudioBlock: (
+        left: ArrayBuffer,
+        right: ArrayBuffer,
+        events?: Array<{
+          sampleOffset: number;
+          type: "noteOn" | "noteOff";
+          channel: number;
+          pitch: number;
+          velocity: number;
+        }>,
+      ) => Promise<Vst3Response>;
+      getStatus: () => Promise<{
+        running: boolean;
+        loaded: boolean;
+        audioReady: boolean;
+        editorOpen: boolean;
+        instrument: boolean;
+        classId: string | null;
+        plugin: string | null;
+        path: string | null;
+      }>;
+      unloadPlugin: () => Promise<{ ok: boolean; loaded: boolean }>;
+    };
+  }
+}
