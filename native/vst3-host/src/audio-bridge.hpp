@@ -99,7 +99,7 @@ public:
 
         inputBusCount_ = component_->getBusCount(
             MediaTypes::kAudio, BusDirections::kInput);
-        const int32 outputBusCount = component_->getBusCount(
+        const Steinberg::int32 outputBusCount = component_->getBusCount(
             MediaTypes::kAudio, BusDirections::kOutput);
 
         if (inputBusCount_ < 0 || inputBusCount_ > 1 || outputBusCount != 1) {
@@ -138,7 +138,7 @@ public:
         ProcessSetup setup {
             kRealtime,
             kSample32,
-            static_cast<int32>(MaxFrames),
+            static_cast<Steinberg::int32>(MaxFrames),
             SampleRate
         };
 
@@ -430,7 +430,7 @@ private:
 
                 Steinberg::Vst::Event event {};
                 event.busIndex = 0;
-                event.sampleOffset = static_cast<int32>(sampleOffset);
+                event.sampleOffset = static_cast<Steinberg::int32>(sampleOffset);
                 event.ppqPosition = 0.0;
                 event.flags = 0;
 
@@ -487,11 +487,11 @@ private:
                 Steinberg::Vst::ParameterChanges blockParameterChanges(1024);
                 const auto pendingChanges = parameterChanges_.take();
                 for (const auto& change : pendingChanges) {
-                    int32 queueIndex = 0;
+                    Steinberg::int32 queueIndex = 0;
                     auto* queue = blockParameterChanges.addParameterData(
                         change.id, queueIndex);
                     if (queue) {
-                        int32 pointIndex = 0;
+                        Steinberg::int32 pointIndex = 0;
                         queue->addPoint(0, change.value, pointIndex);
                     }
                 }
@@ -514,7 +514,7 @@ private:
                 Steinberg::Vst::ProcessData data {};
                 data.processMode = Steinberg::Vst::kRealtime;
                 data.symbolicSampleSize = Steinberg::Vst::kSample32;
-                data.numSamples = static_cast<int32>(frames);
+                data.numSamples = static_cast<Steinberg::int32>(frames);
                 data.numInputs = inputBusCount_;
                 data.numOutputs = 1;
                 data.inputs = inputBusCount_ == 1 ? &inputBus : nullptr;
@@ -555,7 +555,7 @@ private:
     Steinberg::Vst::IAudioProcessor* processor_;
     std::mutex& processorMutex_;
     ParameterChangeQueue& parameterChanges_;
-    int32 inputBusCount_ = 0;
+    Steinberg::int32 inputBusCount_ = 0;
     SocketHandle listenFd_ = InvalidSocket;
     std::atomic<SocketHandle> clientFd_ {InvalidSocket};
     std::atomic<bool> running_ {false};

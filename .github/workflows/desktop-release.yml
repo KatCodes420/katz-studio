@@ -93,6 +93,12 @@ jobs:
           fi
           echo "KATZ_MAC_ARCH=$expected" >> "$GITHUB_ENV"
 
+      - name: Install Linux VST3 host dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libx11-dev
+
       - name: Build native VST3 host
         shell: bash
         run: |
