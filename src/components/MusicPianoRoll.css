@@ -1,0 +1,354 @@
+/* Piano Roll */
+.music-piano {
+  overflow: hidden;
+  border: 1px solid #303951;
+  border-radius: 11px;
+  background: #1a2030;
+  box-shadow: 0 10px 32px #0002;
+}
+.music-piano-header {
+  min-height: 76px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 19px;
+  border-bottom: 1px solid #303951;
+  background: #20283a;
+}
+.music-piano-header h2 {
+  margin: 4px 0 3px;
+  color: #edf0fa;
+  font-size: 16px;
+  font-weight: 720;
+}
+.music-piano-header p {
+  margin: 0;
+  color: #8995ae;
+  font-size: 10px;
+}
+.music-piano-range {
+  flex: 0 0 auto;
+  padding: 6px 9px;
+  border: 1px solid #3c496b;
+  border-radius: 5px;
+  color: #cbd4f5;
+  background: #28334f;
+  font-size: 10px;
+  font-weight: 750;
+}
+.music-piano-scroll {
+  display: flex;
+  max-height: 510px;
+  overflow: auto;
+  background: #111827;
+  scrollbar-color: #465371 #171e2e;
+  scrollbar-width: thin;
+}
+.music-piano-keys {
+  position: sticky;
+  left: 0;
+  z-index: 3;
+  width: 52px;
+  flex: 0 0 52px;
+  background: #171d2b;
+  box-shadow: 3px 0 8px #0003;
+}
+.music-piano-keys-spacer,
+.music-piano-step-header {
+  height: 31px;
+  border-bottom: 1px solid #303951;
+  background: #171d2b;
+}
+.music-piano-key {
+  height: 27px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-right: 7px;
+  border-bottom: 1px solid #303951;
+  color: #8f9ab3;
+  background: #e4e8f0;
+  font-size: 9px;
+  font-weight: 650;
+}
+.music-piano-key.is-black {
+  color: #bac3d8;
+  background: #343e56;
+}
+.music-piano-key.is-c {
+  border-top: 1px solid #9aa8dc;
+}
+.music-piano-timeline {
+  min-width: 640px;
+  flex: 1 0 640px;
+}
+.music-piano-step-header,
+.music-piano-row {
+  display: grid;
+  grid-template-columns: repeat(16, minmax(0, 1fr));
+}
+.music-piano-step-header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: 31px;
+  align-items: center;
+  background: #171d2b;
+}
+.music-piano-step-header span {
+  color: #66738e;
+  text-align: center;
+  font-size: 9px;
+  font-weight: 750;
+}
+.music-piano-step-header span.is-beat {
+  color: #b6c1df;
+}
+.music-piano-row {
+  position: relative;
+  height: 27px;
+  grid-template-rows: 27px;
+}
+.music-piano-row.is-black-row {
+  background: #171f31;
+}
+.music-piano-row.is-c-row {
+  border-top: 1px solid #596a9a;
+}
+.music-piano-cell {
+  grid-row: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-right: 1px solid #303951;
+  border-bottom: 1px solid #303951;
+  background: #252e40;
+  cursor: crosshair;
+}
+.music-piano-row.is-black-row .music-piano-cell {
+  background: #1d273a;
+}
+.music-piano-cell:hover:not(:disabled) {
+  background: #394968;
+}
+.music-piano-cell.is-playhead {
+  background: #566a9e55 !important;
+  box-shadow: inset 1px 0 #9eafff, inset -1px 0 #9eafff;
+}
+.music-piano-cell.is-covered {
+  cursor: default;
+}
+.music-piano-note {
+  grid-row: 1;
+  z-index: 1;
+  min-width: 0;
+  align-self: stretch;
+  margin: 3px 2px;
+  overflow: hidden;
+  padding: 0 5px;
+  border: 1px solid #9aabff;
+  border-radius: 4px;
+  color: #fff;
+  background: linear-gradient(180deg, #8094e5, #5269ba);
+  text-align: left;
+  font-size: 9px;
+  font-weight: 800;
+  cursor: pointer;
+  box-shadow: 0 1px 3px #0005;
+}
+.music-piano-note:hover {
+  border-color: #dce3ff;
+  background: linear-gradient(180deg, #9aabfa, #657bd0);
+}
+.music-piano-note.is-selected {
+  outline: 2px solid #f5f6ff;
+  outline-offset: 1px;
+  background: linear-gradient(180deg, #a4b3ff, #7186dc);
+}
+.music-piano-editor {
+  min-height: 61px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 17px;
+  padding: 10px 16px;
+  border-top: 1px solid #303951;
+  background: #171d2b;
+}
+.music-piano-selected {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: #e4e9fb;
+  font-size: 11px;
+}
+.music-piano-selected-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 3px;
+  background: #899cff;
+}
+.music-piano-selected small {
+  color: #7e8ba8;
+  font-size: 8px;
+  font-weight: 800;
+}
+.music-piano-length,
+.music-piano-velocity {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.music-piano-length > span,
+.music-piano-velocity > span {
+  color: #8793ad;
+  font-size: 8px;
+  font-weight: 800;
+  letter-spacing: .7px;
+}
+.music-piano-length > div {
+  display: flex;
+  align-items: center;
+  height: 25px;
+  overflow: hidden;
+  border: 1px solid #3a455d;
+  border-radius: 5px;
+  background: #101624;
+}
+.music-piano-length button {
+  width: 25px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  color: #b6c2df;
+  background: transparent;
+  cursor: pointer;
+}
+.music-piano-length button:hover:not(:disabled) {
+  color: #fff;
+  background: #303b59;
+}
+.music-piano-length button:disabled {
+  opacity: .3;
+  cursor: not-allowed;
+}
+.music-piano-length input {
+  width: 34px;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  color: #edf0fb;
+  background: transparent;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 750;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+.music-piano-length input::-webkit-inner-spin-button,
+.music-piano-length input::-webkit-outer-spin-button {
+  appearance: none;
+}
+.music-piano-velocity {
+  min-width: 130px;
+}
+.music-piano-velocity > span {
+  display: flex;
+  justify-content: space-between;
+}
+.music-piano-velocity strong {
+  color: #dce3fa;
+  font-variant-numeric: tabular-nums;
+}
+.music-piano-velocity input {
+  width: 138px;
+  accent-color: #899cff;
+}
+.music-piano-delete {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  padding: 7px 9px;
+  border: 1px solid #654453;
+  border-radius: 5px;
+  color: #e5aabc;
+  background: #382631;
+  font-size: 9px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.music-piano-delete:hover {
+  border-color: #a97085;
+  color: #fff;
+  background: #563342;
+}
+.music-piano-hint {
+  color: #8793ad;
+  font-size: 10px;
+}
+@media (max-width: 760px) {
+  .music-piano-header { align-items: flex-start; padding: 13px; }
+  .music-piano-header p { max-width: 330px; line-height: 1.5; }
+  .music-piano-scroll { max-height: 430px; }
+  .music-piano-editor { gap: 12px; padding: 10px; }
+  .music-piano-delete { margin-left: 0; }
+}
+
+.music-piano-header-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
+  margin-left: auto;
+}
+
+.music-piano-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 29px;
+  padding: 5px 8px;
+  color: #cbd4f5;
+  background: #28334f;
+  border: 1px solid #3c496b;
+  border-radius: 6px;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.music-piano-action:hover:not(:disabled) {
+  color: #fff;
+  border-color: #879cff;
+  background: #354466;
+}
+
+.music-piano-action:disabled {
+  opacity: .35;
+  cursor: not-allowed;
+}
+
+.music-piano-action-delete {
+  color: #ffb5bd;
+}
+
+.music-piano-note.is-multi-selected {
+  border-color: #f5d28a;
+  outline: 2px solid #f5d28a;
+  outline-offset: 1px;
+  background: linear-gradient(180deg, #c59b55, #95703b);
+}
+
+.music-piano-shortcuts {
+  padding: 7px 15px;
+  color: #75829f;
+  background: #141b29;
+  border-top: 1px solid #303951;
+  font-size: 9px;
+  line-height: 1.5;
+}

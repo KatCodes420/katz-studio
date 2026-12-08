@@ -61,7 +61,7 @@ export type Point = {
 
 export interface CanvasShape {
   id: string;
-  type: "rect" | "ellipse" | "text" | "freehand";
+  type: "rect" | "ellipse" | "text" | "freehand" | "image";
 
   x: number;
   y: number;
@@ -90,6 +90,10 @@ export interface CanvasShape {
 
   text?: string;
   fontSize?: number;
+
+  // Embedded raster data keeps imported image layers self-contained.
+  imageData?: string;
+  imageMime?: string;
 
   brushType?: BrushType;
   points?: Point[];

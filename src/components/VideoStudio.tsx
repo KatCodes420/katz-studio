@@ -1,3 +1,4 @@
+import { STUDIO_ASSET_USE_EVENT, type StudioAssetUseRequest } from "../studioAssetEvents";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { DragEvent, PointerEvent as ReactPointerEvent } from "react";
 import {
@@ -740,6 +741,13 @@ export default function VideoStudio() {
 
   const fileInput = useRef<HTMLInputElement>(null);
   const relinkFileInput = useRef<HTMLInputElement>(null);
+  const makeProjectDocumentRef = useRef(makeProjectDocument);
+  const applyProjectDocumentRef = useRef(applyProjectDocument);
+
+  useEffect(() => {
+    makeProjectDocumentRef.current = makeProjectDocument;
+    applyProjectDocumentRef.current = applyProjectDocument;
+  });
   const playheadRef = useRef(0);
   const clipRenderFrameRef = useRef<number | null>(null);
 
@@ -1102,7 +1110,7 @@ export default function VideoStudio() {
           const recovery = await response.json();
 
           if (recovery.schemaVersion === 1) {
-            applyProjectDocument(recovery as ProjectDocument);
+            applyProjectDocumentRef.current(recovery as ProjectDocument);
             if (alive) {
               setProjectSaveState("Recovered last autosave");
               setStatus("Recovered your last locally autosaved project.");
@@ -1136,7 +1144,7 @@ export default function VideoStudio() {
   useEffect(() => {
     if (!projectReady || playing) return;
 
-    const document = makeProjectDocument(projectId, projectName);
+    const document = makeProjectDocumentRef.current(projectId, projectName);
 
     const timer = window.setTimeout(async () => {
       try {
@@ -1418,7 +1426,9 @@ export default function VideoStudio() {
     activeVisualAsset?.kind,
     activeAudio?.id,
     activeAudio?.start,
-    activeAudio?.sourceStart
+    activeAudio?.sourceStart,
+    activeVisual,
+    activeAudio
   ]);
 
   useEffect(() => {
@@ -1453,7 +1463,8 @@ export default function VideoStudio() {
     activeVisualAsset?.id,
     activeVisualAsset?.kind,
     playhead,
-    playing
+    playing,
+    activeVisual
   ]);
 
   useEffect(() => {
@@ -1475,7 +1486,8 @@ export default function VideoStudio() {
     activeAudio?.volume,
     playhead,
     previewVolume,
-    previewAsset?.id
+    previewAsset?.id,
+    activeAudio
   ]);
 
   useEffect(() => {
@@ -1509,7 +1521,8 @@ export default function VideoStudio() {
     activeAudio?.sourceStart,
     activeAudioAsset?.id,
     playhead,
-    playing
+    playing,
+    activeAudio
   ]);
 
   async function importFiles(fileList: FileList | File[]) {
@@ -1835,6 +1848,30 @@ export default function VideoStudio() {
         : `Added ${asset.name} to ${destination.name}.`
     );
   }
+
+  const addToTimelineRef = useRef(addToTimeline);
+  const sharedAssetsRef = useRef(assets);
+  useEffect(() => {
+    addToTimelineRef.current = addToTimeline;
+    sharedAssetsRef.current = assets;
+  });
+  useEffect(() => {
+    const handleSharedAsset = (event: Event) => {
+      const request = (event as CustomEvent<StudioAssetUseRequest>).detail;
+      if (!request || request.workspace !== "video") return;
+
+      const asset = sharedAssetsRef.current.find((item) => item.id === request.asset.id);
+      if (!asset) {
+        setStatus("The shared asset is not loaded in Video Studio yet. Refresh the media library and try again.");
+        return;
+      }
+
+      addToTimelineRef.current(asset);
+    };
+
+    window.addEventListener(STUDIO_ASSET_USE_EVENT, handleSharedAsset);
+    return () => window.removeEventListener(STUDIO_ASSET_USE_EVENT, handleSharedAsset);
+  }, []);
 
   function createTrack(kind: TrackKind) {
     const id = Math.max(-1, ...tracks.map(track => track.id)) + 1;

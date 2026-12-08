@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import type { PointerEvent, WheelEvent } from "react";
 
 import {
@@ -13,6 +13,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  Image as ImageIcon,
   Lock,
   Unlock,
   Pipette,
@@ -27,6 +28,13 @@ import {
 import type { LucideIcon } from "lucide-react";
 
 import "./App.css";
+import CommandCenter from "./components/CommandCenter";
+import AssetBrowser from "./components/AssetBrowser";
+import {
+  STUDIO_ASSET_USE_EVENT,
+  fetchStudioAssetFile,
+  type StudioAssetUseRequest,
+} from "./studioAssetEvents";
 import { eraseFreehandShape } from "./editor/eraser";
 import { createSymmetricFreehandShapes } from "./editor/symmetry";
 import {
@@ -59,8 +67,9 @@ import { BUILT_IN_BRUSH_PRESETS, parseCustomBrushPresets, parseBrushPresetFile, 
 
 import ColorEditor from "./components/ColorEditor";
 import GradientEditor from "./components/GradientEditor";
-import VideoStudio from "./components/VideoStudio";
-import AnimationStudio from "./components/AnimationStudio";
+const VideoStudio = lazy(() => import("./components/VideoStudio"));
+const MusicStudio = lazy(() => import("./components/MusicStudio"));
+const AnimationStudio = lazy(() => import("./components/AnimationStudio"));
 import { exportDocumentImage } from "./editor/export";
 import type { ExportFormat } from "./editor/export";
 
@@ -548,6 +557,11 @@ function createSvgDocument(shapes: CanvasShape[]): string {
 
     const common = `stroke="${escapeXml(shape.stroke)}" stroke-width="${shape.strokeWidth}"`;
 
+    if (shape.type === "image") {
+      const imageData = escapeXml(shape.imageData ?? "");
+      return `<g${layerAttributes}><image href="${imageData}" x="${shape.x}" y="${shape.y}" width="${shape.width}" height="${shape.height}" preserveAspectRatio="none"${transform} /></g>`;
+    }
+
     if (shape.type === "rect") {
       return `<g${layerAttributes}><defs>${gradientDefinition}</defs><rect x="${shape.x}" y="${shape.y}" width="${shape.width}" height="${shape.height}" fill="${fillValue}" ${common}${transform} /></g>`;
     }
@@ -643,12 +657,12 @@ function downloadSvg(shapes: CanvasShape[]) {
 
 function App() {
   const legacyStoragePrefix = ["kite", "canvas"].join("");
-  const [workspaceMode, setWorkspaceMode] = useState<"drawing" | "animating" | "video">(() => {
+  const [workspaceMode, setWorkspaceMode] = useState<"drawing" | "animating" | "video" | "music">(() => {
     try {
       const saved =
         window.localStorage.getItem("katz-studio.workspaceMode") ??
         window.localStorage.getItem(`${legacyStoragePrefix}.workspaceMode`);
-      return saved === "animating" || saved === "video" ? saved : "drawing";
+      return saved === "animating" || saved === "video" || saved === "music" ? saved : "drawing";
     } catch { return "drawing"; }
   });
 
@@ -656,6 +670,8 @@ function App() {
     try { window.localStorage.setItem("katz-studio.workspaceMode", workspaceMode); }
     catch { /* Local storage unavailable; keep the current session working. */ }
   }, [workspaceMode]);
+  const [commandCenterOpen, setCommandCenterOpen] = useState(false);
+  const [assetBrowserOpen, setAssetBrowserOpen] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [appTheme, setAppTheme] = useState<AppTheme>(() => {
     try {
@@ -936,6 +952,113 @@ function App() {
   const [ready, setReady] = useState(false);
   const [saveStatus, setSaveStatus] = useState("Loading...");
 
+  useEffect(() => {
+    const handleSharedDrawingImage = (event: Event) => {
+      const request = (event as CustomEvent<StudioAssetUseRequest>).detail;
+      if (
+        !request ||
+        request.workspace !== "drawing" ||
+        request.asset.kind !== "image"
+      ) {
+        return;
+      }
+
+      void (async () => {
+        try {
+          const downloadedFile = await fetchStudioAssetFile(request.asset);
+          const extension = downloadedFile.name.toLowerCase().split(".").pop() ?? "";
+          const mimeByExtension: Record<string, string> = {
+            png: "image/png",
+            jpg: "image/jpeg",
+            jpeg: "image/jpeg",
+            webp: "image/webp",
+          };
+          const allowedTypes = ["image/png", "image/jpeg", "image/webp"];
+          const mime = allowedTypes.includes(downloadedFile.type)
+            ? downloadedFile.type
+            : mimeByExtension[extension];
+
+          if (!mime) {
+            throw new Error("Drawing supports PNG, JPEG and WebP images.");
+          }
+          if (downloadedFile.size === 0 || downloadedFile.size > 25 * 1024 * 1024) {
+            throw new Error("Images must be between 1 byte and 25 MB.");
+          }
+
+          const file = downloadedFile.type === mime
+            ? downloadedFile
+            : new File([downloadedFile], downloadedFile.name, { type: mime });
+
+          const imageData = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => typeof reader.result === "string"
+              ? resolve(reader.result)
+              : reject(new Error("Could not read the selected image."));
+            reader.onerror = () => reject(new Error("Could not read the selected image."));
+            reader.readAsDataURL(file);
+          });
+
+          const image = new Image();
+          await new Promise<void>((resolve, reject) => {
+            image.onload = () => resolve();
+            image.onerror = () => reject(new Error("The selected file is not a valid image."));
+            image.src = imageData;
+          });
+
+          if (
+            image.naturalWidth < 1 ||
+            image.naturalHeight < 1 ||
+            image.naturalWidth * image.naturalHeight > 16000000
+          ) {
+            throw new Error("Image dimensions exceed the 16 megapixel limit.");
+          }
+
+          const scale = Math.min(
+            1,
+            (CANVAS_WIDTH * 0.9) / image.naturalWidth,
+            (CANVAS_HEIGHT * 0.9) / image.naturalHeight,
+          );
+          const width = Math.max(1, Math.round(image.naturalWidth * scale));
+          const height = Math.max(1, Math.round(image.naturalHeight * scale));
+
+          const imageShape: CanvasShape = {
+            id: crypto.randomUUID(),
+            type: "image",
+            x: (CANVAS_WIDTH - width) / 2,
+            y: (CANVAS_HEIGHT - height) / 2,
+            width,
+            height,
+            fill: "none",
+            stroke: "none",
+            strokeWidth: 0,
+            name: file.name,
+            imageData,
+            imageMime: mime,
+            visible: true,
+            locked: false,
+          };
+
+          // Read the latest store state after the asynchronous file load,
+          // so edits made while the image was loading are not overwritten.
+          const editor = useEditorStore.getState();
+          const currentShapes = editor.history[editor.historyIndex] ?? [];
+          editor.commitShapes([...currentShapes, imageShape]);
+          editor.setSelectedIds([imageShape.id]);
+          setSaveStatus(`Imported ${file.name} into Drawing`);
+        } catch (error) {
+          setSaveStatus(
+            error instanceof Error
+              ? `Image import failed: ${error.message}`
+              : "Image import failed.",
+          );
+        }
+      })();
+    };
+
+    window.addEventListener(STUDIO_ASSET_USE_EVENT, handleSharedDrawingImage);
+    return () => window.removeEventListener(STUDIO_ASSET_USE_EVENT, handleSharedDrawingImage);
+  }, []);
+
   const [colorTarget, setColorTarget] = useState<"fill" | "stroke">("fill");
 
   const [viewport, setViewport] = useState({
@@ -1116,6 +1239,15 @@ function App() {
   // Keyboard shortcuts.
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setCommandCenterOpen(true);
+        return;
+      }
+
+      // Drawing shortcuts must not run while another studio is active.
+      if (workspaceMode !== "drawing") return;
+
       const target = event.target as HTMLElement | null;
 
       if (
@@ -1281,6 +1413,8 @@ function App() {
     commitShapes,
     setSelectedIds,
     setActiveTool,
+    setCommandCenterOpen,
+    workspaceMode,
   ]);
 
   function applyPatch(patch: Partial<CanvasShape>) {
@@ -2640,13 +2774,15 @@ function App() {
 
   function renderLayerRow(shape: CanvasShape, grouped = false) {
     const Icon =
-      shape.type === "rect"
-        ? Square
-        : shape.type === "ellipse"
-          ? Circle
-          : shape.type === "freehand"
-            ? Pencil
-            : Type;
+      shape.type === "image"
+        ? ImageIcon
+        : shape.type === "rect"
+          ? Square
+          : shape.type === "ellipse"
+            ? Circle
+            : shape.type === "freehand"
+              ? Pencil
+              : Type;
 
     const layerIndex = shapes.findIndex(
       (item) => item.id === shape.id
@@ -2656,11 +2792,13 @@ function App() {
     const locked = shape.locked === true;
 
     const fallbackName =
-      shape.type === "text"
-        ? shape.text || "Text"
-        : shape.type === "freehand"
-          ? `Brush stroke ${layerIndex + 1}`
-          : `${shape.type === "rect" ? "Rectangle" : "Ellipse"} ${layerIndex + 1}`;
+      shape.type === "image"
+        ? `Image ${layerIndex + 1}`
+        : shape.type === "text"
+          ? shape.text || "Text"
+          : shape.type === "freehand"
+            ? `Brush stroke ${layerIndex + 1}`
+            : `${shape.type === "rect" ? "Rectangle" : "Ellipse"} ${layerIndex + 1}`;
 
     const layerName = shape.name || fallbackName;
 
@@ -2961,6 +3099,7 @@ function App() {
             ["drawing", "Drawing"],
             ["animating", "2D Animation"],
             ["video", "Video"],
+            ["music", "Music"],
           ] as const).map(([mode, label]) => (
             <button
               key={mode}
@@ -2971,7 +3110,8 @@ function App() {
               title={
                 mode === "drawing" ? "Main SVG drawing workspace" :
                 mode === "animating" ? "2D animation workspace" :
-                "Video editing workspace"
+                mode === "video" ? "Video editing workspace" :
+                "Music production workspace"
               }
             >
               {label}
@@ -2980,13 +3120,22 @@ function App() {
         </nav>
 
         <div className="document-title">
-          <span>Untitled design</span>
+          <span>{workspaceMode === "music" ? "Untitled music project" : "Untitled design"}</span>
           <span className="document-format">
-            {workspaceMode === "drawing" ? "SVG" : workspaceMode === "animating" ? "2D ANIMATION" : "VIDEO"}
+            {workspaceMode === "drawing" ? "SVG" : workspaceMode === "animating" ? "2D ANIMATION" : workspaceMode === "video" ? "VIDEO" : "MUSIC"}
           </span>
         </div>
 
         <div className="topbar-actions">
+          <button
+            type="button"
+            className="kc-options-button"
+            title="Open shared Asset Browser"
+            onClick={() => setAssetBrowserOpen(true)}
+          >
+            <FolderOpen size={16} />
+            <span>Assets</span>
+          </button>
           <div className="kc-options-wrap">
             <button
               className={`kc-options-button ${optionsOpen ? "active" : ""}`}
@@ -3599,6 +3748,17 @@ function App() {
                             </radialGradient>
                           )}
                         </defs>
+                      )}
+
+                      {shape.type === "image" && shape.imageData && (
+                        <image
+                          href={shape.imageData}
+                          x={shape.x}
+                          y={shape.y}
+                          width={shape.width}
+                          height={shape.height}
+                          preserveAspectRatio="none"
+                        />
                       )}
 
                       {shape.type === "rect" && (
@@ -4774,12 +4934,43 @@ function App() {
 
       </main>
 
-      {workspaceMode === "animating" && <AnimationStudio /> }
+      {workspaceMode === "animating" && (
+        <Suspense fallback={<div style={{ padding: 24 }}>Loading Animation Studio...</div>}>
+          <AnimationStudio />
+        </Suspense>
+      )}
 
       {workspaceMode === "video" && (
         <main className="video-studio-viewport">
-          <VideoStudio />
+          <Suspense fallback={<div style={{ padding: 24 }}>Loading Video Studio...</div>}>
+            <VideoStudio />
+          </Suspense>
         </main>
+      )}
+
+      {workspaceMode === "music" && (
+        <Suspense fallback={<div style={{ padding: 24 }}>Loading Music Studio...</div>}>
+          <MusicStudio />
+        </Suspense>
+      )}
+
+      {assetBrowserOpen && (
+        <AssetBrowser workspace={workspaceMode} onClose={() => setAssetBrowserOpen(false)} />
+      )}
+
+      {commandCenterOpen && (
+        <CommandCenter
+          workspace={workspaceMode}
+          onSwitchWorkspace={setWorkspaceMode}
+          onSetDrawingTool={(tool) => {
+            setActiveTool(tool);
+            if (tool === "freehand") setColorTarget("stroke");
+          }}
+          onUndo={undo}
+          onRedo={redo}
+          onOpenAssets={() => setAssetBrowserOpen(true)}
+          onClose={() => setCommandCenterOpen(false)}
+        />
       )}
 
     </div>

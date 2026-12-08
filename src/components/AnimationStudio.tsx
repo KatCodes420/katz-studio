@@ -1,5 +1,7 @@
+import { STUDIO_ASSET_USE_EVENT, fetchStudioAssetFile, type StudioAssetUseRequest } from "../studioAssetEvents";
 import { get as idbGet, set as idbSet } from "idb-keyval";
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -531,10 +533,10 @@ export default function AnimationStudio() {
     setPlayhead(next);
   }
 
-  function updateProject(
+  const updateProject = useCallback((
     updater: (current: AnimationProject) => AnimationProject,
     recordHistory = true
-  ) {
+  ) => {
     const current = projectRef.current;
     const next = updater(current);
     if (next === current) return;
@@ -550,7 +552,7 @@ export default function AnimationStudio() {
 
     projectRef.current = next;
     setProject(next);
-  }
+  }, []);
 
   function chooseCanvasPreset(value: string) {
     setCanvasPreset(value);
@@ -665,7 +667,7 @@ export default function AnimationStudio() {
     setPlaying(false);
   }
 
-  function deleteSelectedObject() {
+  const deleteSelectedObject = useCallback(() => {
     if (!selectedId) return;
 
     updateProject(current => ({
@@ -674,7 +676,7 @@ export default function AnimationStudio() {
     }));
 
     setSelectedId("");
-  }
+  }, [selectedId, updateProject]);
 
   function moveLayer(id: string, direction: -1 | 1) {
     updateProject(current => {
@@ -1188,7 +1190,31 @@ export default function AnimationStudio() {
     }
   }
 
-  function duplicateSelectedObject() {
+  const importAnimationImageRef = useRef(importAnimationImage);
+  useEffect(() => {
+    importAnimationImageRef.current = importAnimationImage;
+  });
+  useEffect(() => {
+    const handleSharedAsset = (event: Event) => {
+      const request = (event as CustomEvent<StudioAssetUseRequest>).detail;
+      if (!request || request.workspace !== "animating" || request.asset.kind !== "image") {
+        return;
+      }
+
+      void fetchStudioAssetFile(request.asset)
+        .then((file) => importAnimationImageRef.current(file))
+        .catch((error) => {
+          setSaveStatus(
+            error instanceof Error ? `Image import failed: ${error.message}` : "Image import failed"
+          );
+        });
+    };
+
+    window.addEventListener(STUDIO_ASSET_USE_EVENT, handleSharedAsset);
+    return () => window.removeEventListener(STUDIO_ASSET_USE_EVENT, handleSharedAsset);
+  }, []);
+
+  const duplicateSelectedObject = useCallback(() => {
     if (!selectedObject) return;
 
     const copy: AnimationObject = {
@@ -1209,7 +1235,7 @@ export default function AnimationStudio() {
       objects: [...current.objects, copy]
     }));
     setSelectedId(copy.id);
-  }
+  }, [selectedObject, updateProject, setSelectedId]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1245,7 +1271,7 @@ export default function AnimationStudio() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedId, history, selectedObject]);
+  }, [selectedId, history, selectedObject, deleteSelectedObject, duplicateSelectedObject]);
 
   function togglePlayback() {
     if (playing) {
