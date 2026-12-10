@@ -1,7 +1,8 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("katzVst3", Object.freeze({
-  loadPlugin: () => ipcRenderer.invoke("katz:vst3:load"),
+  loadPlugin: pluginPath => ipcRenderer.invoke("katz:vst3:load", pluginPath),
+  scanPlugins: chooseFolder => ipcRenderer.invoke("katz:vst3:scan", chooseFolder === true),
   sendCommand: request => ipcRenderer.invoke("katz:vst3:command", request),
   processAudioBlock: (left, right, transport, events = []) =>
     ipcRenderer.invoke("katz:vst3:audio", left, right, transport, events),

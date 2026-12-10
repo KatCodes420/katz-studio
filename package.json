@@ -42,7 +42,8 @@
     "test:video-workspace": "node scripts/test-video-workspace-preferences.cjs",
     "test:music-vault-ui-security": "node scripts/test-music-vault-ui-security.mjs",
     "test:desktop-artifacts": "node scripts/test-desktop-artifact-names.cjs",
-    "test:vst3-audio": "node scripts/test-vst3-audio-worklet.cjs && node scripts/test-vst3-audio-integration.cjs"
+    "test:vst3-audio": "node scripts/test-vst3-audio-worklet.cjs && node scripts/test-vst3-audio-integration.cjs && npm run test:vst3-scan",
+    "test:vst3-scan": "node scripts/test-vst3-scan.cjs && node scripts/test-vst3-scan-integration.cjs"
   },
   "dependencies": {
     "fflate": "^0.8.3",

@@ -86,13 +86,13 @@ Updated: 10 December 2026
 - [x] Plugin instantiation
 - [x] Parameter reading and control
 - [x] Initial Electron plugin management interface
-- [ ] Real-time plugin audio processing
-- [ ] Route plugin audio into the mixer
-- [ ] Plugin editor windows
-- [ ] Plugin scanning and management
-- [ ] Save and restore plugin state
-- [ ] Parameter automation
-- [x] Package native host with desktop builds
+- [x] Real-time plugin audio processing through AudioWorklet and the native host.
+- [x] Route plugin audio into the mixer.
+- [x] Native plugin editor windows.
+- [x] Plugin scanning and management: scan standard platform locations or a selected folder, inspect bundles in isolated processes, deduplicate results and report per-plugin errors.
+- [x] Save and restore plugin state in Music Studio projects.
+- [ ] Parameter automation for VST3 plugin parameters.
+- [x] Package the native VST3 audio server and inspection utility with desktop builds.
 
 ### VST3 real-time transport hardening
 
@@ -155,4 +155,4 @@ The cryptographic implementation has not received an independent external securi
 
 ### Updated next priorities
 
-1. VST3 plugin editor windows, scanning/management and parameter automation.
+1. VST3 parameter automation: persist plugin parameter lanes and apply them during playback and rendering.

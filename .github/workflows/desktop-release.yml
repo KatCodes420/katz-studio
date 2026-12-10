@@ -115,7 +115,7 @@ jobs:
             -DVST3_SDK_ROOT="$VST3_SDK_ROOT" \
             -DCMAKE_BUILD_TYPE=Release "${cmake_args[@]}"
           cmake --build native/vst3-host/build --config Release \
-            --target katz-vst3-server --parallel 2
+            --target katz-vst3-server katz-vst3-host --parallel 2
 
       - name: Build desktop package
         run: npm run ${{ matrix.script }} -- --${{ matrix.electron_arch }}

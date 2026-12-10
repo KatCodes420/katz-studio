@@ -17,6 +17,10 @@ export function Vst3Panel({
   const [plugin, setPlugin] = useState<string | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
   const [parameters, setParameters] = useState<Vst3Parameter[]>([]);
+  const [library, setLibrary] = useState<Vst3PluginInfo[]>([]);
+  const [scanErrors, setScanErrors] = useState<Vst3ScanError[]>([]);
+  const [scanCount, setScanCount] = useState<number | null>(null);
+  const [scanBusy, setScanBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const stateSaveTimerRef = useRef<number | null>(null);
@@ -151,7 +155,7 @@ export function Vst3Panel({
     };
   }, [plugin]);
 
-  const loadPlugin = async () => {
+  const loadPlugin = async (pluginPath?: string) => {
     const bridge = window.katzVst3;
     if (!bridge) return;
 
@@ -164,7 +168,7 @@ export function Vst3Panel({
         stateSaveTimerRef.current = null;
       }
       await preservePluginState();
-      const result = await bridge.loadPlugin();
+      const result = await bridge.loadPlugin(pluginPath);
       if (result.cancelled) return;
       if (!result.ok) throw new Error(result.error || "Plugin loading failed.");
 
@@ -178,6 +182,30 @@ export function Vst3Panel({
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const scanPlugins = async (chooseFolder = false) => {
+    const bridge = window.katzVst3;
+    if (!bridge) return;
+
+    setScanBusy(true);
+    setError("");
+
+    try {
+      const result = await bridge.scanPlugins(chooseFolder);
+      if (result.cancelled) return;
+      if (!result.ok) {
+        throw new Error(result.error || "VST3 plugin scanning failed.");
+      }
+
+      setLibrary(result.plugins ?? []);
+      setScanErrors(result.errors ?? []);
+      setScanCount(result.scanned ?? 0);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setScanBusy(false);
     }
   };
 
@@ -363,11 +391,81 @@ export function Vst3Panel({
       <button
         type="button"
         className="music-vst3-load"
-        onClick={loadPlugin}
+        onClick={() => void loadPlugin()}
         disabled={!available || busy}
       >
         {busy ? "Working…" : plugin ? "Replace Plugin" : "Load VST3 Plugin"}
       </button>
+
+      {available && (
+        <>
+          <div className="music-vst3-actions music-vst3-library-actions">
+            <button
+              type="button"
+              onClick={() => void scanPlugins(false)}
+              disabled={busy || scanBusy}
+            >
+              {scanBusy ? "Scanning…" : "Scan Installed"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void scanPlugins(true)}
+              disabled={busy || scanBusy}
+            >
+              Choose Folder
+            </button>
+          </div>
+
+          {scanCount !== null && (
+            <p className="music-vst3-library-summary" role="status">
+              Found {library.length} loadable plugin{library.length === 1 ? "" : "s"}
+              in {scanCount} bundle{scanCount === 1 ? "" : "s"}.
+            </p>
+          )}
+
+          {library.length > 0 && (
+            <div className="music-vst3-library" aria-label="Discovered VST3 plugins">
+              {library.map(item => (
+                <article className="music-vst3-library-item" key={item.path}>
+                  <div className="music-vst3-library-description">
+                    <strong>{item.name}</strong>
+                    <small>
+                      {item.vendor}
+                      {item.version ? ` · ${item.version}` : ""}
+                    </small>
+                    <small>{item.category}</small>
+                  </div>
+                  <div className="music-vst3-actions">
+                    <button
+                      type="button"
+                      onClick={() => void loadPlugin(item.path)}
+                      disabled={busy || scanBusy}
+                    >
+                      Load
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+
+          {scanErrors.length > 0 && (
+            <details className="music-vst3-scan-errors">
+              <summary>
+                {scanErrors.length} scan warning{scanErrors.length === 1 ? "" : "s"}
+              </summary>
+              <ul>
+                {scanErrors.map((item, index) => (
+                  <li key={`${item.path}:${index}`}>
+                    <strong>{item.path}</strong>
+                    <span>{item.message}</span>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </>
+      )}
 
       {!available && (
         <p>VST3 hosting is available in the KatZ Studio desktop app.</p>

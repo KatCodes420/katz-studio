@@ -45,9 +45,34 @@ declare global {
     controller?: string;
   }
 
+  interface Vst3PluginInfo {
+    path: string;
+    name: string;
+    vendor: string;
+    category: string;
+    version: string;
+    classId: string;
+    module: string;
+  }
+
+  interface Vst3ScanError {
+    path: string;
+    message: string;
+  }
+
+  interface Vst3ScanResult {
+    ok: boolean;
+    cancelled?: boolean;
+    scanned?: number;
+    plugins?: Vst3PluginInfo[];
+    errors?: Vst3ScanError[];
+    error?: string;
+  }
+
   interface Window {
     katzVst3?: {
-      loadPlugin: () => Promise<Vst3Response>;
+      loadPlugin: (pluginPath?: string) => Promise<Vst3Response>;
+      scanPlugins: (chooseFolder?: boolean) => Promise<Vst3ScanResult>;
       sendCommand: (request:
         | { action: "parameters" }
         | { action: "openEditor" }

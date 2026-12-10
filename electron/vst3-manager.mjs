@@ -3,17 +3,18 @@ import { spawn } from "node:child_process";
 import { createConnection } from "node:net";
 import { access, stat } from "node:fs/promises";
 import path from "node:path";
+import { getDefaultVst3SearchPaths, scanVst3Plugins as scanBundles } from "./vst3-scanner.mjs";
 
 let activeHost = null;
 
-function executablePath() {
+function executablePath(binaryName = "katz-vst3-server") {
   if (!["linux", "win32", "darwin"].includes(process.platform)) {
     throw new Error(`VST3 hosting is not supported on ${process.platform}.`);
   }
 
   const executable = process.platform === "win32"
-    ? "katz-vst3-server.exe"
-    : "katz-vst3-server";
+    ? `${binaryName}.exe`
+    : binaryName;
 
   if (app.isPackaged) {
     return path.join(process.resourcesPath, "bin", executable);
@@ -26,6 +27,86 @@ function executablePath() {
   return process.platform === "win32"
     ? path.join(buildDirectory, "Release", executable)
     : path.join(buildDirectory, executable);
+}
+
+async function inspectVst3Bundle(pluginPath) {
+  const executable = executablePath("katz-vst3-host");
+  await access(executable);
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(executable, ["inspect", pluginPath], {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let failure = null;
+    let settled = false;
+
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      callback(value);
+    };
+
+    const timer = setTimeout(() => {
+      failure = new Error("VST3 inspection timed out after 15 seconds.");
+      child.kill();
+    }, 15000);
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", chunk => {
+      if (stdout.length + chunk.length > 2_000_000) {
+        failure = new Error("VST3 inspector output exceeded the 2 MB limit.");
+        child.kill();
+        return;
+      }
+      stdout += chunk;
+    });
+
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", chunk => {
+      if (stderr.length < 24000) stderr += chunk.slice(0, 24000 - stderr.length);
+    });
+
+    child.once("error", error => finish(reject, error));
+    child.once("close", (code, signal) => {
+      if (failure) {
+        finish(reject, failure);
+        return;
+      }
+      if (code !== 0) {
+        finish(reject, new Error(
+          stderr.trim() ||
+          `VST3 inspector exited with code ${code ?? "none"} and signal ${signal ?? "none"}.`
+        ));
+        return;
+      }
+
+      try {
+        const metadata = JSON.parse(stdout);
+        if (!metadata || metadata.ok !== true || !Array.isArray(metadata.classes)) {
+          throw new Error("VST3 inspector returned invalid metadata.");
+        }
+        finish(resolve, metadata);
+      } catch (error) {
+        finish(reject, error);
+      }
+    });
+  });
+}
+
+export async function scanVst3Plugins(extraSearchPaths = []) {
+  const additional = Array.isArray(extraSearchPaths)
+    ? extraSearchPaths.filter(value => typeof value === "string" && value.trim())
+    : [];
+
+  return scanBundles(
+    [...getDefaultVst3SearchPaths(), ...additional],
+    inspectVst3Bundle,
+  );
 }
 
 function failPending(entry, error) {
