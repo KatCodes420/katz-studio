@@ -374,7 +374,20 @@ function getMusicMeterSources(nodes: MixerNodes): MusicMeterSources {
   };
 }
 
-async function connectVst3Processor(context: AudioContext, nodes: MixerNodes) {
+async function connectVst3Processor(
+  context: AudioContext,
+  nodes: MixerNodes,
+  onProcessingError?: (message: string) => void,
+) {
+  let processingFailureReported = false;
+  const reportProcessingFailure = (error: unknown) => {
+    if (processingFailureReported) return;
+    processingFailureReported = true;
+    const detail = error instanceof Error ? error.message : String(error);
+    onProcessingError?.(
+      `VST3 processing failed; dry audio fallback is active: ${detail}`
+    );
+  };
   if (nodes.vst3Worklet) return;
 
   const bridge = window.katzVst3;
@@ -440,6 +453,7 @@ async function connectVst3Processor(context: AudioContext, nodes: MixerNodes) {
 
         const audioBridge = window.katzVst3;
         if (!audioBridge) {
+          reportProcessingFailure(new Error("The Electron VST3 audio bridge is unavailable."));
           sendBack(data.left, data.right);
           return;
         }
@@ -451,7 +465,10 @@ async function connectVst3Processor(context: AudioContext, nodes: MixerNodes) {
             }
             sendBack(result.left, result.right);
           })
-          .catch(() => sendBack(data.left, data.right));
+          .catch(error => {
+            reportProcessingFailure(error);
+            sendBack(data.left, data.right);
+          });
       };
 
       if (!nodes.vst3Enabled) {
@@ -2070,7 +2087,7 @@ export default function MusicStudio() {
       const meterNodes = mixerNodesRef.current;
       if (meterNodes) setMeterSources(getMusicMeterSources(meterNodes));
       if (context.state === "suspended") await context.resume();
-      await connectVst3Processor(context, mixerNodesRef.current!);
+      await connectVst3Processor(context, mixerNodesRef.current!, setAudioError);
       drumSamplesRef.current = await decodeDrumSamples(context, project.drumSamples);
       applyMixerSettings(mixerNodesRef.current, mixerRef.current);
       applyMasterVolumeSettings(mixerNodesRef.current, masterVolume);
@@ -2149,7 +2166,7 @@ export default function MusicStudio() {
     }
 
     try {
-      await connectVst3Processor(context, nodes);
+      await connectVst3Processor(context, nodes, setAudioError);
       setAudioError(stateMismatch
         ? "The project has saved settings for a different VST3 plugin."
         : "");
@@ -2413,7 +2430,7 @@ export default function MusicStudio() {
       const meterNodes = mixerNodesRef.current;
       if (meterNodes) setMeterSources(getMusicMeterSources(meterNodes));
       if (context.state === "suspended") await context.resume();
-      await connectVst3Processor(context, mixerNodesRef.current);
+      await connectVst3Processor(context, mixerNodesRef.current, setAudioError);
 
       applyMixerSettings(mixerNodesRef.current, mixer);
       applyMasterVolumeSettings(mixerNodesRef.current, masterVolume);
@@ -2503,7 +2520,7 @@ export default function MusicStudio() {
       const meterNodes = mixerNodesRef.current;
       if (meterNodes) setMeterSources(getMusicMeterSources(meterNodes));
       if (context.state === "suspended") await context.resume();
-      await connectVst3Processor(context, mixerNodesRef.current!);
+      await connectVst3Processor(context, mixerNodesRef.current!, setAudioError);
 
       applyMixerSettings(mixerNodesRef.current, mixer);
       applyMasterVolumeSettings(mixerNodesRef.current, masterVolume);
