@@ -4,6 +4,10 @@ export function createWavBlob(
   audio: AudioBuffer,
   bitDepth: WavBitDepth = 16,
 ): Blob {
+  if (bitDepth !== 16 && bitDepth !== 24 && bitDepth !== 32) {
+    throw new Error("Unsupported WAV bit depth. Choose 16, 24 or 32-bit PCM.");
+  }
+
   const channels = 2;
   const bytesPerSample = bitDepth / 8;
   const blockAlign = channels * bytesPerSample;

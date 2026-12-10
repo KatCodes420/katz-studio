@@ -810,10 +810,7 @@ async function renderMusicProject(
   const nodes = createMixerNodes(context);
   const decodedSamples = await decodeDrumSamples(context, project.drumSamples);
   const renderMixer: MusicMixer = options.stemTrack
-    ? Object.fromEntries(MIXER_TRACKS.map((track) => [
-        track,
-        { ...project.mixer[track], solo: track === options.stemTrack },
-      ])) as MusicMixer
+    ? createMusicStemMixer(project.mixer, options.stemTrack)
     : project.mixer;
 
   applyMixerSettings(nodes, renderMixer);
@@ -3086,12 +3083,9 @@ export default function MusicStudio() {
       const entries: Array<{ name: string; data: Uint8Array }> = [];
 
       for (const track of tracks) {
-        const stemProject: Project = {
-          ...project,
-          mixer: createMusicStemMixer(project.mixer, track),
-        };
-        const rendered = await renderMusicProject(stemProject, {
+        const rendered = await renderMusicProject(project, {
           sampleRate: exportSampleRate,
+          stemTrack: track,
         });
         const wav = createWavBlob(rendered, exportBitDepth);
         entries.push({
