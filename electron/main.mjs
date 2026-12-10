@@ -162,9 +162,9 @@ ipcMain.handle("katz:vst3:command", (event, request) => {
   return sendVst3Command(request);
 });
 
-ipcMain.handle("katz:vst3:audio", (event, left, right, events) => {
+ipcMain.handle("katz:vst3:audio", (event, left, right, transport, events) => {
   assertTrustedVst3Sender(event);
-  return processVst3AudioBlock(left, right, events);
+  return processVst3AudioBlock(left, right, transport, events);
 });
 
 ipcMain.handle("katz:vst3:status", event => {

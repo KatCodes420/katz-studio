@@ -7,6 +7,7 @@
 #include <cstring>
 #include <cmath>
 #include <mutex>
+#include <limits>
 #include <string>
 #include <thread>
 #include <utility>
@@ -34,6 +35,7 @@ static constexpr SocketHandle InvalidSocket = -1;
 
 #include "pluginterfaces/vst/ivstcomponent.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
+#include "pluginterfaces/vst/ivstprocesscontext.h"
 #include "public.sdk/source/vst/hosting/eventlist.h"
 #include "public.sdk/source/vst/hosting/parameterchanges.h"
 #include <vector>
@@ -73,6 +75,14 @@ class AudioBridge {
 public:
     static constexpr uint32_t MaxFrames = 512;
     static constexpr double SampleRate = 48000.0;
+    static constexpr size_t TransportHeaderBytes = 60;
+    static constexpr uint32_t AudioPacketMagic = 0x33565A4B;
+    static constexpr uint32_t AudioPacketVersion = 1;
+    static constexpr uint32_t TransportPlaying = 1u << 0;
+    static constexpr uint32_t TransportMusicValid = 1u << 1;
+    static constexpr uint32_t TransportBarValid = 1u << 2;
+    static constexpr uint32_t TransportTempoValid = 1u << 3;
+    static constexpr uint32_t TransportTimeSignatureValid = 1u << 4;
 
     AudioBridge(
         Steinberg::Vst::IComponent* component,
@@ -281,6 +291,28 @@ private:
 #endif
     }
 
+    static uint32_t readUInt32LE(const uint8_t* bytes) {
+        return static_cast<uint32_t>(bytes[0]) |
+            (static_cast<uint32_t>(bytes[1]) << 8) |
+            (static_cast<uint32_t>(bytes[2]) << 16) |
+            (static_cast<uint32_t>(bytes[3]) << 24);
+    }
+
+    static uint64_t readUInt64LE(const uint8_t* bytes) {
+        uint64_t value = 0;
+        for (size_t index = 0; index < 8; ++index) {
+            value |= static_cast<uint64_t>(bytes[index]) << (index * 8);
+        }
+        return value;
+    }
+
+    static double readDoubleLE(const uint8_t* bytes) {
+        const uint64_t bits = readUInt64LE(bytes);
+        double value = 0.0;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
+
     static bool readExact(SocketHandle socket, void* destination, size_t size) {
         auto* bytes = static_cast<char*>(destination);
         size_t received = 0;
@@ -388,11 +420,54 @@ private:
                 continue;
             }
 
-            uint32_t frames = 0;
-            uint32_t eventCount = 0;
-            if (!readExact(client, &frames, sizeof(frames)) ||
-                !readExact(client, &eventCount, sizeof(eventCount)) ||
-                frames == 0 || frames > MaxFrames || eventCount > 128) {
+            std::array<uint8_t, TransportHeaderBytes> packetHeader {};
+            if (!readExact(client, packetHeader.data(), packetHeader.size())) {
+                disconnectClient(client);
+                client = InvalidSocket;
+                continue;
+            }
+
+            const uint32_t packetMagic = readUInt32LE(packetHeader.data());
+            const uint32_t packetVersion = readUInt32LE(packetHeader.data() + 4);
+            const uint32_t frames = readUInt32LE(packetHeader.data() + 8);
+            const uint32_t eventCount = readUInt32LE(packetHeader.data() + 12);
+            const uint32_t transportFlags = readUInt32LE(packetHeader.data() + 16);
+            const uint64_t projectTimeSamples = readUInt64LE(packetHeader.data() + 20);
+            const double projectTimeMusic = readDoubleLE(packetHeader.data() + 28);
+            const double barPositionMusic = readDoubleLE(packetHeader.data() + 36);
+            const double tempo = readDoubleLE(packetHeader.data() + 44);
+            const uint32_t timeSigNumerator = readUInt32LE(packetHeader.data() + 52);
+            const uint32_t timeSigDenominator = readUInt32LE(packetHeader.data() + 56);
+
+            const uint32_t knownTransportFlags =
+                TransportPlaying | TransportMusicValid | TransportBarValid |
+                TransportTempoValid | TransportTimeSignatureValid;
+            const bool validTransport =
+                (transportFlags & ~knownTransportFlags) == 0 &&
+                (transportFlags & (
+                    TransportMusicValid | TransportBarValid |
+                    TransportTempoValid | TransportTimeSignatureValid
+                )) == (
+                    TransportMusicValid | TransportBarValid |
+                    TransportTempoValid | TransportTimeSignatureValid
+                ) &&
+                projectTimeSamples <= static_cast<uint64_t>(
+                    std::numeric_limits<Steinberg::int64>::max()
+                ) &&
+                std::isfinite(projectTimeMusic) && projectTimeMusic >= 0.0 &&
+                std::isfinite(barPositionMusic) && barPositionMusic >= 0.0 &&
+                barPositionMusic <= projectTimeMusic + 1e-6 &&
+                std::isfinite(tempo) && tempo >= 1.0 && tempo <= 1000.0 &&
+                timeSigNumerator >= 1 && timeSigNumerator <= 64 &&
+                timeSigDenominator >= 1 && timeSigDenominator <= 64 &&
+                (timeSigDenominator & (timeSigDenominator - 1)) == 0;
+
+            if (
+                packetMagic != AudioPacketMagic ||
+                packetVersion != AudioPacketVersion ||
+                frames == 0 || frames > MaxFrames || eventCount > 128 ||
+                !validTransport
+            ) {
                 disconnectClient(client);
                 client = InvalidSocket;
                 continue;
@@ -519,6 +594,29 @@ private:
                 data.numOutputs = 1;
                 data.inputs = inputBusCount_ == 1 ? &inputBus : nullptr;
                 data.outputs = &outputBus;
+
+                Steinberg::Vst::ProcessContext processContext {};
+                processContext.state =
+                    Steinberg::Vst::ProcessContext::kProjectTimeMusicValid |
+                    Steinberg::Vst::ProcessContext::kBarPositionValid |
+                    Steinberg::Vst::ProcessContext::kTempoValid |
+                    Steinberg::Vst::ProcessContext::kTimeSigValid;
+                if (transportFlags & TransportPlaying) {
+                    processContext.state |=
+                        Steinberg::Vst::ProcessContext::kPlaying;
+                }
+                processContext.sampleRate = SampleRate;
+                processContext.projectTimeSamples =
+                    static_cast<Steinberg::int64>(projectTimeSamples);
+                processContext.projectTimeMusic = projectTimeMusic;
+                processContext.barPositionMusic = barPositionMusic;
+                processContext.tempo = tempo;
+                processContext.timeSigNumerator =
+                    static_cast<Steinberg::int32>(timeSigNumerator);
+                processContext.timeSigDenominator =
+                    static_cast<Steinberg::int32>(timeSigDenominator);
+                data.processContext = &processContext;
+
                 data.inputEvents = &inputEvents;
                 data.inputParameterChanges = pendingChanges.empty()
                     ? nullptr : &blockParameterChanges;

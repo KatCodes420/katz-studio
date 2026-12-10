@@ -5,6 +5,11 @@ const studio = fs.readFileSync("src/components/MusicStudio.tsx", "utf8");
 const worklet = fs.readFileSync("public/vst3-audio-processor.js", "utf8");
 const manager = fs.readFileSync("electron/vst3-manager.mjs", "utf8");
 const main = fs.readFileSync("electron/main.mjs", "utf8");
+const preload = fs.readFileSync("electron/preload.cjs", "utf8");
+const types = fs.readFileSync("src/electron.d.ts", "utf8");
+const nativeBridge = fs.readFileSync(
+  "native/vst3-host/src/audio-bridge.hpp", "utf8"
+);
 
 let passed = 0;
 function test(name, callback) {
@@ -61,7 +66,52 @@ test("Electron still applies a bounded native audio request queue", () => {
 });
 
 test("VST3 audio IPC remains restricted to the trusted renderer", () => {
-  assert.match(main, /ipcMain\.handle\("katz:vst3:audio", \(event, left, right, events\) => \{\s*assertTrustedVst3Sender\(event\)/);
+  assert.match(main, /ipcMain\.handle\("katz:vst3:audio", \(event, left, right, transport, events\) => \{\s*assertTrustedVst3Sender\(event\)/);
+});
+
+test("Music Studio schedules transport using the unswung step timeline", () => {
+  assert.match(studio, /type: "transport",\s*time: nextTime,\s*step: songStep/);
+  assert.match(studio, /tempo: bpmRef\.current/);
+  assert.match(studio, /timeSigNumerator: 4/);
+  assert.match(studio, /timeSigDenominator: 4/);
+  assert.match(studio, /playing: false/);
+});
+
+test("The worklet attaches a frame-aligned transport snapshot to each block", () => {
+  assert.match(worklet, /pendingTransportEvents = \[\]/);
+  assert.match(worklet, /transportAtFrame\(frame\)/);
+  assert.match(worklet, /transport: this\.transportAtFrame\(this\.captureBlockStartFrame\)/);
+  assert.match(worklet, /projectTimeSamples: frame/);
+});
+
+test("Transport crosses the renderer, preload and trusted IPC boundary", () => {
+  assert.match(studio, /data\.left, data\.right, data\.transport, data\.events/);
+  assert.match(preload, /"katz:vst3:audio", left, right, transport, events/);
+  assert.match(main, /\(event, left, right, transport, events\)/);
+  assert.match(main, /processVst3AudioBlock\(left, right, transport, events\)/);
+  assert.match(main, /assertTrustedVst3Sender\(event\)/);
+  assert.match(types, /processAudioBlock:[\s\S]*?transport: Vst3TransportContext/);
+});
+
+test("Electron validates and writes the versioned transport packet", () => {
+  assert.match(manager, /Invalid VST3 transport context/);
+  assert.match(manager, /writeUInt32LE\(0x33565a4b, 0\)/);
+  assert.match(manager, /writeUInt32LE\(1, 4\)/);
+  assert.match(manager, /writeBigUInt64LE\(BigInt\(transport\.projectTimeSamples\), 20\)/);
+  assert.match(manager, /writeDoubleLE\(transport\.projectTimeMusic, 28\)/);
+  assert.match(manager, /writeDoubleLE\(transport\.barPositionMusic, 36\)/);
+});
+
+test("Native host validates the packet and populates VST3 ProcessContext", () => {
+  assert.match(nativeBridge, /AudioPacketMagic = 0x33565A4B/);
+  assert.match(nativeBridge, /packetVersion != AudioPacketVersion/);
+  assert.match(nativeBridge, /std::isfinite\(projectTimeMusic\)/);
+  assert.match(nativeBridge, /Steinberg::Vst::ProcessContext processContext/);
+  assert.match(nativeBridge, /ProcessContext::kProjectTimeMusicValid/);
+  assert.match(nativeBridge, /ProcessContext::kBarPositionValid/);
+  assert.match(nativeBridge, /ProcessContext::kTempoValid/);
+  assert.match(nativeBridge, /ProcessContext::kTimeSigValid/);
+  assert.match(nativeBridge, /data\.processContext = &processContext/);
 });
 
 console.log(`\n${passed} VST3 audio integration tests passed; 0 failed.`);

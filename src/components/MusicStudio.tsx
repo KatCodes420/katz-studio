@@ -437,6 +437,7 @@ async function connectVst3Processor(
           pitch: number;
           velocity: number;
         }>;
+        transport: Vst3TransportContext;
       }>) => {
         if (data?.type !== "process") return;
 
@@ -458,8 +459,9 @@ async function connectVst3Processor(
           return;
         }
 
-        void audioBridge.processAudioBlock(data.left, data.right, data.events ?? [])
-          .then(result => {
+        void audioBridge.processAudioBlock(
+          data.left, data.right, data.transport, data.events ?? []
+        ).then(result => {
             if (!result.ok || !result.left || !result.right) {
               throw new Error(result.error || "VST3 audio processing failed.");
             }
@@ -2177,6 +2179,20 @@ export default function MusicStudio() {
   }, []);
 
   const stop = () => {
+    const context = contextRef.current;
+    const worklet = mixerNodesRef.current?.vst3Worklet;
+    if (context && worklet) {
+      worklet.port.postMessage({
+        type: "transport",
+        time: context.currentTime,
+        step: Math.max(0, playheadStepRef.current),
+        tempo: bpmRef.current,
+        timeSigNumerator: 4,
+        timeSigDenominator: 4,
+        playing: false,
+      });
+    }
+
     playingRef.current = false;
     playheadStepRef.current = -1;
     setPlaying(false);
@@ -3225,6 +3241,20 @@ export default function MusicStudio() {
         const scheduledTime = getMusicStepTime(
           barStartTime, currentStep, bpmRef.current, swingRef.current
         );
+
+        // The DAW transport follows the unswung step grid. Audio events may
+        // be swung, but musical PPQ remains continuous between grid steps.
+        if (mixerNodes.vst3Worklet) {
+          mixerNodes.vst3Worklet.port.postMessage({
+            type: "transport",
+            time: nextTime,
+            step: songStep,
+            tempo: bpmRef.current,
+            timeSigNumerator: 4,
+            timeSigDenominator: 4,
+            playing: true,
+          });
+        }
 
         const filterCutoff = applyMusicAutomation(
           mixerNodes,

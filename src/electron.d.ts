@@ -12,6 +12,16 @@ declare global {
     readOnly: boolean;
   }
 
+  interface Vst3TransportContext {
+    playing: boolean;
+    projectTimeSamples: number;
+    projectTimeMusic: number;
+    barPositionMusic: number;
+    tempo: number;
+    timeSigNumerator: number;
+    timeSigDenominator: number;
+  }
+
   interface Vst3Response {
     ok: boolean;
     error?: string;
@@ -51,6 +61,7 @@ declare global {
       processAudioBlock: (
         left: ArrayBuffer,
         right: ArrayBuffer,
+        transport: Vst3TransportContext,
         events?: Array<{
           sampleOffset: number;
           type: "noteOn" | "noteOff";

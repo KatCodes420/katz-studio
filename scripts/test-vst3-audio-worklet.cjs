@@ -69,6 +69,23 @@ function createHarness() {
     return quanta(4, inputValue);
   }
 
+  function setTransport(
+    time, step, tempo = 120, playing = true,
+    timeSigNumerator = 4, timeSigDenominator = 4
+  ) {
+    processor.port.onmessage({
+      data: {
+        type: "transport",
+        time,
+        step,
+        tempo,
+        playing,
+        timeSigNumerator,
+        timeSigDenominator,
+      },
+    });
+  }
+
   function respond(id, value) {
     const left = new Float32Array(512).fill(value);
     const right = new Float32Array(512).fill(value);
@@ -99,7 +116,7 @@ function createHarness() {
 
   return {
     processor, quantum, quanta, renderBlock, respond, requests,
-    flatten, expectValue,
+    setTransport, flatten, expectValue,
   };
 }
 
@@ -233,6 +250,66 @@ test("MIDI events retain their sample-accurate offsets within a block", () => {
   assert.equal(secondBlock.events.length, 1);
   assert.equal(secondBlock.events[0].sampleOffset, 31);
   assert.equal(secondBlock.events[0].type, "noteOn");
+});
+
+test("Attaches a valid transport snapshot to each captured block", () => {
+  const h = createHarness();
+  h.setTransport(0, 16, 120, true);
+  h.quanta(4);
+
+  const transport = h.requests()[0].transport;
+  assert.equal(transport.playing, true);
+  assert.equal(transport.projectTimeSamples, 0);
+  assert.equal(transport.projectTimeMusic, 4);
+  assert.equal(transport.barPositionMusic, 4);
+  assert.equal(transport.tempo, 120);
+  assert.equal(transport.timeSigNumerator, 4);
+  assert.equal(transport.timeSigDenominator, 4);
+});
+
+test("Interpolates musical position using the block sample frame and tempo", () => {
+  const h = createHarness();
+  h.setTransport(0, 0, 120, true);
+  h.quanta(8);
+
+  const transport = h.requests()[1].transport;
+  assert.equal(transport.projectTimeSamples, 512);
+  assert.ok(Math.abs(transport.projectTimeMusic - (512 / 48000 * 2)) < 1e-12);
+});
+
+test("Loop wraps musical PPQ without resetting the continuous sample clock", () => {
+  const h = createHarness();
+  h.setTransport(0, 64, 120, true);
+  h.quanta(4);
+
+  h.setTransport(512 / 48000, 32, 120, true);
+  h.quanta(4);
+
+  const requests = h.requests();
+  assert.equal(requests[0].transport.projectTimeMusic, 16);
+  assert.equal(requests[1].transport.projectTimeMusic, 8);
+  assert.equal(requests[1].transport.projectTimeSamples, 512);
+});
+
+test("Stop cancels future scheduled transport updates", () => {
+  const h = createHarness();
+  h.setTransport(4096 / 48000, 100, 120, true);
+  h.setTransport(0, 4, 120, false);
+  h.quanta(4);
+
+  const transport = h.requests()[0].transport;
+  assert.equal(transport.playing, false);
+  assert.equal(transport.projectTimeMusic, 1);
+  assert.equal(h.processor.pendingTransportEvents.length, 0);
+});
+
+test("Malformed transport messages are ignored", () => {
+  const h = createHarness();
+  h.setTransport(0, -1, 120, true);
+  h.setTransport(0, 0, 120, true, 4, 3);
+  h.setTransport(0, 0, 0, true);
+
+  assert.equal(h.processor.pendingTransportEvents.length, 0);
 });
 
 console.log(`\n${passed} VST3 audio worklet tests passed; 0 failed.`);
