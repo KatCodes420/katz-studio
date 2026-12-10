@@ -7,6 +7,7 @@ import { createMusicVault } from "./music-vault.mjs";
 import {
   getVst3Status,
   loadVst3Host,
+  scanVst3Plugins,
   sendVst3Command,
   processVst3AudioBlock,
   stopVst3Host
@@ -139,8 +140,19 @@ ipcMain.handle("katz:music-vault:restore", async event => {
   };
 });
 
-ipcMain.handle("katz:vst3:load", async event => {
+ipcMain.handle("katz:vst3:load", async (event, pluginPath) => {
   assertTrustedVst3Sender(event);
+
+  if (pluginPath !== undefined) {
+    if (
+      typeof pluginPath !== "string" ||
+      !pluginPath.trim() ||
+      pluginPath.length > 4096
+    ) {
+      throw new Error("Invalid VST3 plugin path.");
+    }
+    return loadVst3Host(pluginPath);
+  }
 
   const selection = await dialog.showOpenDialog(mainWindow, {
     title: "Select a VST3 plugin bundle",
@@ -155,6 +167,33 @@ ipcMain.handle("katz:vst3:load", async event => {
   }
 
   return loadVst3Host(selection.filePaths[0]);
+});
+
+ipcMain.handle("katz:vst3:scan", async (event, chooseFolder = false) => {
+  assertTrustedVst3Sender(event);
+
+  if (typeof chooseFolder !== "boolean") {
+    throw new Error("Invalid VST3 scan request.");
+  }
+
+  let extraSearchPaths = [];
+  if (chooseFolder) {
+    const selection = await dialog.showOpenDialog(mainWindow, {
+      title: "Choose a folder containing VST3 plugins",
+      properties: [
+        "openDirectory",
+        ...(process.platform === "darwin" ? ["treatPackageAsDirectory"] : [])
+      ],
+    });
+
+    if (selection.canceled || !selection.filePaths[0]) {
+      return { ok: false, cancelled: true };
+    }
+
+    extraSearchPaths = selection.filePaths;
+  }
+
+  return scanVst3Plugins(extraSearchPaths);
 });
 
 ipcMain.handle("katz:vst3:command", (event, request) => {

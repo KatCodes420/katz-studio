@@ -1037,6 +1037,75 @@
   opacity: .45;
 }
 
+.music-vst3-library-actions {
+  flex-wrap: wrap;
+}
+
+.music-vst3-library-summary {
+  margin: 8px 0;
+  font-size: 0.78rem;
+  opacity: 0.8;
+}
+
+.music-vst3-library {
+  display: grid;
+  gap: 8px;
+  max-height: 300px;
+  overflow-y: auto;
+  margin-top: 8px;
+}
+
+.music-vst3-library-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px;
+  border: 1px solid var(--music-border, rgba(128, 128, 128, 0.25));
+  border-radius: 8px;
+}
+
+.music-vst3-library-description {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+
+.music-vst3-library-description strong,
+.music-vst3-library-description small {
+  overflow-wrap: anywhere;
+}
+
+.music-vst3-library-description strong {
+  font-size: 0.85rem;
+}
+
+.music-vst3-library-description small {
+  font-size: 0.72rem;
+  opacity: 0.75;
+}
+
+.music-vst3-scan-errors {
+  margin-top: 9px;
+  font-size: 0.76rem;
+}
+
+.music-vst3-scan-errors summary {
+  cursor: pointer;
+}
+
+.music-vst3-scan-errors ul {
+  display: grid;
+  gap: 8px;
+  padding-left: 18px;
+}
+
+.music-vst3-scan-errors li {
+  display: grid;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+
 .music-vst3-error {
   margin-top: 10px !important;
   color: #f0a2a2 !important;

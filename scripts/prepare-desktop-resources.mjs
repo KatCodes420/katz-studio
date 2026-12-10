@@ -65,28 +65,29 @@ if (!platformFolder) {
 }
 
 const vst3BuildDir = path.join(root, "native", "vst3-host", "build");
-const vst3Name = `katz-vst3-server${extension}`;
-const vst3Candidates = process.platform === "win32"
-  ? [
-      path.join(vst3BuildDir, "Release", vst3Name),
-      path.join(vst3BuildDir, vst3Name),
-    ]
-  : [path.join(vst3BuildDir, vst3Name)];
-
-const vst3Source = vst3Candidates.find(candidate => fs.existsSync(candidate));
-if (!vst3Source) {
-  throw new Error(
-    `VST3 host has not been built. Checked: ${vst3Candidates.join(", ")}`
-  );
-}
-
 const vst3BinDir = path.join(output, platformFolder, "bin");
 fs.mkdirSync(vst3BinDir, { recursive: true });
-const vst3Target = path.join(
-  vst3BinDir, `katz-vst3-server${extension}`
-);
-fs.copyFileSync(vst3Source, vst3Target);
-if (process.platform !== "win32") fs.chmodSync(vst3Target, 0o755);
+
+for (const binaryName of ["katz-vst3-server", "katz-vst3-host"]) {
+  const fileName = `${binaryName}${extension}`;
+  const candidates = process.platform === "win32"
+    ? [
+        path.join(vst3BuildDir, "Release", fileName),
+        path.join(vst3BuildDir, fileName),
+      ]
+    : [path.join(vst3BuildDir, fileName)];
+
+  const source = candidates.find(candidate => fs.existsSync(candidate));
+  if (!source) {
+    throw new Error(
+      `VST3 binary ${fileName} has not been built. Checked: ${candidates.join(", ")}`
+    );
+  }
+
+  const target = path.join(vst3BinDir, fileName);
+  fs.copyFileSync(source, target);
+  if (process.platform !== "win32") fs.chmodSync(target, 0o755);
+}
 
 fs.copyFileSync(
   path.join(root, "LICENSE"),
