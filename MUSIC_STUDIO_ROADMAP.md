@@ -54,7 +54,7 @@ Updated: 10 December 2026
 - [x] Per-channel delay and reverb sends
 - [x] Send and return buses
 - [x] Master EQ and compressor chain
-- [ ] Automation recording
+- [x] Automation recording
 
 
 ### Completed milestone — Real-time metering and level monitoring
@@ -67,6 +67,17 @@ Updated: 10 December 2026
 - [x] Meter sampling stops cleanly when its component unmounts or its analyser changes.
 - [x] Automated signal calculation, sampler lifecycle and mixer graph integration tests.
 - [x] Production build and lint validation.
+
+
+### Completed milestone — Automation WRITE recording
+
+- [x] Arm and disarm WRITE recording from the Automation panel.
+- [x] Record master volume, four channel volumes, four channel pan controls and synth filter cutoff.
+- [x] Write points against the live 128-step arrangement playhead.
+- [x] Replace points at the same step and keep lane points sorted.
+- [x] Record only when WRITE is armed, playback is active and the changed control matches the selected target.
+- [x] Commit each control change and its automation point in the same project-history update.
+- [x] Add automated recording and Music Studio integration tests.
 
 
 ## Phase 5 — VST3 hosting

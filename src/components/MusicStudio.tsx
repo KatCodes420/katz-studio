@@ -48,6 +48,7 @@ import {
   type MusicProject as Project,
   type MusicTrack as Track,
 } from "../music/model";
+import { recordMusicAutomationValue } from "../music/automationRecording";
 import {
   parseMusicStudioPreferences,
   type MusicStudioPreferences,
@@ -905,6 +906,7 @@ export default function MusicStudio() {
   const [selectedTemplateId, setSelectedTemplateId] = useState("hip-hop");
   const [selectedAutomationTarget, setSelectedAutomationTarget] =
     useState<MusicAutomationTarget>("masterVolume");
+  const [automationWriteArmed, setAutomationWriteArmed] = useState(false);
   const [dropTargetBar, setDropTargetBar] = useState<number | null>(null);
   const [clipClipboard, setClipClipboard] = useState<MusicBarClipboardItem[] | null>(null);
   const [selectedInstrumentPreset, setSelectedInstrumentPreset] = useState("manual");
@@ -945,6 +947,10 @@ export default function MusicStudio() {
   const mixerRef = useRef(mixer);
   const effectsRef = useRef(effects);
   const automationRef = useRef(project.automation);
+  const automationWriteArmedRef = useRef(false);
+  const selectedAutomationTargetRef = useRef(selectedAutomationTarget);
+  const playingRef = useRef(false);
+  const playheadStepRef = useRef(-1);
   const masterVolumeRef = useRef(masterVolume);
   const bpmRef = useRef(bpm);
   const tapTimesRef = useRef<number[]>([]);
@@ -1409,19 +1415,69 @@ export default function MusicStudio() {
   const setMetronome = (enabled: boolean) =>
     commitProject((current) => ({ ...current, metronome: enabled }));
 
+  const selectAutomationTarget = (target: MusicAutomationTarget) => {
+    selectedAutomationTargetRef.current = target;
+    setSelectedAutomationTarget(target);
+  };
+
+  const toggleAutomationWrite = () => {
+    const armed = !automationWriteArmedRef.current;
+    automationWriteArmedRef.current = armed;
+    setAutomationWriteArmed(armed);
+  };
+
+  const recordAutomationForControl = (
+    current: Project,
+    target: MusicAutomationTarget,
+    value: number,
+  ): Project => {
+    if (selectedAutomationTargetRef.current !== target) return current;
+
+    const automation = recordMusicAutomationValue(
+      current.automation,
+      {
+        armed: automationWriteArmedRef.current,
+        playing: playingRef.current,
+        step: playheadStepRef.current,
+      },
+      target,
+      value,
+    );
+
+    return automation === current.automation
+      ? current
+      : { ...current, automation };
+  };
+
   const setMasterVolume = (value: number) =>
-    commitProject((current) => ({
-      ...current, masterVolume: clampMusicMasterVolume(value),
-    }));
+    commitProject((current) => {
+      const masterVolume = clampMusicMasterVolume(value);
+      const next = { ...current, masterVolume };
+      return recordAutomationForControl(next, "masterVolume", masterVolume);
+    });
 
   const updateMixer = (track: MusicMixerTrack, patch: Partial<MusicMixer["kick"]>) =>
-    commitProject((current) => ({
-      ...current,
-      mixer: {
-        ...current.mixer,
-        [track]: { ...current.mixer[track], ...patch },
-      },
-    }));
+    commitProject((current) => {
+      const next = {
+        ...current,
+        mixer: {
+          ...current.mixer,
+          [track]: { ...current.mixer[track], ...patch },
+        },
+      };
+
+      if (typeof patch.volume === "number") {
+        return recordAutomationForControl(
+          next, `${track}Volume` as MusicAutomationTarget, patch.volume,
+        );
+      }
+      if (typeof patch.pan === "number") {
+        return recordAutomationForControl(
+          next, `${track}Pan` as MusicAutomationTarget, patch.pan,
+        );
+      }
+      return next;
+    });
 
   const updateAutomationPoint = useCallback((
     target: MusicAutomationTarget,
@@ -1496,10 +1552,15 @@ export default function MusicStudio() {
 
   const updateInstrument = (patch: Partial<Project["instrument"]>) => {
     setSelectedInstrumentPreset("manual");
-    commitProject((current) => ({
-      ...current,
-      instrument: { ...current.instrument, ...patch },
-    }));
+    commitProject((current) => {
+      const next = {
+        ...current,
+        instrument: { ...current.instrument, ...patch },
+      };
+      return typeof patch.filterCutoff === "number"
+        ? recordAutomationForControl(next, "filterCutoff", patch.filterCutoff)
+        : next;
+    });
   };
 
   const applyInstrumentPreset = (id: string) => {
@@ -2015,6 +2076,8 @@ export default function MusicStudio() {
       applyMasterVolumeSettings(mixerNodesRef.current, masterVolume);
       applyEffectsSettings(mixerNodesRef.current, effectsRef.current);
       setAudioError("");
+      playheadStepRef.current = -1;
+      playingRef.current = true;
       setPlaying(true);
     } catch (error) {
       setAudioError(error instanceof Error
@@ -2097,6 +2160,8 @@ export default function MusicStudio() {
   }, []);
 
   const stop = () => {
+    playingRef.current = false;
+    playheadStepRef.current = -1;
     setPlaying(false);
     updateMusicPlayhead(studioRef.current, -1, -1);
   };
@@ -3201,6 +3266,7 @@ export default function MusicStudio() {
         const delay = Math.max(0, (scheduledTime - context.currentTime) * 1000);
         let timer = 0;
         timer = window.setTimeout(() => {
+          playheadStepRef.current = currentBar * STEPS + currentStep;
           updateMusicPlayhead(studioRef.current, currentBar, currentStep);
           if (currentStep === 0) setSelectedBar(currentBar);
           uiTimersRef.current.delete(timer);
@@ -3979,7 +4045,7 @@ export default function MusicStudio() {
               <span>AUTOMATION TARGET</span>
               <select
                 value={selectedAutomationTarget}
-                onChange={(event) => setSelectedAutomationTarget(
+                onChange={(event) => selectAutomationTarget(
                   event.currentTarget.value as MusicAutomationTarget
                 )}
               >
@@ -3988,6 +4054,18 @@ export default function MusicStudio() {
                 ))}
               </select>
             </label>
+            <button
+              type="button"
+              className={`music-automation-write ${automationWriteArmed ? "is-armed" : ""}`}
+              aria-label="Arm automation write recording"
+              aria-pressed={automationWriteArmed}
+              onClick={toggleAutomationWrite}
+            >{automationWriteArmed ? "WRITE ARMED" : "WRITE"}</button>
+            <span className="music-automation-write-status" role="status">
+              {automationWriteArmed
+                ? (playing ? "RECORDING" : "ARMED · PLAY TO WRITE")
+                : "READ MODE"}
+            </span>
             <span className="music-automation-point-count">
               {project.automation.find((lane) => lane.target === selectedAutomationTarget)?.points.length ?? 0} points
             </span>
