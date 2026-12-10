@@ -1643,3 +1643,35 @@
   .music-slicer-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .music-slicer-actions { justify-content: flex-start; }
 }
+
+
+/* Automation WRITE recording control */
+.music-automation-write {
+  border: 1px solid #53617d;
+  border-radius: 5px;
+  padding: 8px 11px;
+  color: #c4cee2;
+  background: rgba(83, 97, 125, .14);
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: .06em;
+  cursor: pointer;
+}
+.music-automation-write:hover {
+  border-color: var(--accent);
+}
+.music-automation-write.is-armed {
+  color: #ffd3d8;
+  border-color: #b65b6c;
+  background: rgba(182, 91, 108, .2);
+}
+.music-automation-write-status {
+  align-self: center;
+  color: #8996b3;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: .05em;
+}
+.music-automation-write.is-armed + .music-automation-write-status {
+  color: #e7a5ae;
+}
