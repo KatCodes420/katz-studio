@@ -510,7 +510,10 @@ static bool loadPluginState(
 }
 
 
-static int runServer(const std::string& path)
+static int runServer(
+    const std::string& path,
+    double sampleRate,
+    Steinberg::Vst::ProcessModes processMode)
 {
 #if defined(__APPLE__)
     if (!KatzVst3Mac::initialize()) {
@@ -531,9 +534,11 @@ static int runServer(const std::string& path)
         }
     } displayCleanup;
 
-    if (const char* displayName = std::getenv("DISPLAY")) {
-        if (*displayName)
-            displayCleanup.display = XOpenDisplay(displayName);
+    if (processMode != Steinberg::Vst::kOffline) {
+        if (const char* displayName = std::getenv("DISPLAY")) {
+            if (*displayName)
+                displayCleanup.display = XOpenDisplay(displayName);
+        }
     }
 
     Display* editorDisplay = displayCleanup.display;
@@ -610,7 +615,8 @@ static int runServer(const std::string& path)
 
         std::mutex processorMutex;
         AudioBridge audioBridge(
-            component, processor, processorMutex, parameterChanges);
+            component, processor, processorMutex, parameterChanges,
+            sampleRate, processMode);
 
         std::string audioError;
         if (!audioBridge.start(audioError)) {
@@ -630,8 +636,11 @@ static int runServer(const std::string& path)
                   << escapeJson(effect->ID().toString(false))
                   << "\",\"instrument\":" << (isInstrument ? "true" : "false")
                   << ",\"audio\":true,\"audioPort\":" << audioBridge.port()
-                  << ",\"sampleRate\":48000,\"maxBlock\":512}"
-                  << std::endl;
+                  << ",\"sampleRate\":" << sampleRate
+                  << ",\"maxBlock\":" << audioBridge.maxBlock()
+                  << ",\"offline\":"
+                  << (processMode == Steinberg::Vst::kOffline ? "true" : "false")
+                  << "}" << std::endl;
 
         bool shouldStop = false;
 
@@ -1277,12 +1286,37 @@ static int runServer(const std::string& path)
     return result;
 }
 
+static bool parseOfflineSampleRate(const char* text, double& sampleRate)
+{
+    char* end = nullptr;
+    const double parsed = std::strtod(text, &end);
+
+    if (end == text || !end || *end != '\0' ||
+        (parsed != 44100.0 && parsed != 48000.0 && parsed != 96000.0))
+        return false;
+
+    sampleRate = parsed;
+    return true;
+}
+
 int main(int argc, char* argv[])
 {
-    if (argc != 2) {
-        std::cerr << "Usage: katz-vst3-server <plugin.vst3>\n";
-        return 2;
+    if (argc == 2)
+        return runServer(
+            argv[1], 48000.0, Steinberg::Vst::kRealtime);
+
+    if (argc == 4 && std::string(argv[2]) == "--offline") {
+        double sampleRate = 0.0;
+        if (!parseOfflineSampleRate(argv[3], sampleRate)) {
+            std::cerr << "Offline sample rate must be 44100, 48000, or 96000.\n";
+            return 2;
+        }
+        return runServer(
+            argv[1], sampleRate, Steinberg::Vst::kOffline);
     }
 
-    return runServer(argv[1]);
+    std::cerr
+        << "Usage: katz-vst3-server <plugin.vst3> "
+        << "[--offline <44100|48000|96000>]\n";
+    return 2;
 }

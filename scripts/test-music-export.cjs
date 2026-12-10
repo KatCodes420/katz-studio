@@ -302,12 +302,15 @@ function readStoredZip(bytes) {
     );
     assert.match(
       studio,
-      /renderMusicProject\(project,\s*\{\s*sampleRate: exportSampleRate,\s*stemTrack: exportStemTrack,/,
+      /renderProjectForExport\(\{\s*sampleRate: exportSampleRate,\s*stemTrack: exportStemTrack,/,
     );
     assert.match(
       studio,
-      /renderMusicProject\(project,\s*\{\s*sampleRate: exportSampleRate,\s*stemTrack: track,/,
+      /renderProjectForExport\(\{\s*sampleRate: exportSampleRate,\s*stemTrack: track,/,
     );
+    assert.match(studio, /const renderProjectForExport = async/);
+    assert.match(studio, /finally \{\s*await endMusicVst3OfflineRender\(session\)/);
+    assert.match(studio, /await processOfflineVst3Buffer\([\s\S]*?vst3Events,/);
     assert.doesNotMatch(studio, /const stemProject: Project/);
   });
 

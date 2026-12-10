@@ -861,11 +861,133 @@ function playMelodyNote(
   });
 }
 
+type Vst3OfflineRenderSession = {
+  sessionId: string;
+  classId: string;
+  instrument: boolean;
+  sampleRate: number;
+  maxBlock: number;
+};
+
+type Vst3OfflineEvent =
+  | {
+      type: "noteOn" | "noteOff";
+      channel: number;
+      pitch: number;
+      velocity: number;
+    }
+  | {
+      type: "parameter";
+      id: number;
+      value: number;
+    };
+
+type ScheduledVst3OfflineEvent = {
+  sample: number;
+  event: Vst3OfflineEvent;
+};
+
 type MusicRenderOptions = {
   sampleRate?: number;
   stemTrack?: MusicMixerTrack;
   barIndex?: number;
+  vst3Session?: Vst3OfflineRenderSession | null;
 };
+
+async function processOfflineVst3Buffer(
+  rendered: AudioBuffer,
+  project: Project,
+  options: MusicRenderOptions,
+  session: Vst3OfflineRenderSession,
+  scheduledEvents: ScheduledVst3OfflineEvent[],
+): Promise<void> {
+  const bridge = window.katzVst3;
+  if (!bridge) {
+    throw new Error("The Electron VST3 offline-render bridge is unavailable.");
+  }
+
+  if (
+    rendered.numberOfChannels < 2 ||
+    rendered.sampleRate !== session.sampleRate ||
+    !Number.isInteger(session.maxBlock) ||
+    session.maxBlock < 1 ||
+    session.maxBlock > 4096
+  ) {
+    throw new Error("The offline VST3 session does not match the rendered audio format.");
+  }
+
+  const leftChannel = rendered.getChannelData(0);
+  const rightChannel = rendered.getChannelData(1);
+  const stepDuration = getMusicStepDuration(project.bpm);
+  const baseProjectSamples = Math.round(
+    (options.barIndex ?? 0) * STEPS * stepDuration * rendered.sampleRate
+  );
+  const events = [...scheduledEvents].sort((a, b) => a.sample - b.sample);
+  let eventIndex = 0;
+
+  for (
+    let blockStart = 0;
+    blockStart < rendered.length;
+    blockStart += session.maxBlock
+  ) {
+    const blockEnd = Math.min(rendered.length, blockStart + session.maxBlock);
+    const frames = blockEnd - blockStart;
+    const leftBlock = leftChannel.slice(blockStart, blockEnd);
+    const rightBlock = rightChannel.slice(blockStart, blockEnd);
+    const blockEvents: Vst3AudioEvent[] = [];
+
+    while (
+      eventIndex < events.length &&
+      events[eventIndex].sample < blockEnd
+    ) {
+      const scheduled = events[eventIndex++];
+      if (scheduled.sample < blockStart) continue;
+
+      blockEvents.push({
+        ...scheduled.event,
+        sampleOffset: scheduled.sample - blockStart,
+      });
+    }
+
+    if (blockEvents.length > 2048) {
+      throw new Error("Too many VST3 MIDI or automation events occur in one audio block.");
+    }
+
+    const projectTimeSamples = baseProjectSamples + blockStart;
+    const projectTimeMusic =
+      (projectTimeSamples / rendered.sampleRate) * (project.bpm / 60);
+
+    const result = await bridge.processOfflineAudioBlock(
+      session.sessionId,
+      leftBlock.buffer as ArrayBuffer,
+      rightBlock.buffer as ArrayBuffer,
+      {
+        playing: true,
+        projectTimeSamples,
+        projectTimeMusic,
+        barPositionMusic: Math.floor(projectTimeMusic / 4) * 4,
+        tempo: project.bpm,
+        timeSigNumerator: 4,
+        timeSigDenominator: 4,
+      },
+      blockEvents,
+    );
+
+    if (!result.ok || !result.left || !result.right) {
+      throw new Error(result.error || "Offline VST3 audio processing failed.");
+    }
+
+    const processedLeft = new Float32Array(result.left);
+    const processedRight = new Float32Array(result.right);
+
+    if (processedLeft.length !== frames || processedRight.length !== frames) {
+      throw new Error("The offline VST3 host returned an invalid audio block.");
+    }
+
+    leftChannel.set(processedLeft, blockStart);
+    rightChannel.set(processedRight, blockStart);
+  }
+}
 
 async function renderMusicProject(
   project: Project,
@@ -884,6 +1006,8 @@ async function renderMusicProject(
   const renderMixer: MusicMixer = options.stemTrack
     ? createMusicStemMixer(project.mixer, options.stemTrack)
     : project.mixer;
+  const vst3Events: ScheduledVst3OfflineEvent[] = [];
+  const vst3ClassId = options.vst3Session?.classId.toLowerCase();
 
   applyMixerSettings(nodes, renderMixer);
   applyMasterVolumeSettings(nodes, project.masterVolume);
@@ -896,6 +1020,35 @@ async function renderMusicProject(
     for (let step = 0; step < STEPS; step++) {
       const barStartTime = outputBar * STEPS * stepDuration;
       const time = getMusicStepTime(barStartTime, step, project.bpm, project.swing);
+
+      if (vst3ClassId) {
+        const songStep = bar * STEPS + step;
+        for (const lane of project.automation) {
+          const parameterId = lane.pluginParameterId;
+          if (
+            lane.pluginClassId?.toLowerCase() !== vst3ClassId ||
+            typeof parameterId !== "number" ||
+            !Number.isInteger(parameterId) ||
+            parameterId < 0 ||
+            parameterId > 0xffffffff ||
+            !lane.points.length ||
+            songStep < lane.points[0].step
+          ) continue;
+
+          const value = getMusicAutomationValue(
+            project.automation,
+            lane.target,
+            songStep,
+            lane.points[0].value,
+          );
+
+          vst3Events.push({
+            sample: Math.max(0, Math.round(time * sampleRate)),
+            event: { type: "parameter", id: parameterId, value },
+          });
+        }
+      }
+
       const filterCutoff = applyMusicAutomation(
         nodes, project.automation, renderMixer, project.masterVolume,
         project.instrument, time, bar * STEPS + step
@@ -914,16 +1067,55 @@ async function renderMusicProject(
         const noteEnd = getMusicStepTime(
           barStartTime, Math.min(clip.endStep, step + note.length), project.bpm, project.swing
         );
-        playMelodyNote(
-          context, note, time, noteEnd - time,
-          nodes.channels.melody.gain,
-          { ...project.instrument, filterCutoff }
-        );
+
+        if (options.vst3Session?.instrument) {
+          // A VST3 instrument replaces the built-in synth. For non-melody
+          // stems, omit MIDI so the instrument cannot leak into drum stems.
+          if (!options.stemTrack || options.stemTrack === "melody") {
+            vst3Events.push({
+              sample: Math.max(0, Math.round(time * sampleRate)),
+              event: {
+                type: "noteOn",
+                channel: 0,
+                pitch: note.pitch,
+                velocity: Math.max(0, Math.min(1, note.velocity / 127)),
+              },
+            });
+            vst3Events.push({
+              sample: Math.max(0, Math.round(noteEnd * sampleRate)),
+              event: {
+                type: "noteOff",
+                channel: 0,
+                pitch: note.pitch,
+                velocity: 0,
+              },
+            });
+          }
+        } else {
+          playMelodyNote(
+            context, note, time, noteEnd - time,
+            nodes.channels.melody.gain,
+            { ...project.instrument, filterCutoff }
+          );
+        }
       }
     }
   }
 
   const rendered = await context.startRendering();
+
+  // Process the complete buffer, including its six-second tail, before
+  // measuring silence and trimming the final export.
+  if (options.vst3Session) {
+    await processOfflineVst3Buffer(
+      rendered,
+      project,
+      options,
+      options.vst3Session,
+      vst3Events,
+    );
+  }
+
   const channels = Array.from(
     { length: rendered.numberOfChannels },
     (_, index) => rendered.getChannelData(index)
@@ -960,6 +1152,80 @@ async function renderMusicProject(
   });
 
   return trimmed;
+}
+
+async function beginMusicVst3OfflineRender(
+  project: Project,
+  sampleRate: number,
+): Promise<Vst3OfflineRenderSession | null> {
+  const hasVst3Automation = project.automation.some(
+    lane => lane.target.startsWith("vst3:")
+  );
+  const bridge = window.katzVst3;
+
+  if (!bridge) {
+    if (hasVst3Automation) {
+      throw new Error("Load the matching VST3 plugin in the desktop app before exporting its automation.");
+    }
+    return null;
+  }
+
+  const status = await bridge.getStatus();
+  if (!status.loaded) {
+    if (hasVst3Automation) {
+      throw new Error("Load the VST3 plugin used by this project's automation before exporting.");
+    }
+    return null;
+  }
+
+  if (!status.audioReady || !status.classId) {
+    throw new Error("The loaded VST3 plugin does not have a ready audio processor.");
+  }
+
+  const hasMatchingAutomation = project.automation.some(
+    lane =>
+      lane.target.startsWith("vst3:") &&
+      lane.pluginClassId?.toLowerCase() === status.classId?.toLowerCase()
+  );
+  if (hasVst3Automation && !hasMatchingAutomation) {
+    throw new Error("The loaded VST3 plugin does not match this project's automation lanes.");
+  }
+
+  const result = await bridge.beginOfflineRender(
+    sampleRate as 44100 | 48000 | 96000
+  );
+
+  if (
+    !result.ok ||
+    !result.sessionId ||
+    !result.classId ||
+    result.classId.toLowerCase() !== status.classId.toLowerCase() ||
+    result.sampleRate !== sampleRate ||
+    !Number.isInteger(result.maxBlock) ||
+    result.maxBlock < 1
+  ) {
+    throw new Error(result.error || "Could not start the VST3 offline-render session.");
+  }
+
+  return {
+    sessionId: result.sessionId,
+    classId: result.classId,
+    instrument: result.instrument,
+    sampleRate: result.sampleRate,
+    maxBlock: result.maxBlock,
+  };
+}
+
+async function endMusicVst3OfflineRender(
+  session: Vst3OfflineRenderSession | null,
+): Promise<void> {
+  if (!session || !window.katzVst3) return;
+
+  try {
+    await window.katzVst3.endOfflineRender(session.sessionId);
+  } catch (error) {
+    console.error("[KatZ Studio] Could not close offline VST3 session:", error);
+  }
 }
 
 import MusicPianoRoll from "./MusicPianoRoll";
@@ -3394,12 +3660,30 @@ export default function MusicStudio() {
     }
   };
 
+  const renderProjectForExport = async (
+    renderOptions: Omit<MusicRenderOptions, "vst3Session">,
+  ): Promise<AudioBuffer> => {
+    const session = await beginMusicVst3OfflineRender(
+      project,
+      renderOptions.sampleRate ?? 44100,
+    );
+
+    try {
+      return await renderMusicProject(project, {
+        ...renderOptions,
+        vst3Session: session,
+      });
+    } finally {
+      await endMusicVst3OfflineRender(session);
+    }
+  };
+
   const exportAudio = async (format: "wav" | "flac") => {
     if (exporting) return;
     setExporting(format);
     setExportError("");
     try {
-      const rendered = await renderMusicProject(project, {
+      const rendered = await renderProjectForExport({
         sampleRate: exportSampleRate,
       });
       const blob = format === "wav"
@@ -3418,7 +3702,7 @@ export default function MusicStudio() {
     setExporting("stem");
     setExportError("");
     try {
-      const rendered = await renderMusicProject(project, {
+      const rendered = await renderProjectForExport({
         sampleRate: exportSampleRate,
         stemTrack: exportStemTrack,
       });
@@ -3443,7 +3727,7 @@ export default function MusicStudio() {
       const entries: Array<{ name: string; data: Uint8Array }> = [];
 
       for (const track of tracks) {
-        const rendered = await renderMusicProject(project, {
+        const rendered = await renderProjectForExport({
           sampleRate: exportSampleRate,
           stemTrack: track,
         });
@@ -3472,7 +3756,7 @@ export default function MusicStudio() {
     setExporting("bar");
     setExportError("");
     try {
-      const rendered = await renderMusicProject(project, {
+      const rendered = await renderProjectForExport({
         sampleRate: exportSampleRate,
         barIndex: selectedBar,
       });

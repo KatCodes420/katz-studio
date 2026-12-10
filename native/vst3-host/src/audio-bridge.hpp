@@ -73,7 +73,8 @@ private:
 
 class AudioBridge {
 public:
-    static constexpr uint32_t MaxFrames = 512;
+    static constexpr uint32_t MaxFrames = 4096;
+    static constexpr uint32_t RealtimeMaxFrames = 512;
     static constexpr uint32_t MaxEvents = 2048;
     static constexpr uint32_t MaxMidiEvents = 1024;
     static constexpr uint32_t MaxParameterQueues = 2048;
@@ -91,15 +92,22 @@ public:
         Steinberg::Vst::IComponent* component,
         Steinberg::Vst::IAudioProcessor* processor,
         std::mutex& processorMutex,
-        ParameterChangeQueue& parameterChanges)
+        ParameterChangeQueue& parameterChanges,
+        double sampleRate = SampleRate,
+        Steinberg::Vst::ProcessModes processMode = Steinberg::Vst::kRealtime)
         : component_(component),
           processor_(processor),
           processorMutex_(processorMutex),
-          parameterChanges_(parameterChanges) {}
+          parameterChanges_(parameterChanges),
+          sampleRate_(sampleRate),
+          processMode_(processMode),
+          maxFrames_(processMode == Steinberg::Vst::kOffline
+              ? MaxFrames : RealtimeMaxFrames) {}
 
     ~AudioBridge() { stop(); }
 
     uint16_t port() const { return port_; }
+    uint32_t maxBlock() const { return maxFrames_; }
 
     bool start(std::string& error) {
         using namespace Steinberg;
@@ -149,10 +157,10 @@ public:
         }
 
         ProcessSetup setup {
-            kRealtime,
+            processMode_,
             kSample32,
-            static_cast<Steinberg::int32>(MaxFrames),
-            SampleRate
+            static_cast<Steinberg::int32>(maxFrames_),
+            sampleRate_
         };
 
         if (processor_->setupProcessing(setup) != kResultOk) {
@@ -468,7 +476,7 @@ private:
             if (
                 packetMagic != AudioPacketMagic ||
                 packetVersion != AudioPacketVersion ||
-                frames == 0 || frames > MaxFrames || eventCount > MaxEvents ||
+                frames == 0 || frames > maxFrames_ || eventCount > MaxEvents ||
                 !validTransport
             ) {
                 disconnectClient(client);
@@ -653,7 +661,7 @@ private:
                 outputBus.channelBuffers32 = outputChannels;
 
                 Steinberg::Vst::ProcessData data {};
-                data.processMode = Steinberg::Vst::kRealtime;
+                data.processMode = processMode_;
                 data.symbolicSampleSize = Steinberg::Vst::kSample32;
                 data.numSamples = static_cast<Steinberg::int32>(frames);
                 data.numInputs = inputBusCount_;
@@ -671,7 +679,7 @@ private:
                     processContext.state |=
                         Steinberg::Vst::ProcessContext::kPlaying;
                 }
-                processContext.sampleRate = SampleRate;
+                processContext.sampleRate = sampleRate_;
                 processContext.projectTimeSamples =
                     static_cast<Steinberg::int64>(projectTimeSamples);
                 processContext.projectTimeMusic = projectTimeMusic;
@@ -719,6 +727,9 @@ private:
     Steinberg::Vst::IAudioProcessor* processor_;
     std::mutex& processorMutex_;
     ParameterChangeQueue& parameterChanges_;
+    double sampleRate_;
+    Steinberg::Vst::ProcessModes processMode_;
+    uint32_t maxFrames_;
     Steinberg::int32 inputBusCount_ = 0;
     SocketHandle listenFd_ = InvalidSocket;
     std::atomic<SocketHandle> clientFd_ {InvalidSocket};
