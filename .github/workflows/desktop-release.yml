@@ -2,6 +2,8 @@ name: Desktop Build Artifacts
 
 on:
   push:
+    branches:
+      - "feature/unified-daw-vst3"
     tags:
       - "v*"
   workflow_dispatch:
