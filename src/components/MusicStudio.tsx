@@ -6,9 +6,10 @@ import { MusicLevelMeters } from "./MusicLevelMeters";
 import { createWavBlob, downloadAudio, encodeFlac } from "../music/export";
 import { createStoredZip } from "../music/zip";
 import {
-  MUSIC_BARS,
+  MAX_MUSIC_BARS,
   MUSIC_STEPS as STEPS,
   MUSIC_TRACKS as TRACKS,
+  appendMusicBar,
   clampMusicBpm,
   clampMusicMasterVolume,
   clampMusicSwing,
@@ -31,6 +32,7 @@ import {
   getMusicTracksForStep,
   getMusicSampleSliceBounds,
   parseMusicProject,
+  removeMusicBarAt,
   toggleMusicBar,
   toggleMusicNote,
   moveMusicNote,
@@ -800,7 +802,7 @@ async function renderMusicProject(
   options: MusicRenderOptions = {},
 ): Promise<AudioBuffer> {
   const sampleRate = options.sampleRate ?? 44100;
-  const renderBarCount = options.barIndex === undefined ? MUSIC_BARS : 1;
+  const renderBarCount = options.barIndex === undefined ? project.bars.length : 1;
   const stepDuration = getMusicStepDuration(project.bpm);
   const songDuration = renderBarCount * STEPS * stepDuration + stepDuration * clampMusicSwing(project.swing) / 300;
   const context = new OfflineAudioContext(
@@ -936,7 +938,7 @@ export default function MusicStudio() {
   const [playing, setPlaying] = useState(false);
   const [loopEnabled, setLoopEnabled] = useState(false);
   const [loopStartBar, setLoopStartBar] = useState(0);
-  const [loopEndBar, setLoopEndBar] = useState(MUSIC_BARS - 1);
+  const [loopEndBar, setLoopEndBar] = useState(project.bars.length - 1);
   const [sampleSliceSource, setSampleSliceSource] = useState<AudioBuffer | null>(null);
   const [sampleSliceSourceName, setSampleSliceSourceName] = useState("");
   const [sampleSliceCount, setSampleSliceCount] = useState(4);
@@ -975,7 +977,7 @@ export default function MusicStudio() {
   const barsRef = useRef(project.bars);
   const instrumentRef = useRef(instrument);
   const arrangementRef = useRef(arrangement);
-  const loopSettingsRef = useRef({ enabled: false, start: 0, end: MUSIC_BARS - 1 });
+  const loopSettingsRef = useRef({ enabled: false, start: 0, end: project.bars.length - 1 });
   const uiTimersRef = useRef(new Set<number>());
   const projectFileInputRef = useRef<HTMLInputElement | null>(null);
   const midiFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -985,6 +987,42 @@ export default function MusicStudio() {
   const historyIndexRef = useRef(0);
   const autosaveRevisionRef = useRef(0);
   const autosaveQueueRef = useRef<Promise<void>>(Promise.resolve());
+
+  const reconcileBarNavigation = useCallback((
+    previousBarCount: number,
+    nextBarCount: number,
+  ) => {
+    if (previousBarCount === nextBarCount) return;
+
+    const previousLastBar = previousBarCount - 1;
+    const lastBar = nextBarCount - 1;
+
+    selectionAnchorRef.current = Math.min(selectionAnchorRef.current, lastBar);
+    setSelectedBar((current) => Math.min(current, lastBar));
+    setSelectedBars((current) => {
+      const valid = current.filter((index) => index >= 0 && index <= lastBar);
+      return valid.length ? valid : [selectionAnchorRef.current];
+    });
+    setLoopStartBar((current) => Math.min(current, lastBar));
+    setLoopEndBar((current) => {
+      if (current === previousLastBar && nextBarCount > previousBarCount) {
+        return lastBar;
+      }
+      return Math.min(current, lastBar);
+    });
+    setDropTargetBar((current) =>
+      current !== null && current > lastBar ? null : current
+    );
+  }, []);
+
+  const resetBarNavigation = (barCount: number) => {
+    setSelectedBar(0);
+    setSelectedBars([0]);
+    selectionAnchorRef.current = 0;
+    setLoopStartBar(0);
+    setLoopEndBar(Math.max(0, barCount - 1));
+    setDropTargetBar(null);
+  };
 
   const commitProject = useCallback((updater: (current: Project) => Project) => {
     const current = projectHistoryRef.current[historyIndexRef.current];
@@ -1013,13 +1051,17 @@ export default function MusicStudio() {
     );
     if (result.snapshot === null) return;
 
+    const previousBarCount =
+      projectHistoryRef.current[historyIndexRef.current]?.bars.length ??
+      result.snapshot.bars.length;
     historyIndexRef.current = result.history.index;
+    reconcileBarNavigation(previousBarCount, result.snapshot.bars.length);
     setProject(result.snapshot);
     setHistoryAvailability({
       canUndo: historyIndexRef.current > 0,
       canRedo: historyIndexRef.current < projectHistoryRef.current.length - 1,
     });
-  }, []);
+  }, [reconcileBarNavigation]);
 
   const redoProject = useCallback(() => {
     const result = stepIndexedHistory(
@@ -1028,13 +1070,17 @@ export default function MusicStudio() {
     );
     if (result.snapshot === null) return;
 
+    const previousBarCount =
+      projectHistoryRef.current[historyIndexRef.current]?.bars.length ??
+      result.snapshot.bars.length;
     historyIndexRef.current = result.history.index;
+    reconcileBarNavigation(previousBarCount, result.snapshot.bars.length);
     setProject(result.snapshot);
     setHistoryAvailability({
       canUndo: historyIndexRef.current > 0,
       canRedo: historyIndexRef.current < projectHistoryRef.current.length - 1,
     });
-  }, []);
+  }, [reconcileBarNavigation]);
 
   const { canUndo, canRedo } = historyAvailability;
   useEffect(() => {
@@ -1294,6 +1340,7 @@ export default function MusicStudio() {
                 );
 
                 setProject(recovered);
+                resetBarNavigation(recovered.bars.length);
                 setVst3StateRevision(revision => revision + 1);
               }
             }
@@ -1542,7 +1589,7 @@ export default function MusicStudio() {
     const notes = template.notes.map((note) => ({ ...note }));
 
     commitProject((current) => {
-      const bars = Array.from({ length: MUSIC_BARS }, () =>
+      const bars = Array.from({ length: current.bars.length }, () =>
         cloneMusicBar({ pattern, notes, startStep: 0, endStep: STEPS })
       );
 
@@ -1552,7 +1599,7 @@ export default function MusicStudio() {
         pattern: bars[0].pattern,
         notes: bars[0].notes,
         bars,
-        arrangement: Array(MUSIC_BARS).fill(true),
+        arrangement: Array(current.bars.length).fill(true),
         instrument: {
           ...current.instrument,
           waveform: template.waveform,
@@ -1653,7 +1700,7 @@ export default function MusicStudio() {
     if (!clipClipboard?.length) return;
 
     const targets = clipClipboard.map((item) => selectedBar + item.offset);
-    if (targets.some((index) => index < 0 || index >= MUSIC_BARS)) {
+    if (targets.some((index) => index < 0 || index >= project.bars.length)) {
       setAudioError("The copied bar group does not fit at this position.");
       return;
     }
@@ -1686,13 +1733,83 @@ export default function MusicStudio() {
       setSelectedBar(pastedTargets[0]);
       setAudioError("");
     }
-  }, [clipClipboard, selectedBar, commitProject]);
+  }, [clipClipboard, selectedBar, project.bars.length, commitProject]);
+
+  const addArrangementBar = () => {
+    if (recording || exporting) return;
+
+    const previousLastBar = project.bars.length - 1;
+    let addedIndex: number | null = null;
+    commitProject((current) => {
+      const result = appendMusicBar(current.bars, current.arrangement);
+      if (!result) return current;
+
+      addedIndex = result.bars.length - 1;
+      return {
+        ...current,
+        bars: result.bars,
+        arrangement: result.arrangement,
+      };
+    });
+
+    if (addedIndex === null) return;
+    setSelectedBar(addedIndex);
+    setSelectedBars([addedIndex]);
+    selectionAnchorRef.current = addedIndex;
+    if (loopEndBar === previousLastBar) setLoopEndBar(addedIndex);
+    setAudioError("");
+  };
+
+  const removeSelectedArrangementBar = () => {
+    if (recording || exporting || project.bars.length <= 1) return;
+
+    const removedIndex = selectedBar;
+    if (!window.confirm(
+      `Remove bar ${removedIndex + 1}? Its clip and automation points will be deleted. Later bars will move left.`
+    )) return;
+
+    let removed = false;
+    commitProject((current) => {
+      const result = removeMusicBarAt(
+        current.bars,
+        current.arrangement,
+        current.automation,
+        removedIndex,
+      );
+      if (!result) return current;
+
+      removed = true;
+      return {
+        ...current,
+        bars: result.bars,
+        arrangement: result.arrangement,
+        automation: result.automation,
+        pattern: result.bars[0].pattern,
+        notes: result.bars[0].notes,
+      };
+    });
+
+    if (!removed) return;
+
+    const nextLastBar = project.bars.length - 2;
+    const nextSelectedBar = Math.min(removedIndex, nextLastBar);
+    setSelectedBar(nextSelectedBar);
+    setSelectedBars([nextSelectedBar]);
+    selectionAnchorRef.current = nextSelectedBar;
+    setLoopStartBar((current) =>
+      current > removedIndex ? current - 1 : Math.min(current, nextLastBar)
+    );
+    setLoopEndBar((current) =>
+      current > removedIndex ? current - 1 : Math.min(current, nextLastBar)
+    );
+    setAudioError("");
+  };
 
   const moveClipBetweenBars = (sourceIndex: number, destinationIndex: number) => {
     if (
       sourceIndex === destinationIndex ||
-      sourceIndex < 0 || sourceIndex >= MUSIC_BARS ||
-      destinationIndex < 0 || destinationIndex >= MUSIC_BARS
+      sourceIndex < 0 || sourceIndex >= project.bars.length ||
+      destinationIndex < 0 || destinationIndex >= project.bars.length
     ) return;
 
     commitProject((current) => {
@@ -1783,7 +1900,7 @@ export default function MusicStudio() {
 
   const clearSelectedClips = () => {
     const indices = [...new Set(selectedBars)]
-      .filter((index) => Number.isInteger(index) && index >= 0 && index < MUSIC_BARS);
+      .filter((index) => Number.isInteger(index) && index >= 0 && index < project.bars.length);
     if (!indices.length) return;
 
     const labels = [...indices].sort((a, b) => a - b)
@@ -1817,7 +1934,7 @@ export default function MusicStudio() {
 
   const duplicateClipToNextBar = () => {
     const nextBar = selectedBar + 1;
-    if (nextBar >= MUSIC_BARS) return;
+    if (nextBar >= project.bars.length) return;
 
     commitProject((current) => {
       const source = current.bars[selectedBar] ?? activeClip;
@@ -1831,7 +1948,7 @@ export default function MusicStudio() {
 
   const duplicateSelectedBars = () => {
     const sourceIndices = [...new Set(selectedBars)]
-      .filter((index) => Number.isInteger(index) && index >= 0 && index < MUSIC_BARS)
+      .filter((index) => Number.isInteger(index) && index >= 0 && index < project.bars.length)
       .sort((a, b) => a - b);
     if (!sourceIndices.length) return;
 
@@ -1839,7 +1956,7 @@ export default function MusicStudio() {
     const last = sourceIndices[sourceIndices.length - 1];
     const targets = sourceIndices.map((index) => last + 1 + index - first);
 
-    if (targets[targets.length - 1] >= MUSIC_BARS) {
+    if (targets[targets.length - 1] >= project.bars.length) {
       setAudioError("There is not enough room after the selected bars to duplicate this group.");
       return;
     }
@@ -2640,6 +2757,7 @@ export default function MusicStudio() {
       historyIndexRef.current = 0;
       vst3ProjectStatesRef.current = [];
       setProject(emptyProject);
+      resetBarNavigation(emptyProject.bars.length);
       setHistoryAvailability({ canUndo: false, canRedo: false });
       setVst3StateRevision(revision => revision + 1);
       setRecoveryReady(false);
@@ -2738,6 +2856,7 @@ export default function MusicStudio() {
         vst3ProjectStatesRef.current = nextVst3States;
         setVst3StateRevision((revision) => revision + 1);
         setProject(nextProject);
+        resetBarNavigation(nextProject.bars.length);
         setSelectedBar(0);
         setSelectedBars([0]);
       }
@@ -2789,6 +2908,7 @@ export default function MusicStudio() {
       historyIndexRef.current = 0;
       vst3ProjectStatesRef.current = [];
       setProject(emptyProject);
+      resetBarNavigation(emptyProject.bars.length);
       setHistoryAvailability({ canUndo: false, canRedo: false });
       setVst3StateRevision((revision) => revision + 1);
       setRecoveryReady(false);
@@ -2968,6 +3088,7 @@ export default function MusicStudio() {
       historyIndexRef.current = 0;
       setHistoryAvailability({ canUndo: false, canRedo: false });
       setProject(nextProject);
+      resetBarNavigation(nextProject.bars.length);
       setSelectedBar(0);
       setExportError("");
 
@@ -3018,7 +3139,7 @@ export default function MusicStudio() {
         pattern: imported.pattern,
         notes: imported.notes,
         bars: imported.bars,
-        arrangement: Array.from({ length: MUSIC_BARS }, () => true),
+        arrangement: Array.from({ length: imported.bars.length }, () => true),
       };
 
       stop();
@@ -3026,6 +3147,12 @@ export default function MusicStudio() {
       historyIndexRef.current = 0;
       setHistoryAvailability({ canUndo: false, canRedo: false });
       setProject(nextProject);
+      resetBarNavigation(nextProject.bars.length);
+      setSelectedBar(0);
+      setSelectedBars([0]);
+      selectionAnchorRef.current = 0;
+      setLoopStartBar(0);
+      setLoopEndBar(imported.bars.length - 1);
       setExportError("");
     } catch (error) {
       setExportError(error instanceof Error ? error.message : "Could not import MIDI file.");
@@ -3226,6 +3353,7 @@ export default function MusicStudio() {
         const loop = loopSettingsRef.current;
         const playbackStep = getMusicArrangementPlaybackStep(
           songStep, loop.enabled, loop.start, loop.end,
+          barsRef.current.length,
         );
         songStep = playbackStep.step;
         const currentBar = Math.floor(songStep / STEPS);
@@ -3318,6 +3446,7 @@ export default function MusicStudio() {
         const updatedLoop = loopSettingsRef.current;
         songStep = getMusicArrangementPlaybackStep(
           songStep, updatedLoop.enabled, updatedLoop.start, updatedLoop.end,
+          barsRef.current.length,
         ).nextStep;
       }
     };
@@ -3865,7 +3994,7 @@ export default function MusicStudio() {
 
         <section className="music-playlist">
           <div className="music-playlist-header">
-            <div><span className="music-eyebrow">ARRANGEMENT</span><h2>Playlist</h2></div>
+            <div><span className="music-eyebrow">ARRANGEMENT · {project.bars.length} BARS</span><h2>Playlist</h2></div>
             <div className="music-loop-controls">
               <button
                 type="button"
@@ -3878,12 +4007,26 @@ export default function MusicStudio() {
               <span>BARS {loopStartBar + 1}–{loopEndBar + 1}</span>
             </div>
             <div className="music-playlist-actions">
+              <button
+                type="button"
+                className="music-playlist-action"
+                onClick={addArrangementBar}
+                disabled={project.bars.length >= MAX_MUSIC_BARS || recording || Boolean(exporting)}
+                title={`Append an empty bar (maximum ${MAX_MUSIC_BARS})`}
+              >+ Add bar</button>
+              <button
+                type="button"
+                className="music-playlist-action"
+                onClick={removeSelectedArrangementBar}
+                disabled={project.bars.length <= 1 || recording || Boolean(exporting)}
+                title="Remove the selected bar and shift later bars left"
+              >− Remove bar</button>
               <button type="button" className="music-playlist-action" onClick={copySelectedClip} disabled={!selectedBars.length} title="Copy selected bars (Ctrl/Cmd+C)">Copy {selectedBars.length > 1 ? `(${selectedBars.length})` : ""}</button>
               <button type="button" className="music-playlist-action" onClick={pasteClip} disabled={!clipClipboard?.length} title="Paste copied bar group (Ctrl/Cmd+V)">Paste group</button>
               <button type="button" className="music-playlist-action" onClick={clearSelectedClip} title="Clear selected clip (undo available)">Clear clip</button>
-              <button type="button" className="music-playlist-action" onClick={duplicateClipToNextBar} disabled={selectedBar >= MUSIC_BARS - 1}>Duplicate →</button>
+              <button type="button" className="music-playlist-action" onClick={duplicateClipToNextBar} disabled={selectedBar >= project.bars.length - 1}>Duplicate →</button>
               <button type="button" className="music-playlist-action" onClick={duplicateSelectedBars} disabled={!selectedBars.length}>Duplicate group →</button>
-              <button type="button" className="music-playlist-action" onClick={() => setSelectedBars(Array.from({ length: MUSIC_BARS }, (_, i) => i))}>Select all</button>
+              <button type="button" className="music-playlist-action" onClick={() => setSelectedBars(Array.from({ length: project.bars.length }, (_, i) => i))}>Select all</button>
               <button type="button" className="music-playlist-action" onClick={clearSelectedClips} disabled={selectedBars.length === 0}>Clear selected</button>
               <button type="button" className="music-playlist-action" onClick={() => updateSelectedClipsMute(true)} disabled={selectedBars.length === 0}>Mute selected</button>
               <button type="button" className="music-playlist-action" onClick={() => updateSelectedClipsMute(false)} disabled={selectedBars.length === 0}>Unmute selected</button>
@@ -3915,7 +4058,7 @@ export default function MusicStudio() {
                     if (event.shiftKey) {
                       setSelectedBars((current) =>
                         selectRange(
-                          Array.from({ length: MUSIC_BARS }, (_, barIndex) => barIndex),
+                          Array.from({ length: project.bars.length }, (_, barIndex) => barIndex),
                           selectionAnchorRef.current,
                           index,
                           current,
@@ -4079,7 +4222,7 @@ export default function MusicStudio() {
         <section className="music-control-panel music-automation-panel">
           <div className="music-playlist-header">
             <div><span className="music-eyebrow">TIMELINE CONTROL</span><h2>Automation</h2></div>
-            <span className="music-playlist-count">8 BARS</span>
+            <span className="music-playlist-count">{project.bars.length} BARS</span>
           </div>
           <div className="music-automation-toolbar">
             <label className="music-control-field">
@@ -4118,6 +4261,7 @@ export default function MusicStudio() {
             >Clear lane</button>
           </div>
           <MusicAutomationEditor
+            barCount={project.bars.length}
             points={project.automation.find((lane) => lane.target === selectedAutomationTarget)?.points ?? []}
             min={AUTOMATION_TARGETS.find((item) => item.value === selectedAutomationTarget)?.min ?? 0}
             max={AUTOMATION_TARGETS.find((item) => item.value === selectedAutomationTarget)?.max ?? 1}
@@ -4408,7 +4552,7 @@ export default function MusicStudio() {
             <h2>Untitled beat</h2>
             <p>Each Playlist bar has its own drum and melody clip. Select a bar to edit it.</p>
             <div className="music-stats">
-              <div><small>LENGTH</small><strong>8 BARS</strong></div>
+              <div><small>LENGTH</small><strong>{project.bars.length} BARS</strong></div>
               <div><small>METER</small><strong>4 / 4</strong></div>
             </div>
           </section>
@@ -4463,7 +4607,7 @@ export default function MusicStudio() {
 
       <footer className="music-statusbar">
         <span className="music-engine-state"><i className={playing ? "is-running" : ""} />{playing ? "Audio engine running" : "Audio engine ready"}</span>
-        <span>{bpm} BPM <b>·</b> 4/4 <b>·</b> 8 bars <b>·</b> 16 steps <b>·</b> {notes.length} notes</span>
+        <span>{bpm} BPM <b>·</b> 4/4 <b>·</b> {project.bars.length} bars <b>·</b> 16 steps <b>·</b> {notes.length} notes</span>
         {audioError && <span className="music-error" role="alert">{audioError}</span>}
       </footer>
     </main>

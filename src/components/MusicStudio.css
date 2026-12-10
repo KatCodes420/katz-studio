@@ -1342,6 +1342,15 @@
   color: #8996b3;
   font-size: 10px;
 }
+.music-automation-scroll {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+.music-automation-track {
+  width: 100%;
+}
 .music-automation-stage {
   position: relative;
   height: 170px;

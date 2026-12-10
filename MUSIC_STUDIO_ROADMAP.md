@@ -36,8 +36,8 @@ Updated: 10 December 2026
 - [x] Resize and trim clips
 - [x] Select and duplicate multiple clips
 - [x] Loop start and end markers
-- [ ] Add and remove bars
-- [x] Eight-bar automation lanes
+- [x] Add and remove bars
+- [x] Automation lanes across the arrangement
 
 ## Phase 3 — Instruments
 - [x] ADSR envelope controls
