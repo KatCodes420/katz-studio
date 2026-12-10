@@ -182,8 +182,10 @@ export function parseMusicDrumSampleSettings(
 }
 
 export type MusicWaveform = "sine" | "triangle" | "square" | "sawtooth";
+export type MusicVoiceMode = "classic" | "fm" | "pluck" | "organ" | "supersaw";
 
 export type MusicInstrumentSettings = {
+  voice: MusicVoiceMode;
   waveform: MusicWaveform;
   filterCutoff: number;
   resonance: number;
@@ -221,6 +223,7 @@ export type MusicEffects = {
 
 function createDefaultInstrumentSettings(): MusicInstrumentSettings {
   return {
+    voice: "classic",
     waveform: "triangle",
     filterCutoff: 5200,
     resonance: 0.8,
@@ -259,6 +262,7 @@ function parseInstrumentSettings(value: unknown): MusicInstrumentSettings {
   const fallback = createDefaultInstrumentSettings();
   const raw = isRecord(value) ? value : {};
   const waveforms: MusicWaveform[] = ["sine", "triangle", "square", "sawtooth"];
+  const voices: MusicVoiceMode[] = ["classic", "fm", "pluck", "organ", "supersaw"];
   const number = (key: string, min: number, max: number, defaultValue: number) => {
     const candidate = raw[key];
     return typeof candidate === "number" && Number.isFinite(candidate)
@@ -266,6 +270,8 @@ function parseInstrumentSettings(value: unknown): MusicInstrumentSettings {
   };
 
   return {
+    voice: voices.includes(raw.voice as MusicVoiceMode)
+      ? raw.voice as MusicVoiceMode : fallback.voice,
     waveform: waveforms.includes(raw.waveform as MusicWaveform)
       ? raw.waveform as MusicWaveform : fallback.waveform,
     filterCutoff: number("filterCutoff", 100, 12000, fallback.filterCutoff),
@@ -371,6 +377,64 @@ export const MUSIC_BUILT_IN_PRESETS: MusicInstrumentPreset[] = [
       release: 0.12,
       layerWaveform: "sine",
       layerMix: 0.18,
+    },
+  },
+  {
+    name: "FM Bell",
+    settings: {
+      ...createDefaultInstrumentSettings(),
+      voice: "fm",
+      waveform: "sine",
+      filterCutoff: 11000,
+      attack: 0.002,
+      decay: 0.7,
+      sustain: 0.025,
+      release: 0.8,
+      layerWaveform: "off",
+    },
+  },
+  {
+    name: "Mallet Pluck",
+    settings: {
+      ...createDefaultInstrumentSettings(),
+      voice: "pluck",
+      waveform: "triangle",
+      filterCutoff: 7600,
+      attack: 0.001,
+      decay: 0.18,
+      sustain: 0.04,
+      release: 0.18,
+      layerWaveform: "sine",
+      layerMix: 0.12,
+    },
+  },
+  {
+    name: "Drawbar Organ",
+    settings: {
+      ...createDefaultInstrumentSettings(),
+      voice: "organ",
+      waveform: "sine",
+      filterCutoff: 10000,
+      attack: 0.008,
+      decay: 0.08,
+      sustain: 0.94,
+      release: 0.08,
+      layerWaveform: "off",
+    },
+  },
+  {
+    name: "Supersaw Lead",
+    settings: {
+      ...createDefaultInstrumentSettings(),
+      voice: "supersaw",
+      waveform: "sawtooth",
+      filterCutoff: 6200,
+      resonance: 0.7,
+      attack: 0.015,
+      decay: 0.2,
+      sustain: 0.78,
+      release: 0.25,
+      layerWaveform: "off",
     },
   },
 ];
