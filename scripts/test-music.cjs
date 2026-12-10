@@ -24,6 +24,23 @@ const synthModule = { exports: {} };
 new Function("module", "exports", synthCompiled)(synthModule, synthModule.exports);
 const { createMusicVoicePlan } = synthModule.exports;
 
+const performanceSource = fs.readFileSync("src/music/performance.ts", "utf8");
+const performanceCompiled = ts.transpileModule(performanceSource, {
+  compilerOptions: {
+    module: ts.ModuleKind.CommonJS,
+    target: ts.ScriptTarget.ES2022
+  }
+}).outputText;
+const performanceModule = { exports: {} };
+new Function("module", "exports", performanceCompiled)(
+  performanceModule,
+  performanceModule.exports
+);
+const {
+  summarizeMusicSchedulerSamples,
+  getMusicAudioLatencyMetrics,
+} = performanceModule.exports;
+
 const {
   MUSIC_STEPS,
   MUSIC_BARS,
@@ -1033,6 +1050,79 @@ test("Piano Roll note-group placement does not mutate existing notes", () => {
   assert.deepEqual(existing, existingBefore);
   assert.deepEqual(source, sourceBefore);
   assert.equal(result.notes.length, 2);
+});
+
+test("Audio scheduler diagnostics calculate average load, maximum duration and overruns", () => {
+  assert.deepEqual(
+    summarizeMusicSchedulerSamples([1, 2, 4, 30]),
+    {
+      averagePassMs: 9.25,
+      maxPassMs: 30,
+      loadPercent: 37,
+      overrunCount: 1,
+      passCount: 4,
+    },
+  );
+});
+
+test("Audio scheduler diagnostics ignore invalid samples and handle empty windows", () => {
+  assert.deepEqual(
+    summarizeMusicSchedulerSamples([10, -1, Number.NaN, Number.POSITIVE_INFINITY, 30], 0),
+    {
+      averagePassMs: 20,
+      maxPassMs: 30,
+      loadPercent: 80,
+      overrunCount: 1,
+      passCount: 2,
+    },
+  );
+  assert.deepEqual(
+    summarizeMusicSchedulerSamples([]),
+    {
+      averagePassMs: 0,
+      maxPassMs: 0,
+      loadPercent: 0,
+      overrunCount: 0,
+      passCount: 0,
+    },
+  );
+});
+
+test("AudioContext latency diagnostics convert seconds and tolerate unsupported values", () => {
+  assert.deepEqual(
+    getMusicAudioLatencyMetrics({
+      sampleRate: 48000,
+      baseLatency: 0.012,
+      outputLatency: 0.034,
+    }),
+    {
+      sampleRateHz: 48000,
+      baseLatencyMs: 12,
+      outputLatencyMs: 34,
+    },
+  );
+
+  assert.deepEqual(
+    getMusicAudioLatencyMetrics({
+      sampleRate: -1,
+      baseLatency: Number.NaN,
+      outputLatency: -0.01,
+    }),
+    {
+      sampleRateHz: null,
+      baseLatencyMs: null,
+      outputLatencyMs: null,
+    },
+  );
+
+  assert.deepEqual(
+    getMusicAudioLatencyMetrics({ sampleRate: 44100 }),
+    {
+      sampleRateHz: 44100,
+      baseLatencyMs: null,
+      outputLatencyMs: null,
+    },
+  );
 });
 
 console.log(`\n${passed} music tests passed; ${failures.length} failed.`);
