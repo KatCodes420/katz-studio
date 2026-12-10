@@ -13,6 +13,17 @@ const compiled = ts.transpileModule(source, {
 const moduleInstance = { exports: {} };
 new Function("module", "exports", compiled)(moduleInstance, moduleInstance.exports);
 
+const synthSource = fs.readFileSync("src/music/synth.ts", "utf8");
+const synthCompiled = ts.transpileModule(synthSource, {
+  compilerOptions: {
+    module: ts.ModuleKind.CommonJS,
+    target: ts.ScriptTarget.ES2022
+  }
+}).outputText;
+const synthModule = { exports: {} };
+new Function("module", "exports", synthCompiled)(synthModule, synthModule.exports);
+const { createMusicVoicePlan } = synthModule.exports;
+
 const {
   MUSIC_STEPS,
   MUSIC_BARS,
@@ -22,6 +33,7 @@ const {
   createDefaultMusicArrangement,
   createDefaultMusicMixer,
   createDefaultMusicInstrument,
+  MUSIC_BUILT_IN_PRESETS,
   createDefaultMusicEffects,
   parseMusicDrumSamples,
   parseMusicDrumSampleSettings,
@@ -340,6 +352,7 @@ test("Invalid Mixer settings safely use channel defaults", () => {
 
 test("Instrument defaults use triangle waveform and expected filter settings", () => {
   assert.deepEqual(createDefaultMusicInstrument(), {
+    voice: "classic",
     waveform: "triangle", filterCutoff: 5200, resonance: 0.8,
     attack: 0.01, decay: 0.22, sustain: 0.68, release: 0.3,
     layerWaveform: "off", layerMix: 0.25, layerDetune: 0,
@@ -351,12 +364,97 @@ test("Instrument settings validate waveform and clamp filter controls", () => {
   assert.deepEqual(parseMusicInstrument({
     waveform: "square", filterCutoff: 15000, resonance: 20
   }), {
+    voice: "classic",
     waveform: "square", filterCutoff: 12000, resonance: 12,
     attack: 0.01, decay: 0.22, sustain: 0.68, release: 0.3,
     layerWaveform: "off", layerMix: 0.25, layerDetune: 0,
     presets: []
   });
   assert.deepEqual(parseMusicInstrument({ waveform: "invalid" }), createDefaultMusicInstrument());
+});
+
+test("Instrument voice modes validate and preserve backward compatibility", () => {
+  assert.equal(parseMusicInstrument({}).voice, "classic");
+  assert.equal(parseMusicInstrument({ voice: "unknown" }).voice, "classic");
+
+  for (const voice of ["classic", "fm", "pluck", "organ", "supersaw"]) {
+    assert.equal(parseMusicInstrument({ voice }).voice, voice);
+  }
+
+  const saved = parseMusicInstrument({
+    voice: "fm",
+    presets: [{ name: "Saved Organ", settings: { voice: "organ" } }],
+  });
+  assert.equal(saved.voice, "fm");
+  assert.equal(saved.presets[0].settings.voice, "organ");
+});
+
+test("Built-in presets include dedicated FM, pluck, organ and supersaw voices", () => {
+  const voices = new Map(
+    MUSIC_BUILT_IN_PRESETS.map((preset) => [preset.name, preset.settings.voice])
+  );
+  assert.equal(voices.get("FM Bell"), "fm");
+  assert.equal(voices.get("Mallet Pluck"), "pluck");
+  assert.equal(voices.get("Drawbar Organ"), "organ");
+  assert.equal(voices.get("Supersaw Lead"), "supersaw");
+});
+
+test("Classic synth voice preserves the selected waveform and optional layer", () => {
+  const plan = createMusicVoicePlan({
+    ...createDefaultMusicInstrument(),
+    voice: "classic",
+    waveform: "square",
+    layerWaveform: "sine",
+    layerMix: 0.3,
+    layerDetune: 7,
+  });
+  assert.equal(plan.envelope, "adsr");
+  assert.equal(plan.fm, null);
+  assert.deepEqual(plan.oscillators, [
+    { waveform: "square", frequencyRatio: 1, detuneCents: 0, gain: 1 },
+    { waveform: "sine", frequencyRatio: 1, detuneCents: 7, gain: 0.3 },
+  ]);
+});
+
+test("FM voice uses a sine carrier and a harmonic-ratio modulator", () => {
+  const plan = createMusicVoicePlan({
+    ...createDefaultMusicInstrument(),
+    voice: "fm",
+  });
+  assert.equal(plan.oscillators.length, 1);
+  assert.equal(plan.oscillators[0].waveform, "sine");
+  assert.deepEqual(plan.fm, { frequencyRatio: 2, modulationIndex: 1.4 });
+  assert.equal(plan.envelope, "adsr");
+});
+
+test("Pluck voice combines harmonics and uses a percussive envelope", () => {
+  const plan = createMusicVoicePlan({
+    ...createDefaultMusicInstrument(),
+    voice: "pluck",
+  });
+  assert.deepEqual(plan.oscillators.map((item) => item.frequencyRatio), [1, 2]);
+  assert.equal(plan.envelope, "pluck");
+  assert.equal(plan.pluckDecaySeconds, 0.34);
+});
+
+test("Organ voice creates four additive harmonics", () => {
+  const plan = createMusicVoicePlan({
+    ...createDefaultMusicInstrument(),
+    voice: "organ",
+  });
+  assert.deepEqual(plan.oscillators.map((item) => item.frequencyRatio), [1, 2, 3, 4]);
+  assert.ok(Math.abs(plan.oscillators.reduce((sum, item) => sum + item.gain, 0) - 1) < 0.0001);
+  assert.equal(plan.fm, null);
+});
+
+test("Supersaw voice creates five detuned saw oscillators with normalized mix", () => {
+  const plan = createMusicVoicePlan({
+    ...createDefaultMusicInstrument(),
+    voice: "supersaw",
+  });
+  assert.deepEqual(plan.oscillators.map((item) => item.detuneCents), [-16, -8, 0, 8, 16]);
+  assert.ok(plan.oscillators.every((item) => item.waveform === "sawtooth"));
+  assert.ok(Math.abs(plan.oscillators.reduce((sum, item) => sum + item.gain, 0) - 1) < 0.0001);
 });
 
 test("Effects settings clamp delay and reverb controls", () => {

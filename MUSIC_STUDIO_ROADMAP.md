@@ -41,7 +41,7 @@ Updated: 10 December 2026
 
 ## Phase 3 — Instruments
 - [x] ADSR envelope controls
-- [ ] Additional synthesizer voices
+- [x] Additional synthesizer voices
 - [x] Layered oscillators
 - [x] Instrument presets
 - [x] Built-in and custom preset browser
@@ -155,7 +155,5 @@ The cryptographic implementation has not received an independent external securi
 
 ### Updated next priorities
 
-1. Arrangement controls for adding and removing bars.
-2. Additional synthesizer voices.
-3. CPU and audio-latency monitoring plus audio-engine performance improvements.
-4. VST3 plugin editor windows, scanning/management and parameter automation.
+1. CPU and audio-latency monitoring plus audio-engine performance improvements.
+2. VST3 plugin editor windows, scanning/management and parameter automation.

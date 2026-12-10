@@ -51,6 +51,7 @@ import {
   type MusicTrack as Track,
 } from "../music/model";
 import { recordMusicAutomationValue } from "../music/automationRecording";
+import { createMusicVoicePlan } from "../music/synth";
 import {
   parseMusicStudioPreferences,
   type MusicStudioPreferences,
@@ -737,33 +738,76 @@ function playMelodyNote(
   output: AudioNode,
   instrument: Project["instrument"],
 ) {
-  const oscillator = context.createOscillator();
-  const oscillators: OscillatorNode[] = [oscillator];
+  const voicePlan = createMusicVoicePlan(instrument);
+  const oscillators: OscillatorNode[] = [];
+  let fmCarrier: OscillatorNode | null = null;
   const filter = context.createBiquadFilter();
   const gain = context.createGain();
   const duration = Math.max(0.06, noteDuration);
   const frequency = getMusicNoteFrequency(note.pitch);
   const amplitude = Math.max(0.0001, (note.velocity / 127) * 0.22);
 
-  oscillator.type = instrument.waveform;
-  oscillator.frequency.setValueAtTime(frequency, time);
+  for (const voiceOscillator of voicePlan.oscillators) {
+    const oscillator = context.createOscillator();
+    const voiceGain = context.createGain();
 
-  if (instrument.layerWaveform !== "off" && instrument.layerMix > 0) {
-    const layer = context.createOscillator();
-    const layerGain = context.createGain();
-    layer.type = instrument.layerWaveform;
-    layer.frequency.setValueAtTime(
-      frequency * Math.pow(2, instrument.layerDetune / 1200),
+    oscillator.type = voiceOscillator.waveform;
+    oscillator.frequency.setValueAtTime(
+      frequency * voiceOscillator.frequencyRatio,
       time,
     );
-    layerGain.gain.setValueAtTime(instrument.layerMix, time);
-    layer.connect(layerGain);
-    layerGain.connect(filter);
-    oscillators.push(layer);
+    oscillator.detune.setValueAtTime(voiceOscillator.detuneCents, time);
+    voiceGain.gain.setValueAtTime(voiceOscillator.gain, time);
+
+    oscillator.connect(voiceGain);
+    voiceGain.connect(filter);
+    if (fmCarrier === null) {
+      fmCarrier = oscillator;
+    }
+    oscillators.push(oscillator);
+  }
+
+  if (voicePlan.fm !== null && fmCarrier !== null) {
+    const modulator = context.createOscillator();
+    const modulationGain = context.createGain();
+
+    modulator.type = "sine";
+    modulator.frequency.setValueAtTime(
+      frequency * voicePlan.fm.frequencyRatio,
+      time,
+    );
+    modulationGain.gain.setValueAtTime(
+      frequency * voicePlan.fm.modulationIndex,
+      time,
+    );
+    modulator.connect(modulationGain);
+    modulationGain.connect(fmCarrier.frequency);
+    oscillators.push(modulator);
   }
 
   filter.type = "lowpass";
-  filter.frequency.setValueAtTime(instrument.filterCutoff, time);
+  if (voicePlan.envelope === "pluck") {
+    const pluckDecayTime = Math.min(
+      voicePlan.pluckDecaySeconds,
+      Math.max(0.01, duration * 0.8),
+    );
+    const filterStart = Math.min(
+      12000,
+      Math.max(instrument.filterCutoff, frequency * 4),
+    );
+    const filterEnd = Math.max(
+      100,
+      Math.min(instrument.filterCutoff, frequency * 1.5),
+    );
+
+    filter.frequency.setValueAtTime(filterStart, time);
+    filter.frequency.exponentialRampToValueAtTime(
+      filterEnd,
+      time + pluckDecayTime,
+    );
+  } else {
+    filter.frequency.setValueAtTime(instrument.filterCutoff, time);
+  }
   filter.Q.setValueAtTime(instrument.resonance, time);
 
   const attackTime = Math.min(instrument.attack, duration * 0.35);
@@ -773,14 +817,31 @@ function playMelodyNote(
 
   gain.gain.setValueAtTime(0.0001, time);
   gain.gain.linearRampToValueAtTime(amplitude, time + attackTime);
-  gain.gain.linearRampToValueAtTime(
-    sustainLevel,
-    time + attackTime + decayTime,
-  );
-  gain.gain.setValueAtTime(sustainLevel, time + duration);
-  gain.gain.exponentialRampToValueAtTime(0.0001, releaseEnd);
 
-  oscillator.connect(filter);
+  if (voicePlan.envelope === "pluck") {
+    const pluckDecayTime = Math.min(
+      voicePlan.pluckDecaySeconds,
+      Math.max(0.01, duration * 0.8),
+    );
+    const pluckSustainLevel = Math.max(
+      0.0001,
+      amplitude * Math.min(instrument.sustain, 0.08),
+    );
+
+    gain.gain.exponentialRampToValueAtTime(
+      pluckSustainLevel,
+      time + Math.max(attackTime + 0.001, pluckDecayTime),
+    );
+    gain.gain.setValueAtTime(pluckSustainLevel, time + duration);
+  } else {
+    gain.gain.linearRampToValueAtTime(
+      sustainLevel,
+      time + attackTime + decayTime,
+    );
+    gain.gain.setValueAtTime(sustainLevel, time + duration);
+  }
+
+  gain.gain.exponentialRampToValueAtTime(0.0001, releaseEnd);
   filter.connect(gain);
   gain.connect(output);
 
@@ -789,7 +850,6 @@ function playMelodyNote(
     source.stop(releaseEnd + 0.04);
   });
 }
-
 
 type MusicRenderOptions = {
   sampleRate?: number;
@@ -4329,7 +4389,24 @@ export default function MusicStudio() {
 
           <div className="music-control-grid">
             <label className="music-control-field">
-              <span>WAVEFORM</span>
+              <span>VOICE MODE</span>
+              <select
+                value={instrument.voice}
+                onChange={(event) =>
+                  updateInstrument({
+                    voice: event.currentTarget.value as Project["instrument"]["voice"],
+                  })
+                }
+              >
+                <option value="classic">Classic</option>
+                <option value="fm">FM Synth</option>
+                <option value="pluck">Pluck</option>
+                <option value="organ">Organ</option>
+                <option value="supersaw">Supersaw</option>
+              </select>
+            </label>
+            <label className="music-control-field">
+              <span>BASE WAVEFORM</span>
               <select value={instrument.waveform}
                 onChange={(event) => updateInstrument({ waveform: event.currentTarget.value as Project["instrument"]["waveform"] })}>
                 <option value="sine">Sine</option>
