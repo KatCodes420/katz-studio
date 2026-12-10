@@ -17,8 +17,50 @@ class KatzVst3Processor extends AudioWorkletProcessor {
     this.startupFrames = 1024;
     this.captureBlockStartFrame = 0;
     this.pendingMidiEvents = [];
+    this.pendingTransportEvents = [];
+    this.activeTransport = {
+      frame: 0,
+      step: 0,
+      tempo: 120,
+      timeSigNumerator: 4,
+      timeSigDenominator: 4,
+      playing: false,
+    };
 
     this.port.onmessage = ({ data }) => {
+      if (data?.type === "transport") {
+        const validDenominators = [1, 2, 4, 8, 16, 32, 64];
+        if (
+          !Number.isFinite(data.time) || data.time < 0 ||
+          !Number.isSafeInteger(Math.round(data.time * sampleRate)) ||
+          !Number.isSafeInteger(data.step) || data.step < 0 ||
+          !Number.isFinite(data.tempo) || data.tempo < 1 || data.tempo > 1000 ||
+          !Number.isInteger(data.timeSigNumerator) ||
+          data.timeSigNumerator < 1 || data.timeSigNumerator > 64 ||
+          !validDenominators.includes(data.timeSigDenominator) ||
+          typeof data.playing !== "boolean"
+        ) return;
+
+        const event = {
+          frame: Math.round(data.time * sampleRate),
+          step: data.step,
+          tempo: data.tempo,
+          timeSigNumerator: data.timeSigNumerator,
+          timeSigDenominator: data.timeSigDenominator,
+          playing: data.playing,
+        };
+
+        // Stop cancels any future transport updates already scheduled ahead.
+        if (!event.playing) this.pendingTransportEvents.length = 0;
+
+        this.pendingTransportEvents.push(event);
+        this.pendingTransportEvents.sort((a, b) => a.frame - b.frame);
+        if (this.pendingTransportEvents.length > 256) {
+          this.pendingTransportEvents.length = 256;
+        }
+        return;
+      }
+
       if (data?.type === "midi") {
         if (
           !["noteOn", "noteOff"].includes(data.eventType) ||
@@ -56,6 +98,37 @@ class KatzVst3Processor extends AudioWorkletProcessor {
         data.id,
         { left, right },
       );
+    };
+  }
+
+  transportAtFrame(frame) {
+    while (
+      this.pendingTransportEvents.length > 0 &&
+      this.pendingTransportEvents[0].frame <= frame
+    ) {
+      this.activeTransport = this.pendingTransportEvents.shift();
+    }
+
+    const active = this.activeTransport;
+    const elapsedFrames = active.playing
+      ? Math.max(0, frame - active.frame)
+      : 0;
+    const projectTimeMusic = active.step / 4 +
+      (elapsedFrames / sampleRate) * (active.tempo / 60);
+    const quarterNotesPerBar =
+      active.timeSigNumerator * 4 / active.timeSigDenominator;
+    const barPositionMusic =
+      Math.floor((projectTimeMusic + 1e-9) / quarterNotesPerBar) *
+      quarterNotesPerBar;
+
+    return {
+      playing: active.playing,
+      projectTimeSamples: frame,
+      projectTimeMusic,
+      barPositionMusic,
+      tempo: active.tempo,
+      timeSigNumerator: active.timeSigNumerator,
+      timeSigDenominator: active.timeSigDenominator,
     };
   }
 
@@ -183,6 +256,7 @@ class KatzVst3Processor extends AudioWorkletProcessor {
         left: left.buffer,
         right: right.buffer,
         events: dueEvents,
+        transport: this.transportAtFrame(this.captureBlockStartFrame),
       }, [left.buffer, right.buffer]);
     }
 

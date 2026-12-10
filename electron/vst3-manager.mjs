@@ -363,7 +363,9 @@ async function requireActive() {
   return activeHost;
 }
 
-export async function processVst3AudioBlock(leftValue, rightValue, eventsValue = []) {
+export async function processVst3AudioBlock(
+  leftValue, rightValue, transportValue, eventsValue = []
+) {
   const entry = await requireActive();
 
   const toBuffer = value => {
@@ -402,6 +404,27 @@ export async function processVst3AudioBlock(leftValue, rightValue, eventsValue =
     throw new Error("Invalid VST3 MIDI event list.");
   }
 
+  const transport = transportValue;
+  const validDenominators = [1, 2, 4, 8, 16, 32, 64];
+  if (
+    !transport ||
+    typeof transport.playing !== "boolean" ||
+    !Number.isSafeInteger(transport.projectTimeSamples) ||
+    transport.projectTimeSamples < 0 ||
+    !Number.isFinite(transport.projectTimeMusic) ||
+    transport.projectTimeMusic < 0 ||
+    !Number.isFinite(transport.barPositionMusic) ||
+    transport.barPositionMusic < 0 ||
+    transport.barPositionMusic > transport.projectTimeMusic + 1e-6 ||
+    !Number.isFinite(transport.tempo) ||
+    transport.tempo < 1 || transport.tempo > 1000 ||
+    !Number.isInteger(transport.timeSigNumerator) ||
+    transport.timeSigNumerator < 1 || transport.timeSigNumerator > 64 ||
+    !validDenominators.includes(transport.timeSigDenominator)
+  ) {
+    throw new Error("Invalid VST3 transport context.");
+  }
+
   const eventBytes = Buffer.alloc(eventsValue.length * 12);
   eventsValue.forEach((event, index) => {
     if (
@@ -429,14 +452,33 @@ export async function processVst3AudioBlock(leftValue, rightValue, eventsValue =
     eventBytes.writeFloatLE(event.velocity, offset + 8);
   });
 
+  // KZV3 / version 1 / 60-byte fixed header.
+  // Flags: playing=1, musical position=2, bar position=4, tempo=8,
+  // time signature=16. The project sample clock is always valid.
+  const header = Buffer.alloc(60);
+  const transportFlags = (transport.playing ? 1 : 0) | 2 | 4 | 8 | 16;
+  header.writeUInt32LE(0x33565a4b, 0);
+  header.writeUInt32LE(1, 4);
+  header.writeUInt32LE(frames, 8);
+  header.writeUInt32LE(eventsValue.length, 12);
+  header.writeUInt32LE(transportFlags, 16);
+  header.writeBigUInt64LE(BigInt(transport.projectTimeSamples), 20);
+  header.writeDoubleLE(transport.projectTimeMusic, 28);
+  header.writeDoubleLE(transport.barPositionMusic, 36);
+  header.writeDoubleLE(transport.tempo, 44);
+  header.writeUInt32LE(transport.timeSigNumerator, 52);
+  header.writeUInt32LE(transport.timeSigDenominator, 56);
+
   const packet = Buffer.allocUnsafe(
-    8 + eventBytes.byteLength + left.byteLength + right.byteLength
+    header.byteLength + eventBytes.byteLength + left.byteLength + right.byteLength
   );
-  packet.writeUInt32LE(frames, 0);
-  packet.writeUInt32LE(eventsValue.length, 4);
-  eventBytes.copy(packet, 8);
-  left.copy(packet, 8 + eventBytes.byteLength);
-  right.copy(packet, 8 + eventBytes.byteLength + left.byteLength);
+  header.copy(packet, 0);
+  eventBytes.copy(packet, header.byteLength);
+  left.copy(packet, header.byteLength + eventBytes.byteLength);
+  right.copy(
+    packet,
+    header.byteLength + eventBytes.byteLength + left.byteLength
+  );
 
   return new Promise((resolve, reject) => {
     entry.audioQueue.push({ packet, frames, resolve, reject });
