@@ -1,6 +1,9 @@
 # KatZ Studio — Music Studio Roadmap
 
-Updated: December 2026
+> **Master product roadmap:** [ROADMAP.md](./ROADMAP.md)
+
+
+Updated: 10 December 2026
 
 ## Current foundation — implemented
 - [x] 16-step drum sequencer
@@ -30,9 +33,9 @@ Updated: December 2026
 
 ## Phase 2 — Arrangement
 - [x] Drag and swap clips between bars
-- [ ] Resize and trim clips
-- [ ] Select and duplicate multiple clips
-- [ ] Loop start and end markers
+- [x] Resize and trim clips
+- [x] Select and duplicate multiple clips
+- [x] Loop start and end markers
 - [ ] Add and remove bars
 - [x] Eight-bar automation lanes
 
@@ -42,7 +45,7 @@ Updated: December 2026
 - [x] Layered oscillators
 - [x] Instrument presets
 - [x] Built-in and custom preset browser
-- [ ] Drum sample browser and slicing
+- [x] Drum sample browser and slicing
 
 ## Phase 4 — Mixer and effects
 - [ ] Real-time channel level meters
@@ -65,19 +68,56 @@ Updated: December 2026
 - [ ] Plugin scanning and management
 - [ ] Save and restore plugin state
 - [ ] Parameter automation
-- [ ] Package native host with desktop builds
+- [x] Package native host with desktop builds
 
 ## Phase 6 — Professional workflow
 - [x] Autosave and crash recovery
 - [x] Project templates
+- [x] Native encrypted desktop project vault using ML-KEM-1024, HKDF-SHA-512 and AES-256-GCM
+- [x] Scrypt-based passphrase protection for the wrapped private key
+- [x] Encrypted project autosaves and independent recovery snapshots
+- [x] Encrypted project export and portable encrypted vault backup/restore
+- [x] Vault locks on desktop application restart and requires passphrase unlock
 - [ ] Export individual stems
 - [ ] Export sample rate and bit-depth options
 - [ ] CPU and audio latency monitoring
 - [ ] Audio engine performance improvements
 
-## Next priorities
-1. Drum sample browser and slicing.
-2. Arrangement clip trimming, resizing and multi-clip selection.
-3. Piano Roll note copy/paste and keyboard shortcuts.
-4. Export individual stems and format settings.
-5. Real-time VST3 audio processing and plugin state restore.
+### Completed milestone — Music Studio 0.5.0 encrypted desktop vault
+
+- [x] Native desktop vault integrated into the Music Studio workflow.
+- [x] ML-KEM-1024 key encapsulation with HKDF-SHA-512 key derivation and AES-256-GCM authenticated encryption.
+- [x] Scrypt-based passphrase protection for the wrapped private key.
+- [x] Encrypted project autosaves and independent encrypted recovery snapshots.
+- [x] Encrypted project export and portable encrypted vault backup/restore.
+- [x] Vault locks on application restart and requires the passphrase to unlock.
+- [x] Electron desktop mode fails closed when the native vault bridge is unavailable instead of silently falling back to plaintext autosaves.
+- [x] Browser mode remains available with local unencrypted project storage and an availability warning.
+
+The cryptographic implementation has not received an independent external security audit. Users should maintain separate backups of important projects.
+
+### Next milestone — Piano Roll clipboard and keyboard workflow
+
+Scope and acceptance criteria:
+
+- [ ] Copy selected MIDI notes to a dedicated note clipboard.
+- [ ] Paste notes while preserving relative timing, pitch offsets, duration and velocity.
+- [ ] Duplicate one note or a multi-note selection without modifying the source notes.
+- [ ] Assign fresh note IDs to every pasted or duplicated note.
+- [ ] Integrate context-sensitive Piano Roll shortcuts with the shared shortcut registry.
+- [ ] Keep shortcuts from firing while the user is entering text in an input or editing a text field.
+- [ ] Make each paste or duplicate operation one coherent undoable action.
+- [ ] Support undo and redo without losing note timing, pitch, duration or velocity.
+- [ ] Add automated tests for single-note and multi-note operations, clipboard isolation, fresh IDs, placement, undo and redo.
+
+### Updated next priorities
+
+1. Piano Roll note copy, paste and duplicate, with reliable multi-note behavior.
+2. Contextual Piano Roll keyboard shortcuts integrated with the shared shortcut registry.
+3. Real-time channel level meters driven by actual audio signal levels.
+4. Automation recording and editing workflow.
+5. Individual stem export and sample-rate/bit-depth settings.
+6. Arrangement controls for adding and removing bars.
+7. CPU and audio-latency monitoring plus audio-engine performance improvements.
+8. Real-time VST3 audio processing, mixer routing, plugin state restoration and parameter automation.
+9. Additional synthesizer voices, plugin editor windows and expanded plugin management.

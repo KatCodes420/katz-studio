@@ -682,6 +682,65 @@ export function toggleMusicNote(notes: MusicNote[], pitch: number, start: number
     .sort((a, b) => a.start - b.start || a.pitch - b.pitch);
 }
 
+export type MusicNotePlacement = {
+  notes: MusicNote[];
+  created: Array<Pick<MusicNote, "pitch" | "start">>;
+  offset: number;
+};
+
+/**
+ * Places a copied note group at the first available position after its source
+ * range. Note identity remains the existing pitch/start pair; no project
+ * schema change is required.
+ */
+export function placeMusicNoteGroup(
+  existingNotes: MusicNote[],
+  sourceNotes: MusicNote[],
+): MusicNotePlacement | null {
+  if (!Array.isArray(existingNotes) || !Array.isArray(sourceNotes) ||
+      sourceNotes.length === 0 || sourceNotes.some((note) => !isMusicNote(note))) {
+    return null;
+  }
+
+  const sourceKeys = new Set(
+    sourceNotes.map((note) => `${note.pitch}:${note.start}`),
+  );
+  if (sourceKeys.size !== sourceNotes.length) return null;
+
+  const firstStart = Math.min(...sourceNotes.map((note) => note.start));
+  const lastEnd = Math.max(...sourceNotes.map((note) => note.start + note.length));
+  const span = lastEnd - firstStart;
+  if (span <= 0) return null;
+
+  for (let offset = span; offset <= MUSIC_STEPS - lastEnd; offset += 1) {
+    const copies = sourceNotes.map((note) => ({
+      ...note,
+      start: note.start + offset,
+    }));
+
+    const collision = copies.some((copy) =>
+      existingNotes.some((existing) =>
+        existing.pitch === copy.pitch &&
+        copy.start < existing.start + existing.length &&
+        copy.start + copy.length > existing.start
+      )
+    );
+    if (collision) continue;
+
+    const nextNotes = [...existingNotes, ...copies].sort(
+      (a, b) => a.start - b.start || a.pitch - b.pitch,
+    );
+
+    return {
+      notes: nextNotes,
+      created: copies.map(({ pitch, start }) => ({ pitch, start })),
+      offset,
+    };
+  }
+
+  return null;
+}
+
 export function moveMusicNote(
   notes: MusicNote[],
   pitch: number,

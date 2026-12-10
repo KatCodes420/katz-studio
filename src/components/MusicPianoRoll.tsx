@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { Copy, Minus, Plus, Trash2 } from "lucide-react";
 import {
   MUSIC_PITCH_MAX,
@@ -7,6 +7,13 @@ import {
   type MusicNote,
 } from "../music/model";
 import "./MusicPianoRoll.css";
+import {
+  isEditableTarget,
+  matchesShortcut,
+  SHORTCUT_REGISTRY,
+  STUDIO_COMMAND_EVENT,
+  type StudioCommandRequest,
+} from "../shortcuts/registry";
 
 type NotePatch = Partial<Pick<MusicNote, "length" | "velocity">>;
 type Props = {
@@ -80,12 +87,13 @@ const MusicPianoRoll = memo(function MusicPianoRoll({
     velocityDragRef.current = null;
     velocityCleanupRef.current?.();
   }, []);
-  const selectedNotes = notes.filter((note) =>
+  const selectedNotes = useMemo(() => notes.filter((note) =>
     selectedKeys.includes(noteKey(note.pitch, note.start))
-  );
+  ), [notes, selectedKeys]);
   const selectedNote = selectedNotes.length === 1 ? selectedNotes[0] : null;
 
   const selectOrCreate = (pitch: number, step: number) => {
+    pianoRootRef.current?.focus();
     const existing = notes.find((note) => note.pitch === pitch && note.start === step);
     if (existing) {
       setSelectedKeys([noteKey(pitch, step)]);
@@ -310,69 +318,88 @@ const MusicPianoRoll = memo(function MusicPianoRoll({
     setSelectedKeys([]);
   };
 
-  const copySelected = () => {
+  const copySelected = useCallback(() => {
     if (!selectedNotes.length) return;
     setNoteClipboard(selectedNotes.map((note) => ({ ...note })));
-  };
+  }, [selectedNotes]);
 
-  const pasteCopied = () => {
+  const pasteCopied = useCallback(() => {
     if (!noteClipboard.length) return;
     const copies = onPasteNotes(noteClipboard);
     if (copies?.length) {
       setSelectedKeys(copies.map(({ pitch, start }) => noteKey(pitch, start)));
       pianoRootRef.current?.focus();
     }
-  };
+  }, [noteClipboard, onPasteNotes]);
 
-  const duplicateSelected = () => {
+  const duplicateSelected = useCallback(() => {
     if (!selectedNotes.length) return;
     const copies = onDuplicateNotes(selectedNotes);
     if (copies?.length) {
       setSelectedKeys(copies.map(({ pitch, start }) => noteKey(pitch, start)));
+      pianoRootRef.current?.focus();
     }
-  };
+  }, [selectedNotes, onDuplicateNotes]);
 
-  const transposeSelected = (semitones: number) => {
+  const transposeSelected = useCallback((semitones: number) => {
     if (!selectedNotes.length) return;
     const moved = onTransposeNotes(selectedNotes, semitones);
     if (moved?.length) {
       setSelectedKeys(moved.map(({ pitch, start }) => noteKey(pitch, start)));
     }
-  };
+  }, [selectedNotes, onTransposeNotes]);
+
+
+  useEffect(() => {
+    const handleStudioCommand = (event: Event) => {
+      const request = (event as CustomEvent<StudioCommandRequest>).detail;
+      if (!request) return;
+
+      switch (request.id) {
+        case "music.piano.copy":
+          copySelected();
+          break;
+        case "music.piano.paste":
+          pasteCopied();
+          break;
+        case "music.piano.duplicate":
+          duplicateSelected();
+          break;
+      }
+    };
+
+    window.addEventListener(STUDIO_COMMAND_EVENT, handleStudioCommand);
+    return () => window.removeEventListener(STUDIO_COMMAND_EVENT, handleStudioCommand);
+  }, [copySelected, pasteCopied, duplicateSelected]);
 
   const handlePianoKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
-    const target = event.target;
-    if (
-      target instanceof HTMLElement &&
-      (target.isContentEditable ||
-        ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
-    ) return;
+    if (isEditableTarget(event.target)) return;
 
-    const key = event.key.toLowerCase();
-    const modifier = event.ctrlKey || event.metaKey;
+    const shortcut = SHORTCUT_REGISTRY.find((item) =>
+      item.scope === "music" &&
+      item.context === "piano-roll" &&
+      matchesShortcut(item, event)
+    );
 
-    if (modifier && !event.altKey && key === "c") {
+    if (shortcut) {
+      event.preventDefault();
       event.stopPropagation();
-      if (selectedNotes.length) {
-        event.preventDefault();
-        copySelected();
+
+      switch (shortcut.id) {
+        case "music.piano.copy":
+          copySelected();
+          break;
+        case "music.piano.paste":
+          pasteCopied();
+          break;
+        case "music.piano.duplicate":
+          duplicateSelected();
+          break;
       }
       return;
     }
 
-    if (modifier && !event.altKey && key === "v") {
-      event.preventDefault();
-      event.stopPropagation();
-      pasteCopied();
-      return;
-    }
-
-    if (modifier && !event.altKey && key === "d" && selectedNotes.length) {
-      event.preventDefault();
-      event.stopPropagation();
-      duplicateSelected();
-      return;
-    }
+    const key = event.key.toLowerCase();
 
     if ((key === "delete" || key === "backspace") && selectedNotes.length) {
       event.preventDefault();
@@ -485,6 +512,7 @@ const MusicPianoRoll = memo(function MusicPianoRoll({
                       onMouseDown={(event) => beginNoteDrag(event, note)}
                       draggable={false}
                       onClick={(event) => {
+                        pianoRootRef.current?.focus();
                         if (suppressClickRef.current) {
                           suppressClickRef.current = false;
                           return;

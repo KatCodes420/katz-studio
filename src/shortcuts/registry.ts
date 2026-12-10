@@ -8,6 +8,7 @@ export type ShortcutDefinition = {
   description: string;
   scope: ShortcutScope;
   category: string;
+  context?: string;
   keys: readonly string[];
   modifiers?: readonly ShortcutModifier[];
   keywords?: string;
@@ -363,6 +364,7 @@ export const SHORTCUT_REGISTRY: readonly ShortcutDefinition[] = [
     description: "Copy the selected arrangement clip",
     scope: "music",
     category: "Arrangement",
+    context: "arrangement",
     keys: ["c"],
     modifiers: ["mod"],
   },
@@ -372,8 +374,42 @@ export const SHORTCUT_REGISTRY: readonly ShortcutDefinition[] = [
     description: "Paste the copied arrangement clip",
     scope: "music",
     category: "Arrangement",
+    context: "arrangement",
     keys: ["v"],
     modifiers: ["mod"],
+  },
+  {
+    id: "music.piano.copy",
+    action: "Copy Piano Roll Notes",
+    description: "Copy selected MIDI notes from the Piano Roll",
+    scope: "music",
+    category: "Piano Roll",
+    context: "piano-roll",
+    keys: ["c"],
+    modifiers: ["mod"],
+    keywords: "midi notes clipboard piano melody",
+  },
+  {
+    id: "music.piano.paste",
+    action: "Paste Piano Roll Notes",
+    description: "Paste copied MIDI notes after the current note group",
+    scope: "music",
+    category: "Piano Roll",
+    context: "piano-roll",
+    keys: ["v"],
+    modifiers: ["mod"],
+    keywords: "midi notes clipboard piano melody",
+  },
+  {
+    id: "music.piano.duplicate",
+    action: "Duplicate Piano Roll Notes",
+    description: "Duplicate selected MIDI notes at the next available position",
+    scope: "music",
+    category: "Piano Roll",
+    context: "piano-roll",
+    keys: ["d"],
+    modifiers: ["mod"],
+    keywords: "midi notes repeat clone piano melody",
   },
   {
     id: "music.playback",
@@ -479,7 +515,7 @@ export function findShortcutConflicts(
     for (const key of shortcut.keys) {
       const normalized = normalizeKey(key);
       const chord = prefix ? `${prefix}+${normalized}` : normalized;
-      const groupKey = `${shortcut.scope}|${chord}`;
+      const groupKey = `${shortcut.scope}|${shortcut.context ?? "default"}|${chord}`;
       const existing = groups.get(groupKey);
 
       if (existing) {
