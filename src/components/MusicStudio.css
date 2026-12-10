@@ -294,6 +294,106 @@
   background: #1a2030;
   box-shadow: 0 8px 24px #080c1660;
 }
+.music-level-monitor {
+  margin: 2px 0 16px;
+  padding: 12px 0 15px;
+  border-bottom: 1px solid #303951;
+}
+.music-level-monitor-heading,
+.music-level-meter-heading,
+.music-level-meter-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.music-level-monitor-heading {
+  margin-bottom: 10px;
+  color: #aab5d0;
+  font-size: 9px;
+  font-weight: 850;
+  letter-spacing: .8px;
+}
+.music-level-monitor-heading span {
+  color: #7886a5;
+  font-size: 8px;
+}
+.music-level-meter-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 9px;
+}
+.music-level-meter {
+  min-width: 0;
+  padding: 9px;
+  border: 1px solid #35415a;
+  border-radius: 6px;
+  background: #141b29;
+}
+.music-level-meter-heading {
+  margin-bottom: 9px;
+  color: #e5eaf7;
+  font-size: 9px;
+}
+.music-level-meter-heading span {
+  color: #b6c3e3;
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+}
+.music-level-meter-track {
+  position: relative;
+  height: 12px;
+  overflow: hidden;
+  border: 1px solid #303b50;
+  border-radius: 3px;
+  background: #0b111c;
+}
+.music-level-meter-fill {
+  height: 100%;
+  border-radius: 2px;
+  background: linear-gradient(90deg, #39c98a 0%, #39c98a 58%, #e8c85b 76%, #ed9852 89%, #e85862 100%);
+  transition: width 45ms linear;
+}
+.music-level-meter-hold {
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  width: 2px;
+  background: #f5f7ff;
+  box-shadow: 0 0 3px #fff;
+  pointer-events: none;
+}
+.music-level-meter-footer {
+  margin-top: 6px;
+  color: #6f7d9b;
+  font-size: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.music-level-meter-clip {
+  padding: 2px 6px;
+  border: 1px solid #414a60;
+  border-radius: 3px;
+  color: #77839c;
+  background: #20283a;
+  font-size: 8px;
+  font-weight: 900;
+  letter-spacing: .5px;
+}
+.music-level-meter-clip:disabled {
+  opacity: .48;
+  cursor: default;
+}
+.music-level-meter-clip.is-clipping {
+  border-color: #fa5966;
+  color: #fff;
+  background: #a92c42;
+  cursor: pointer;
+}
+@media (max-width: 760px) {
+  .music-level-meter-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
 .music-mixer-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

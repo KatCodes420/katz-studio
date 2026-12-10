@@ -2,6 +2,7 @@ import {useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent} fro
 import { AudioLines, Circle, Minus, Play, Plus, RotateCcw, Square, Volume2, Undo2, Redo2 } from "lucide-react";
 import "./MusicStudio.css";
 import { Vst3Panel, type Vst3SavedState } from "./Vst3Panel";
+import { MusicLevelMeters } from "./MusicLevelMeters";
 import { createWavBlob, downloadAudio, encodeFlac } from "../music/export";
 import { createStoredZip } from "../music/zip";
 import {
@@ -149,6 +150,7 @@ type MixerNodes = {
     pan: StereoPannerNode;
     delaySend: GainNode;
     reverbSend: GainNode;
+    analyser: AnalyserNode;
   }>;
   delay: DelayNode;
   delayFeedback: GainNode;
@@ -166,6 +168,12 @@ type MixerNodes = {
   vst3Enabled: boolean;
   vst3Instrument: boolean;
   master: GainNode;
+  masterAnalyser: AnalyserNode;
+};
+
+type MusicMeterSources = {
+  channels: Record<MusicMixerTrack, AnalyserNode>;
+  master: AnalyserNode;
 };
 
 const MIXER_TRACKS: MusicMixerTrack[] = ["kick", "snare", "hat", "melody"];
@@ -276,6 +284,8 @@ function createReverbImpulse(context: BaseAudioContext): AudioBuffer {
 
 function createMixerNodes(context: BaseAudioContext): MixerNodes {
   const master = context.createGain();
+  const masterAnalyser = context.createAnalyser();
+  masterAnalyser.fftSize = 1024;
 
   const eqLow = context.createBiquadFilter();
   eqLow.type = "lowshelf";
@@ -302,7 +312,8 @@ function createMixerNodes(context: BaseAudioContext): MixerNodes {
   eqHigh.connect(compressor);
   compressor.connect(vst3Input);
   vst3Input.connect(vst3Output);
-  vst3Output.connect(context.destination);
+  vst3Output.connect(masterAnalyser);
+  masterAnalyser.connect(context.destination);
 
   const delay = context.createDelay(1.5);
   const delayFeedback = context.createGain();
@@ -323,9 +334,12 @@ function createMixerNodes(context: BaseAudioContext): MixerNodes {
     const pan = context.createStereoPanner();
     const delaySend = context.createGain();
     const reverbSend = context.createGain();
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 1024;
 
     gain.connect(pan);
-    pan.connect(master);
+    pan.connect(analyser);
+    analyser.connect(master);
 
     pan.connect(delaySend);
     delaySend.connect(delay);
@@ -333,7 +347,7 @@ function createMixerNodes(context: BaseAudioContext): MixerNodes {
     pan.connect(reverbSend);
     reverbSend.connect(reverb);
 
-    return { gain, pan, delaySend, reverbSend };
+    return { gain, pan, delaySend, reverbSend, analyser };
   };
 
   return {
@@ -342,7 +356,20 @@ function createMixerNodes(context: BaseAudioContext): MixerNodes {
     eqLow, eqMid, eqHigh, compressor,
     vst3Input, vst3Output, vst3Worklet: null,
     vst3WorkletPromise: null, vst3Enabled: false,
-    vst3Instrument: false, master,
+    vst3Instrument: false, master, masterAnalyser,
+  };
+}
+
+
+function getMusicMeterSources(nodes: MixerNodes): MusicMeterSources {
+  return {
+    channels: {
+      kick: nodes.channels.kick.analyser,
+      snare: nodes.channels.snare.analyser,
+      hat: nodes.channels.hat.analyser,
+      melody: nodes.channels.melody.analyser,
+    },
+    master: nodes.masterAnalyser,
   };
 }
 
@@ -904,6 +931,7 @@ export default function MusicStudio() {
   const [exportStemTrack, setExportStemTrack] = useState<MusicMixerTrack>("kick");
   const [exportError, setExportError] = useState("");
   const [recording, setRecording] = useState(false);
+  const [meterSources, setMeterSources] = useState<MusicMeterSources | null>(null);
   const [historyAvailability, setHistoryAvailability] = useState({ canUndo: false, canRedo: false });
   const contextRef = useRef<AudioContext | null>(null);
   const studioRef = useRef<HTMLElement | null>(null);
@@ -1349,6 +1377,7 @@ export default function MusicStudio() {
     contextRef.current = null;
     noiseRef.current = null;
     mixerNodesRef.current = null;
+    setMeterSources(null);
     drumSamplesRef.current = { kick: null, snare: null, hat: null };
 
     void context.close().catch(() => undefined);
@@ -1977,6 +2006,8 @@ export default function MusicStudio() {
         mixerNodesRef.current = createMixerNodes(context);
       }
       if (!mixerNodesRef.current) mixerNodesRef.current = createMixerNodes(context);
+      const meterNodes = mixerNodesRef.current;
+      if (meterNodes) setMeterSources(getMusicMeterSources(meterNodes));
       if (context.state === "suspended") await context.resume();
       await connectVst3Processor(context, mixerNodesRef.current!);
       drumSamplesRef.current = await decodeDrumSamples(context, project.drumSamples);
@@ -2314,6 +2345,8 @@ export default function MusicStudio() {
       }
       if (!noiseRef.current) noiseRef.current = makeNoise(context);
       if (!mixerNodesRef.current) mixerNodesRef.current = createMixerNodes(context);
+      const meterNodes = mixerNodesRef.current;
+      if (meterNodes) setMeterSources(getMusicMeterSources(meterNodes));
       if (context.state === "suspended") await context.resume();
       await connectVst3Processor(context, mixerNodesRef.current);
 
@@ -2402,6 +2435,8 @@ export default function MusicStudio() {
 
       if (!noiseRef.current) noiseRef.current = makeNoise(context);
       if (!mixerNodesRef.current) mixerNodesRef.current = createMixerNodes(context);
+      const meterNodes = mixerNodesRef.current;
+      if (meterNodes) setMeterSources(getMusicMeterSources(meterNodes));
       if (context.state === "suspended") await context.resume();
       await connectVst3Processor(context, mixerNodesRef.current!);
 
@@ -4191,6 +4226,11 @@ export default function MusicStudio() {
               value={masterVolume} aria-label="Master volume"
               onChange={(event) => setMasterVolume(Number(event.currentTarget.value))} />
           </div>
+          <MusicLevelMeters
+            channels={meterSources?.channels ?? null}
+            master={meterSources?.master ?? null}
+            active={meterSources !== null}
+          />
           <div className="music-mixer-grid">
             {MIXER_TRACKS.map((track) => {
               const settings = mixer[track];

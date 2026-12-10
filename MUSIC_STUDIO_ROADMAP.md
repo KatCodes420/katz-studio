@@ -48,13 +48,26 @@ Updated: 10 December 2026
 - [x] Drum sample browser and slicing
 
 ## Phase 4 — Mixer and effects
-- [ ] Real-time channel level meters
+- [x] Real-time channel and master level meters (peak/RMS dBFS, peak hold and clipping indicator)
 - [x] Three-band master equalizer
 - [x] Master compressor
 - [x] Per-channel delay and reverb sends
 - [x] Send and return buses
 - [x] Master EQ and compressor chain
 - [ ] Automation recording
+
+
+### Completed milestone — Real-time metering and level monitoring
+
+- [x] Live peak and RMS dBFS readings for Kick, Snare, Hi-hat, Melody and Master.
+- [x] Peak-hold marker with one-second hold.
+- [x] Latched clipping indicators with individual reset controls.
+- [x] Channel analyser taps preserve panning, delay and reverb sends.
+- [x] Master analyser observes the final compressor and VST3 output path.
+- [x] Meter sampling stops cleanly when its component unmounts or its analyser changes.
+- [x] Automated signal calculation, sampler lifecycle and mixer graph integration tests.
+- [x] Production build and lint validation.
+
 
 ## Phase 5 — VST3 hosting
 - [x] VST3 SDK 3.8.1 compiled
@@ -114,7 +127,7 @@ Scope and acceptance criteria:
 
 1. Piano Roll note copy, paste and duplicate, with reliable multi-note behavior.
 2. Contextual Piano Roll keyboard shortcuts integrated with the shared shortcut registry.
-3. Real-time channel level meters driven by actual audio signal levels.
+3. ~~Real-time channel level meters driven by actual audio signal levels.~~ Completed: per-channel/master peak and RMS meters with automated graph and sampler tests.
 4. Automation recording and editing workflow.
 5. Individual stem export and sample-rate/bit-depth settings.
 6. Arrangement controls for adding and removing bars.
