@@ -27,9 +27,9 @@ Updated: 10 December 2026
 - [x] Snap-to-grid options
 - [x] Quantize selected notes
 - [x] Multi-note selection
-- [ ] Copy, paste and duplicate notes
+- [x] Copy, paste and duplicate notes
 - [x] Dedicated velocity lane
-- [ ] Keyboard shortcuts
+- [x] Keyboard shortcuts
 
 ## Phase 2 — Arrangement
 - [x] Drag and swap clips between bars
@@ -112,8 +112,8 @@ Updated: 10 December 2026
 - [x] Encrypted project autosaves and independent recovery snapshots
 - [x] Encrypted project export and portable encrypted vault backup/restore
 - [x] Vault locks on desktop application restart and requires passphrase unlock
-- [ ] Export individual stems
-- [ ] Export sample rate and bit-depth options
+- [x] Export individual stems (single-track WAV and all-stems ZIP)
+- [x] Export sample-rate selection (44.1/48/96 kHz) and WAV bit-depth options (16/24/32-bit)
 - [ ] CPU and audio latency monitoring
 - [ ] Audio engine performance improvements
 
@@ -130,28 +130,32 @@ Updated: 10 December 2026
 
 The cryptographic implementation has not received an independent external security audit. Users should maintain separate backups of important projects.
 
-### Next milestone — Piano Roll clipboard and keyboard workflow
+### Completed milestone — Piano Roll clipboard and keyboard workflow
 
-Scope and acceptance criteria:
+- [x] Copy selected MIDI notes to a dedicated note clipboard.
+- [x] Paste notes while preserving relative timing, pitch offsets, duration and velocity.
+- [x] Duplicate one note or a multi-note selection without modifying the source notes.
+- [x] Assign fresh note IDs to every pasted or duplicated note.
+- [x] Integrate context-sensitive Piano Roll shortcuts with the shared shortcut registry.
+- [x] Keep shortcuts from firing while the user is entering text in an input or editing a text field.
+- [x] Make each paste or duplicate operation one coherent undoable action.
+- [x] Support undo and redo without losing note timing, pitch, duration or velocity.
+- [x] Add automated tests for single-note and multi-note operations, clipboard isolation, fresh IDs, placement, undo and redo.
 
-- [ ] Copy selected MIDI notes to a dedicated note clipboard.
-- [ ] Paste notes while preserving relative timing, pitch offsets, duration and velocity.
-- [ ] Duplicate one note or a multi-note selection without modifying the source notes.
-- [ ] Assign fresh note IDs to every pasted or duplicated note.
-- [ ] Integrate context-sensitive Piano Roll shortcuts with the shared shortcut registry.
-- [ ] Keep shortcuts from firing while the user is entering text in an input or editing a text field.
-- [ ] Make each paste or duplicate operation one coherent undoable action.
-- [ ] Support undo and redo without losing note timing, pitch, duration or velocity.
-- [ ] Add automated tests for single-note and multi-note operations, clipboard isolation, fresh IDs, placement, undo and redo.
+### Completed milestone — Stem export and render format settings
+
+- [x] Export an individual mixer channel as a stereo WAV stem.
+- [x] Export Kick, Snare, Hat and Melody stems together as a ZIP archive.
+- [x] Route single-stem and all-stems export through the same offline-render isolation path.
+- [x] Export the selected stem even when that channel is muted in the live mix; ignore unrelated solo selections while isolating a stem.
+- [x] Preserve per-channel pan, volume, delay/reverb sends and the shared master processing chain.
+- [x] Select 44.1, 48 or 96 kHz output sample rate for WAV and FLAC rendering.
+- [x] Select 16-, 24- or 32-bit integer PCM for WAV output; FLAC remains encoded by the existing 16-bit encoder.
+- [x] Add byte-level WAV and ZIP integrity tests and stem-render integration checks.
 
 ### Updated next priorities
 
-1. Piano Roll note copy, paste and duplicate, with reliable multi-note behavior.
-2. Contextual Piano Roll keyboard shortcuts integrated with the shared shortcut registry.
-3. ~~Real-time channel level meters driven by actual audio signal levels.~~ Completed: per-channel/master peak and RMS meters with automated graph and sampler tests.
-4. Automation recording and editing workflow.
-5. Individual stem export and sample-rate/bit-depth settings.
-6. Arrangement controls for adding and removing bars.
-7. CPU and audio-latency monitoring plus audio-engine performance improvements.
-8. Real-time VST3 audio processing, mixer routing, plugin state restoration and parameter automation.
-9. Additional synthesizer voices, plugin editor windows and expanded plugin management.
+1. Arrangement controls for adding and removing bars.
+2. Additional synthesizer voices.
+3. CPU and audio-latency monitoring plus audio-engine performance improvements.
+4. VST3 plugin editor windows, scanning/management and parameter automation.
