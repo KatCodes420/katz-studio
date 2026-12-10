@@ -147,4 +147,29 @@ test("MIDI round-trip preserves independent melodies in bars 2 and 8", () => {
   assert.deepEqual(multiBarImport.bars[0].notes, project.notes);
 });
 
+const twelveBars = model.createMusicBars(model.createEmptyMusicPattern(), [], 12);
+twelveBars[10].pattern.kick[3] = true;
+twelveBars[10].notes = [
+  { pitch: 76, start: 5, length: 3, velocity: 91 },
+];
+const twelveBarFile = midi.exportMusicMidi({
+  ...project,
+  bars: twelveBars,
+  arrangement: Array(12).fill(true),
+});
+const twelveBarImport = midi.importMusicMidi(twelveBarFile.buffer.slice(0));
+
+test("MIDI round-trip preserves twelve bars and clips beyond bar eight", () => {
+  assert.equal(twelveBarImport.bars.length, 12);
+  assert.equal(twelveBarImport.bars[10].pattern.kick[3], true);
+  assert.deepEqual(twelveBarImport.bars[10].notes, twelveBars[10].notes);
+});
+
+test("MIDI duration marker preserves trailing empty bars", () => {
+  assert.equal(twelveBarImport.bars[11].notes.length, 0);
+  assert.equal(twelveBarImport.bars[11].pattern.kick.some(Boolean), false);
+  assert.equal(twelveBarImport.bars[11].pattern.snare.some(Boolean), false);
+  assert.equal(twelveBarImport.bars[11].pattern.hat.some(Boolean), false);
+});
+
 console.log(`\n${passed} MIDI tests passed; 0 failed.`);

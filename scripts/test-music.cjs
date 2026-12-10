@@ -16,6 +16,9 @@ new Function("module", "exports", compiled)(moduleInstance, moduleInstance.expor
 const {
   MUSIC_STEPS,
   MUSIC_BARS,
+  MAX_MUSIC_BARS,
+  appendMusicBar,
+  removeMusicBarAt,
   createDefaultMusicArrangement,
   createDefaultMusicMixer,
   createDefaultMusicInstrument,
@@ -386,6 +389,103 @@ test("Playlist bar toggles are immutable and preserve other bars", () => {
 test("Invalid saved arrangements safely use the default eight bars", () => {
   const loaded = parseMusicProject(JSON.stringify({ arrangement: [true, false] }));
   assert.deepEqual(loaded.arrangement, expectedArrangement);
+});
+
+test("Projects parse variable bar counts while retaining the eight-bar default", () => {
+  const bars = createMusicBars(createEmptyMusicPattern(), [], 12);
+  bars[10].pattern.kick[3] = true;
+  const arrangement = createDefaultMusicArrangement(12);
+  const loaded = parseMusicProject(JSON.stringify({
+    bars,
+    arrangement,
+    automation: [{
+      target: "masterVolume",
+      points: [
+        { step: 191, value: 0.75 },
+        { step: 192, value: 0.5 },
+      ],
+    }],
+  }));
+
+  assert.equal(loaded.bars.length, 12);
+  assert.equal(loaded.arrangement.length, 12);
+  assert.equal(loaded.bars[10].pattern.kick[3], true);
+  assert.deepEqual(loaded.automation[0].points, [
+    { step: 191, value: 0.75 },
+  ]);
+  assert.equal(createMusicBars(createEmptyMusicPattern(), [], MAX_MUSIC_BARS + 1).length, MAX_MUSIC_BARS);
+});
+
+test("Appending a bar creates an empty enabled clip without mutating the project", () => {
+  const bars = createMusicBars(createDefaultMusicPattern());
+  const arrangement = createDefaultMusicArrangement();
+  const result = appendMusicBar(bars, arrangement);
+
+  assert.ok(result);
+  assert.equal(result.bars.length, 9);
+  assert.equal(result.arrangement.length, 9);
+  assert.equal(result.arrangement[8], true);
+  assert.deepEqual(result.bars[8].pattern, createEmptyMusicPattern());
+  assert.deepEqual(result.bars[8].notes, []);
+  assert.equal(bars.length, 8);
+  assert.equal(arrangement.length, 8);
+
+  const maximumBars = createMusicBars(createEmptyMusicPattern(), [], MAX_MUSIC_BARS);
+  assert.equal(appendMusicBar(maximumBars, createDefaultMusicArrangement(MAX_MUSIC_BARS)), null);
+});
+
+test("Removing a bar shifts later clips, arrangement states and automation together", () => {
+  const bars = createMusicBars(createEmptyMusicPattern(), [], 5);
+  bars[1].pattern.kick[2] = true;
+  bars[3].pattern.snare[4] = true;
+  const arrangement = [true, false, true, false, true];
+  const automation = [{
+    target: "masterVolume",
+    points: [
+      { step: 4, value: 0.4 },
+      { step: 17, value: 0.5 },
+      { step: 55, value: 0.8 },
+    ],
+  }];
+
+  const result = removeMusicBarAt(bars, arrangement, automation, 1);
+  assert.ok(result);
+  assert.equal(result.bars.length, 4);
+  assert.equal(result.bars[2].pattern.snare[4], true);
+  assert.deepEqual(result.arrangement, [true, true, false, true]);
+  assert.deepEqual(result.automation[0].points, [
+    { step: 4, value: 0.4 },
+    { step: 39, value: 0.8 },
+  ]);
+  assert.equal(bars.length, 5);
+  assert.equal(automation[0].points[2].step, 55);
+  assert.equal(removeMusicBarAt(result.bars, result.arrangement, result.automation, -1), null);
+  assert.equal(removeMusicBarAt(result.bars.slice(0, 1), [true], [], 0), null);
+});
+
+test("Playlist group copy and paste support bars beyond the original eight", () => {
+  const bars = createMusicBars(createEmptyMusicPattern(), [], 12);
+  bars[10].pattern.hat[7] = true;
+  const arrangement = createDefaultMusicArrangement(12);
+  arrangement[10] = false;
+
+  const copied = copyMusicBarGroup(bars, arrangement, [10]);
+  assert.equal(copied[0].offset, 0);
+  const pasted = pasteMusicBarGroup(bars, arrangement, copied, 11);
+  assert.ok(pasted);
+  assert.equal(pasted.bars[11].pattern.hat[7], true);
+  assert.equal(pasted.arrangement[11], false);
+});
+
+test("Playback wraps at the actual end of a twelve-bar arrangement", () => {
+  assert.deepEqual(
+    getMusicArrangementPlaybackStep(191, false, 0, 11, 12),
+    { step: 191, nextStep: 0 },
+  );
+  assert.deepEqual(
+    getMusicArrangementPlaybackStep(0, true, 9, 11, 12),
+    { step: 144, nextStep: 145 },
+  );
 });
 
 test("A sixteenth-note step lasts 250 ms at 60 BPM", () => {

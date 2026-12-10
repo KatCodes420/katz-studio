@@ -1,5 +1,6 @@
 export const MUSIC_STEPS = 16;
 export const MUSIC_BARS = 8;
+export const MAX_MUSIC_BARS = 128;
 export const MUSIC_TRACKS = [
   { id: "kick", name: "Kick", hint: "Low-end punch" },
   { id: "snare", name: "Snare", hint: "Backbeat" },
@@ -410,7 +411,14 @@ const AUTOMATION_RANGES: Record<MusicAutomationTarget, { min: number; max: numbe
   filterCutoff: { min: 100, max: 12000 },
 };
 
-export function parseMusicAutomation(value: unknown): MusicAutomationLane[] {
+export function parseMusicAutomation(
+  value: unknown,
+  barCount = MUSIC_BARS,
+): MusicAutomationLane[] {
+  const maxSteps = MUSIC_STEPS * Math.min(
+    MAX_MUSIC_BARS,
+    Math.max(1, Math.trunc(barCount) || MUSIC_BARS),
+  );
   if (!Array.isArray(value)) return [];
   const targets = Object.keys(AUTOMATION_RANGES) as MusicAutomationTarget[];
   const result: MusicAutomationLane[] = [];
@@ -425,10 +433,10 @@ export function parseMusicAutomation(value: unknown): MusicAutomationLane[] {
     const range = AUTOMATION_RANGES[target];
     const byStep = new Map<number, number>();
 
-    for (const point of item.points.slice(0, MUSIC_STEPS * MUSIC_BARS)) {
+    for (const point of item.points.slice(0, maxSteps)) {
       if (!isRecord(point) ||
         typeof point.step !== "number" || !Number.isInteger(point.step) ||
-        point.step < 0 || point.step >= MUSIC_STEPS * MUSIC_BARS ||
+        point.step < 0 || point.step >= maxSteps ||
         typeof point.value !== "number" || !Number.isFinite(point.value)) continue;
 
       byStep.set(point.step, Math.min(range.max, Math.max(range.min, point.value)));
@@ -463,16 +471,28 @@ export function getMusicAutomationValue(
   return points[points.length - 1].value;
 }
 
-export function createDefaultMusicArrangement(): boolean[] {
-  return Array(MUSIC_BARS).fill(true);
+export function createDefaultMusicArrangement(
+  barCount = MUSIC_BARS,
+): boolean[] {
+  const count = Number.isInteger(barCount)
+    ? Math.min(MAX_MUSIC_BARS, Math.max(1, barCount))
+    : MUSIC_BARS;
+  return Array(count).fill(true);
 }
 
-export function isMusicArrangement(value: unknown): value is boolean[] {
-  return Array.isArray(value) && value.length === MUSIC_BARS && value.every((bar) => typeof bar === "boolean");
+export function isMusicArrangement(
+  value: unknown,
+  barCount?: number,
+): value is boolean[] {
+  return Array.isArray(value) &&
+    value.length >= 1 &&
+    value.length <= MAX_MUSIC_BARS &&
+    (barCount === undefined || value.length === barCount) &&
+    value.every((bar) => typeof bar === "boolean");
 }
 
 export function toggleMusicBar(arrangement: boolean[], index: number): boolean[] {
-  if (!isMusicArrangement(arrangement) || !Number.isInteger(index) || index < 0 || index >= MUSIC_BARS) return arrangement;
+  if (!isMusicArrangement(arrangement) || !Number.isInteger(index) || index < 0 || index >= arrangement.length) return arrangement;
   return arrangement.map((active, bar) => bar === index ? !active : active);
 }
 
@@ -512,7 +532,7 @@ export function copyMusicBarGroup(
   const selected = [...new Set(indices)]
     .filter((index) =>
       Number.isInteger(index) && index >= 0 &&
-      index < MUSIC_BARS && Boolean(bars[index])
+      index < bars.length && Boolean(bars[index])
     )
     .sort((a, b) => a - b);
 
@@ -536,21 +556,19 @@ export function pasteMusicBarGroup(
     !clipboard.length ||
     !Number.isInteger(targetStart) ||
     targetStart < 0 ||
-    targetStart >= MUSIC_BARS
+    targetStart >= bars.length ||
+    !isMusicArrangement(arrangement, bars.length)
   ) return null;
 
   const targets = clipboard.map((item) => targetStart + item.offset);
   if (
     clipboard.some((item) => !Number.isInteger(item.offset) || item.offset < 0) ||
-    targets.some((index) => index < 0 || index >= MUSIC_BARS) ||
+    targets.some((index) => index < 0 || index >= bars.length) ||
     new Set(targets).size !== targets.length
   ) return null;
 
   const nextBars = [...bars];
-  const nextArrangement = Array.from(
-    { length: MUSIC_BARS },
-    (_, index) => arrangement[index] ?? true,
-  );
+  const nextArrangement = [...arrangement];
 
   clipboard.forEach((item, index) => {
     nextBars[targets[index]] = cloneMusicBar(item.clip);
@@ -568,7 +586,7 @@ export function duplicateMusicBarGroup(
   const selected = [...new Set(indices)]
     .filter((index) =>
       Number.isInteger(index) && index >= 0 &&
-      index < MUSIC_BARS && Boolean(bars[index])
+      index < bars.length && Boolean(bars[index])
     )
     .sort((a, b) => a - b);
 
@@ -590,7 +608,7 @@ export function clearMusicBarGroup(
   const nextBars = [...bars];
   const selected = new Set(
     indices.filter(
-      (index) => Number.isInteger(index) && index >= 0 && index < MUSIC_BARS,
+      (index) => Number.isInteger(index) && index >= 0 && index < bars.length,
     ),
   );
 
@@ -605,6 +623,79 @@ export function clearMusicBarGroup(
   }
 
   return nextBars;
+}
+
+export type MusicBarLengthEdit = {
+  bars: MusicBar[];
+  arrangement: boolean[];
+  automation: MusicAutomationLane[];
+};
+
+/** Appends a blank, enabled bar without changing existing clips or automation. */
+export function appendMusicBar(
+  bars: MusicBar[],
+  arrangement: boolean[],
+): Pick<MusicBarLengthEdit, "bars" | "arrangement"> | null {
+  if (
+    !Array.isArray(bars) ||
+    bars.length < 1 ||
+    bars.length >= MAX_MUSIC_BARS ||
+    !isMusicArrangement(arrangement, bars.length)
+  ) return null;
+
+  return {
+    bars: [
+      ...bars,
+      {
+        pattern: createEmptyMusicPattern(),
+        notes: [],
+        startStep: 0,
+        endStep: MUSIC_STEPS,
+      },
+    ],
+    arrangement: [...arrangement, true],
+  };
+}
+
+/**
+ * Removes one bar, discards automation in that bar and shifts later points
+ * left by one bar so automation remains aligned with the moved clips.
+ */
+export function removeMusicBarAt(
+  bars: MusicBar[],
+  arrangement: boolean[],
+  automation: MusicAutomationLane[],
+  index: number,
+): MusicBarLengthEdit | null {
+  if (
+    !Array.isArray(bars) ||
+    bars.length <= 1 ||
+    !isMusicArrangement(arrangement, bars.length) ||
+    !Number.isInteger(index) ||
+    index < 0 ||
+    index >= bars.length
+  ) return null;
+
+  const firstRemovedStep = index * MUSIC_STEPS;
+  const afterRemovedStep = firstRemovedStep + MUSIC_STEPS;
+  const nextAutomation = automation
+    .map((lane) => ({
+      ...lane,
+      points: lane.points
+        .filter((point) =>
+          point.step < firstRemovedStep || point.step >= afterRemovedStep
+        )
+        .map((point) => point.step >= afterRemovedStep
+          ? { ...point, step: point.step - MUSIC_STEPS }
+          : point),
+    }))
+    .filter((lane) => lane.points.length > 0);
+
+  return {
+    bars: bars.filter((_, barIndex) => barIndex !== index),
+    arrangement: arrangement.filter((_, barIndex) => barIndex !== index),
+    automation: nextAutomation,
+  };
 }
 
 export function clampMusicSwing(value: number): number {
@@ -853,8 +944,12 @@ function copyMusicPattern(pattern: MusicPattern): MusicPattern {
 export function createMusicBars(
   pattern: MusicPattern,
   notes: MusicNote[] = [],
+  barCount = MUSIC_BARS,
 ): MusicBar[] {
-  return Array.from({ length: MUSIC_BARS }, () => ({
+  const count = Number.isInteger(barCount)
+    ? Math.min(MAX_MUSIC_BARS, Math.max(1, barCount))
+    : MUSIC_BARS;
+  return Array.from({ length: count }, () => ({
     pattern: copyMusicPattern(pattern),
     notes: notes.map((note) => ({ ...note })),
     startStep: 0,
@@ -885,7 +980,11 @@ function parseMusicBars(
   fallbackPattern: MusicPattern,
   fallbackNotes: MusicNote[],
 ): MusicBar[] {
-  if (!Array.isArray(value) || value.length !== MUSIC_BARS) {
+  if (
+    !Array.isArray(value) ||
+    value.length < 1 ||
+    value.length > MAX_MUSIC_BARS
+  ) {
     return createMusicBars(fallbackPattern, fallbackNotes);
   }
 
@@ -960,13 +1059,13 @@ export function parseMusicProject(serialized: string | null): MusicProject {
       drumSampleSettings,
       pattern: copyMusicPattern(bars[0].pattern),
       notes: bars[0].notes.map((note) => ({ ...note })),
-      arrangement: isMusicArrangement(parsed.arrangement)
-        ? [...parsed.arrangement] : createDefaultMusicArrangement(),
+      arrangement: isMusicArrangement(parsed.arrangement, bars.length)
+        ? [...parsed.arrangement] : createDefaultMusicArrangement(bars.length),
       bars,
       mixer: parseMusicMixer(parsed.mixer),
       instrument: parseMusicInstrument(parsed.instrument),
       effects: parseMusicEffects(parsed.effects),
-      automation: parseMusicAutomation(parsed.automation),
+      automation: parseMusicAutomation(parsed.automation, bars.length),
     };
   } catch {
     return defaults();
@@ -1030,8 +1129,12 @@ export function getMusicArrangementPlaybackStep(
   loopEnabled: boolean,
   loopStartBar: number,
   loopEndBar: number,
+  barCount = MUSIC_BARS,
 ): { step: number; nextStep: number } {
-  const totalSteps = MUSIC_BARS * MUSIC_STEPS;
+  const safeBarCount = Number.isInteger(barCount)
+    ? Math.min(MAX_MUSIC_BARS, Math.max(1, barCount))
+    : MUSIC_BARS;
+  const totalSteps = safeBarCount * MUSIC_STEPS;
   const rawStep = Number.isFinite(songStep) ? Math.trunc(songStep) : 0;
   const normalizedStep = ((rawStep % totalSteps) + totalSteps) % totalSteps;
 
@@ -1043,11 +1146,11 @@ export function getMusicArrangementPlaybackStep(
   }
 
   const start = Number.isFinite(loopStartBar)
-    ? Math.max(0, Math.min(MUSIC_BARS - 1, Math.trunc(loopStartBar)))
+    ? Math.max(0, Math.min(safeBarCount - 1, Math.trunc(loopStartBar)))
     : 0;
   const end = Number.isFinite(loopEndBar)
-    ? Math.max(start, Math.min(MUSIC_BARS - 1, Math.trunc(loopEndBar)))
-    : MUSIC_BARS - 1;
+    ? Math.max(start, Math.min(safeBarCount - 1, Math.trunc(loopEndBar)))
+    : safeBarCount - 1;
   const firstStep = start * MUSIC_STEPS;
   const afterLastStep = (end + 1) * MUSIC_STEPS;
   const step = normalizedStep < firstStep || normalizedStep >= afterLastStep

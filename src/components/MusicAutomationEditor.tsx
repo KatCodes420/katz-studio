@@ -4,10 +4,11 @@ import {
   useState,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import type { MusicAutomationPoint } from "../music/model";
+import { MUSIC_STEPS, type MusicAutomationPoint } from "../music/model";
 
 type Props = {
   points: MusicAutomationPoint[];
+  barCount: number;
   min: number;
   max: number;
   onAddPoint: (point: MusicAutomationPoint) => void;
@@ -22,6 +23,7 @@ type DragPreview = {
 
 export default function MusicAutomationEditor({
   points,
+  barCount,
   min,
   max,
   onAddPoint,
@@ -32,6 +34,8 @@ export default function MusicAutomationEditor({
   const cleanupRef = useRef<(() => void) | null>(null);
   const dragRef = useRef<DragPreview | null>(null);
   const [preview, setPreview] = useState<DragPreview | null>(null);
+  const safeBarCount = Math.max(1, Math.trunc(barCount) || 1);
+  const maxStep = safeBarCount * MUSIC_STEPS - 1;
 
   useEffect(() => () => {
     dragRef.current = null;
@@ -42,7 +46,7 @@ export default function MusicAutomationEditor({
     const horizontal = Math.max(0, Math.min(1, (x - bounds.left) / bounds.width));
     const vertical = Math.max(0, Math.min(1, 1 - (y - bounds.top) / bounds.height));
     return {
-      step: Math.max(0, Math.min(127, Math.round(horizontal * 127))),
+      step: Math.max(0, Math.min(maxStep, Math.round(horizontal * maxStep))),
       value: min + vertical * (max - min),
     };
   };
@@ -104,7 +108,7 @@ export default function MusicAutomationEditor({
     onAddPoint(getPoint(event.clientX, event.clientY, bounds));
   };
 
-  const visiblePoints = [...points];
+  const visiblePoints = points.filter((point) => point.step >= 0 && point.step <= maxStep);
   if (preview) {
     const oldIndex = visiblePoints.findIndex(
       (point) => point.step === preview.previousStep
@@ -125,16 +129,22 @@ export default function MusicAutomationEditor({
 
   return (
     <div className="music-automation-editor">
+      <div className="music-automation-scroll">
+        <div
+          className="music-automation-track"
+          style={{ minWidth: `${safeBarCount * 44}px` }}
+        >
       <div
         className="music-automation-stage"
+        style={{ backgroundSize: `${100 / safeBarCount}% 100%, 100% 100%` }}
         ref={stageRef}
         onClick={handleStageClick}
         role="group"
-        aria-label="Eight bar automation timeline. Click to add points."
+        aria-label={`Automation timeline spanning ${safeBarCount} bars. Click to add points.`}
       >
         <svg
           className="music-automation-curve"
-          viewBox="0 0 127 100"
+          viewBox={`0 0 ${maxStep} 100`}
           preserveAspectRatio="none"
           aria-hidden="true"
         >
@@ -147,7 +157,7 @@ export default function MusicAutomationEditor({
               type="button"
               key={point.step}
               className="music-automation-point"
-              style={{ left: `${point.step / 127 * 100}%`, top: `${y}%` }}
+              style={{ left: `${point.step / maxStep * 100}%`, top: `${y}%` }}
               onMouseDown={(event) => beginDrag(event, point)}
               onClick={(event) => event.stopPropagation()}
               onContextMenu={(event) => {
@@ -161,10 +171,15 @@ export default function MusicAutomationEditor({
           );
         })}
       </div>
-      <div className="music-automation-bar-labels">
-        {Array.from({ length: 8 }, (_, index) => (
+      <div
+        className="music-automation-bar-labels"
+        style={{ gridTemplateColumns: `repeat(${safeBarCount}, minmax(0, 1fr))` }}
+      >
+        {Array.from({ length: safeBarCount }, (_, index) => (
           <span key={index}>BAR {index + 1}</span>
         ))}
+      </div>
+        </div>
       </div>
     </div>
   );

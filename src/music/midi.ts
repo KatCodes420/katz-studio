@@ -1,5 +1,5 @@
 import {
-  MUSIC_BARS, MUSIC_PITCH_MAX, MUSIC_PITCH_MIN, MUSIC_STEPS,
+  MUSIC_BARS, MAX_MUSIC_BARS, MUSIC_PITCH_MAX, MUSIC_PITCH_MIN, MUSIC_STEPS,
   clampMusicBpm, createEmptyMusicPattern, createMusicBars,
   type MusicProject, type MusicNote, type MusicBar,
 } from "./model";
@@ -48,10 +48,17 @@ function chunk(name: string, data: Uint8Array): Uint8Array {
 }
 
 export function exportMusicMidi(project: MusicProject): Uint8Array {
+  const barCount = Array.isArray(project.bars) &&
+    project.bars.length >= 1 &&
+    project.bars.length <= MAX_MUSIC_BARS
+    ? project.bars.length
+    : MUSIC_BARS;
   const micros = Math.round(60_000_000 / project.bpm);
   const tempo: Event[] = [
     { tick: 0, order: 0, bytes: [0xff, 0x51, 3, (micros >> 16) & 255, (micros >> 8) & 255, micros & 255] },
     { tick: 0, order: 1, bytes: [0xff, 0x58, 4, 4, 2, 24, 8] },
+    // The conductor-track end marker preserves trailing empty bars on import.
+    { tick: barCount * BAR_TICKS, order: 2, bytes: [0xff, 0x06, 0] },
   ];
 
   const notes: Event[] = [];
@@ -61,7 +68,7 @@ export function exportMusicMidi(project: MusicProject): Uint8Array {
     { track: "hat" as const, pitch: 42 },
   ];
 
-  for (let bar = 0; bar < MUSIC_BARS; bar++) {
+  for (let bar = 0; bar < barCount; bar++) {
     if (!project.arrangement[bar]) continue;
     const barStart = bar * BAR_TICKS;
     const clip = project.bars?.[bar] ?? { pattern: project.pattern, notes: project.notes };
@@ -144,18 +151,23 @@ export function importMusicMidi(buffer: ArrayBuffer): {
 
   const stepTicks = division / 4;
   const barTicks = division * 4;
-  const totalTicks = barTicks * MUSIC_BARS;
-  const bars = createMusicBars(createEmptyMusicPattern());
+  const totalTicks = barTicks * MAX_MUSIC_BARS;
+  const bars = createMusicBars(
+    createEmptyMusicPattern(),
+    [],
+    MAX_MUSIC_BARS,
+  );
   const pending = new Map<string, { tick: number; velocity: number }[]>();
   let bpm = 110;
   let gotTempo = false;
+  let maxTick = 0;
   let pos = 8 + headerLength;
 
   const addMelodyNote = (
     pitch: number, startTick: number, endTick: number, velocity: number
   ) => {
     const barIndex = Math.floor(startTick / barTicks);
-    if (barIndex < 0 || barIndex >= MUSIC_BARS) return;
+    if (barIndex < 0 || barIndex >= MAX_MUSIC_BARS) return;
 
     const barStart = barIndex * barTicks;
     const start = Math.min(
@@ -190,6 +202,7 @@ export function importMusicMidi(buffer: ArrayBuffer): {
     while (pos < trackEnd) {
       const cursor = { pos };
       tick += readVarLength(data, cursor, trackEnd);
+      maxTick = Math.max(maxTick, tick);
       pos = cursor.pos;
 
       if (pos >= trackEnd) throw new Error("Truncated MIDI event.");
@@ -297,7 +310,13 @@ export function importMusicMidi(buffer: ArrayBuffer): {
     }
   }
 
-  for (const bar of bars) {
+  const importedBarCount = Math.max(
+    1,
+    Math.min(MAX_MUSIC_BARS, Math.ceil(maxTick / barTicks)),
+  );
+  const importedBars = bars.slice(0, importedBarCount);
+
+  for (const bar of importedBars) {
     const unique = new Map<string, MusicNote>();
     for (const note of bar.notes) {
       unique.set(`${note.pitch}:${note.start}`, note);
@@ -309,8 +328,8 @@ export function importMusicMidi(buffer: ArrayBuffer): {
 
   return {
     bpm,
-    pattern: bars[0].pattern,
-    notes: bars[0].notes,
-    bars,
+    pattern: importedBars[0].pattern,
+    notes: importedBars[0].notes,
+    bars: importedBars,
   };
 }
