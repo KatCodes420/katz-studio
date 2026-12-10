@@ -96,7 +96,7 @@ test("Transport crosses the renderer, preload and trusted IPC boundary", () => {
 test("Electron validates and writes the versioned transport packet", () => {
   assert.match(manager, /Invalid VST3 transport context/);
   assert.match(manager, /writeUInt32LE\(0x33565a4b, 0\)/);
-  assert.match(manager, /writeUInt32LE\(1, 4\)/);
+  assert.match(manager, /writeUInt32LE\(2, 4\)/);
   assert.match(manager, /writeBigUInt64LE\(BigInt\(transport\.projectTimeSamples\), 20\)/);
   assert.match(manager, /writeDoubleLE\(transport\.projectTimeMusic, 28\)/);
   assert.match(manager, /writeDoubleLE\(transport\.barPositionMusic, 36\)/);
@@ -105,6 +105,7 @@ test("Electron validates and writes the versioned transport packet", () => {
 test("Native host validates the packet and populates VST3 ProcessContext", () => {
   assert.match(nativeBridge, /AudioPacketMagic = 0x33565A4B/);
   assert.match(nativeBridge, /packetVersion != AudioPacketVersion/);
+  assert.match(nativeBridge, /AudioPacketVersion = 2/);
   assert.match(nativeBridge, /std::isfinite\(projectTimeMusic\)/);
   assert.match(nativeBridge, /Steinberg::Vst::ProcessContext processContext/);
   assert.match(nativeBridge, /ProcessContext::kProjectTimeMusicValid/);
@@ -112,6 +113,31 @@ test("Native host validates the packet and populates VST3 ProcessContext", () =>
   assert.match(nativeBridge, /ProcessContext::kTempoValid/);
   assert.match(nativeBridge, /ProcessContext::kTimeSigValid/);
   assert.match(nativeBridge, /data\.processContext = &processContext/);
+});
+
+test("VST3 parameter automation uses sample-offset parameter queues", () => {
+  assert.match(worklet, /type === "parameterAutomation"/);
+  assert.match(worklet, /type: "parameter"/);
+  assert.match(manager, /event\?\.type === "parameter"/);
+  assert.match(manager, /eventBytes\.writeUInt32LE\(isParameter \? event\.id : event\.pitch, offset \+ 8\)/);
+  assert.match(nativeBridge, /eventType == 2/);
+  assert.match(nativeBridge, /queue->addPoint\(change\.sampleOffset, change\.value/);
+});
+
+test("Electron and native host accept both bounded worklet event queues", () => {
+  assert.match(manager, /eventsValue\.length > 2048/);
+  assert.match(worklet, /pendingMidiEvents\.length >= 1024/);
+  assert.match(worklet, /pendingParameterEvents\.length >= 1024/);
+  assert.match(nativeBridge, /MaxEvents = 2048/);
+  assert.match(nativeBridge, /MaxMidiEvents = 1024/);
+  assert.match(nativeBridge, /MaxParameterQueues = 2048/);
+  assert.match(nativeBridge, /eventCount > MaxEvents/);
+  assert.match(nativeBridge, /MaxEvents \* 16/);
+  assert.match(nativeBridge, /EventList inputEvents\(MaxMidiEvents\)/);
+  assert.match(
+    nativeBridge,
+    /ParameterChanges blockParameterChanges\(MaxParameterQueues\)/,
+  );
 });
 
 console.log(`\n${passed} VST3 audio integration tests passed; 0 failed.`);

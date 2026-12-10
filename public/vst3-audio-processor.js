@@ -17,6 +17,7 @@ class KatzVst3Processor extends AudioWorkletProcessor {
     this.startupFrames = 1024;
     this.captureBlockStartFrame = 0;
     this.pendingMidiEvents = [];
+    this.pendingParameterEvents = [];
     this.pendingTransportEvents = [];
     this.activeTransport = {
       frame: 0,
@@ -51,7 +52,10 @@ class KatzVst3Processor extends AudioWorkletProcessor {
         };
 
         // Stop cancels any future transport updates already scheduled ahead.
-        if (!event.playing) this.pendingTransportEvents.length = 0;
+        if (!event.playing) {
+          this.pendingTransportEvents.length = 0;
+          this.pendingParameterEvents.length = 0;
+        }
 
         this.pendingTransportEvents.push(event);
         this.pendingTransportEvents.sort((a, b) => a.frame - b.frame);
@@ -78,6 +82,26 @@ class KatzVst3Processor extends AudioWorkletProcessor {
             ? Math.max(0, Math.min(1, data.velocity))
             : 0,
         });
+        return;
+      }
+
+      if (data?.type === "parameterAutomation") {
+        if (
+          !Number.isInteger(data.id) || data.id < 0 || data.id > 0xffffffff ||
+          !Number.isFinite(data.value) || data.value < 0 || data.value > 1 ||
+          !Number.isFinite(data.time) || data.time < 0 ||
+          this.pendingParameterEvents.length >= 1024
+        ) return;
+
+        const frame = Math.round(data.time * sampleRate);
+        if (!Number.isSafeInteger(frame)) return;
+
+        this.pendingParameterEvents.push({
+          frame,
+          id: data.id,
+          value: data.value,
+        });
+        this.pendingParameterEvents.sort((a, b) => a.frame - b.frame);
         return;
       }
 
@@ -246,16 +270,36 @@ class KatzVst3Processor extends AudioWorkletProcessor {
           futureEvents.push(event);
         }
       }
-
       this.pendingMidiEvents = futureEvents;
-      dueEvents.sort((a, b) => a.sampleOffset - b.sampleOffset);
+
+      const dueParameterEvents = [];
+      const futureParameterEvents = [];
+      for (const event of this.pendingParameterEvents) {
+        if (event.frame < blockEndFrame) {
+          dueParameterEvents.push({
+            sampleOffset: Math.max(
+              0,
+              Math.min(511, event.frame - this.captureBlockStartFrame)
+            ),
+            type: "parameter",
+            id: event.id,
+            value: event.value,
+          });
+        } else {
+          futureParameterEvents.push(event);
+        }
+      }
+      this.pendingParameterEvents = futureParameterEvents;
+
+      const blockEvents = [...dueEvents, ...dueParameterEvents];
+      blockEvents.sort((a, b) => a.sampleOffset - b.sampleOffset);
 
       this.port.postMessage({
         type: "process",
         id,
         left: left.buffer,
         right: right.buffer,
-        events: dueEvents,
+        events: blockEvents,
         transport: this.transportAtFrame(this.captureBlockStartFrame),
       }, [left.buffer, right.buffer]);
     }

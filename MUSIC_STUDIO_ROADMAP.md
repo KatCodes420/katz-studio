@@ -91,7 +91,8 @@ Updated: 10 December 2026
 - [x] Native plugin editor windows.
 - [x] Plugin scanning and management: scan standard platform locations or a selected folder, inspect bundles in isolated processes, deduplicate results and report per-plugin errors.
 - [x] Save and restore plugin state in Music Studio projects.
-- [ ] Parameter automation for VST3 plugin parameters.
+- [x] Live VST3 parameter automation: persist per-plugin/per-parameter lanes, record selected controls with WRITE, and apply normalized sample-offset automation during playback and live mix recording.
+- [ ] Offline VST3 rendering for WAV/FLAC and stem exports; the current offline renderer does not host native VST3 plugins.
 - [x] Package the native VST3 audio server and inspection utility with desktop builds.
 
 ### VST3 real-time transport hardening
@@ -155,4 +156,4 @@ The cryptographic implementation has not received an independent external securi
 
 ### Updated next priorities
 
-1. VST3 parameter automation: persist plugin parameter lanes and apply them during playback and rendering.
+1. Offline VST3 rendering: host native plugins during WAV/FLAC and stem exports and apply saved parameter automation. Live playback and live mix recording automation are implemented; offline exports are not.

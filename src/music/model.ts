@@ -38,17 +38,56 @@ export type MusicMixerChannel = {
 };
 export type MusicMixer = Record<MusicMixerTrack, MusicMixerChannel>;
 
-export type MusicAutomationTarget =
+export type MusicBuiltInAutomationTarget =
   | "masterVolume"
   | "kickVolume" | "snareVolume" | "hatVolume" | "melodyVolume"
   | "kickPan" | "snarePan" | "hatPan" | "melodyPan"
   | "filterCutoff";
 
+export type Vst3AutomationTarget = `vst3:${string}:${number}`;
+export type MusicAutomationTarget =
+  | MusicBuiltInAutomationTarget
+  | Vst3AutomationTarget;
+
 export type MusicAutomationPoint = { step: number; value: number };
 export type MusicAutomationLane = {
   target: MusicAutomationTarget;
   points: MusicAutomationPoint[];
+  pluginClassId?: string;
+  pluginParameterId?: number;
+  pluginParameterName?: string;
 };
+
+export function createVst3AutomationTarget(
+  classId: string,
+  parameterId: number,
+): Vst3AutomationTarget | null {
+  if (
+    !/^[0-9a-f]{32}$/i.test(classId) ||
+    !Number.isInteger(parameterId) ||
+    parameterId < 0 ||
+    parameterId > 0xffffffff
+  ) return null;
+
+  return `vst3:${classId.toLowerCase()}:${parameterId}`;
+}
+
+export function parseVst3AutomationTarget(value: unknown): {
+  target: Vst3AutomationTarget;
+  pluginClassId: string;
+  pluginParameterId: number;
+} | null {
+  if (typeof value !== "string") return null;
+
+  const match = /^vst3:([0-9a-f]{32}):([0-9]{1,10})$/i.exec(value);
+  if (!match) return null;
+
+  const pluginClassId = match[1].toLowerCase();
+  const pluginParameterId = Number(match[2]);
+  const target = createVst3AutomationTarget(pluginClassId, pluginParameterId);
+
+  return target ? { target, pluginClassId, pluginParameterId } : null;
+}
 
 export type MusicProject = {
   bpm: number;
@@ -462,7 +501,10 @@ export function parseMusicEffects(value: unknown): MusicEffects {
   };
 }
 
-const AUTOMATION_RANGES: Record<MusicAutomationTarget, { min: number; max: number }> = {
+const AUTOMATION_RANGES: Record<
+  MusicBuiltInAutomationTarget,
+  { min: number; max: number }
+> = {
   masterVolume: { min: 0, max: 1 },
   kickVolume: { min: 0, max: 1 },
   snareVolume: { min: 0, max: 1 },
@@ -475,6 +517,8 @@ const AUTOMATION_RANGES: Record<MusicAutomationTarget, { min: number; max: numbe
   filterCutoff: { min: 100, max: 12000 },
 };
 
+const MAX_MUSIC_AUTOMATION_LANES = 256;
+
 export function parseMusicAutomation(
   value: unknown,
   barCount = MUSIC_BARS,
@@ -484,19 +528,63 @@ export function parseMusicAutomation(
     Math.max(1, Math.trunc(barCount) || MUSIC_BARS),
   );
   if (!Array.isArray(value)) return [];
-  const targets = Object.keys(AUTOMATION_RANGES) as MusicAutomationTarget[];
+
   const result: MusicAutomationLane[] = [];
   const seen = new Set<MusicAutomationTarget>();
 
-  for (const item of value.slice(0, targets.length)) {
-    if (!isRecord(item) || !targets.includes(item.target as MusicAutomationTarget)) continue;
-    const target = item.target as MusicAutomationTarget;
-    if (seen.has(target) || !Array.isArray(item.points)) continue;
+  for (const item of value.slice(0, MAX_MUSIC_AUTOMATION_LANES)) {
+    if (!isRecord(item) || !Array.isArray(item.points)) continue;
+
+    let target: MusicAutomationTarget;
+    let range: { min: number; max: number };
+    let pluginMetadata: Pick<
+      MusicAutomationLane,
+      "pluginClassId" | "pluginParameterId" | "pluginParameterName"
+    > = {};
+
+    if (
+      typeof item.target === "string" &&
+      Object.prototype.hasOwnProperty.call(AUTOMATION_RANGES, item.target)
+    ) {
+      target = item.target as MusicBuiltInAutomationTarget;
+      range = AUTOMATION_RANGES[target];
+    } else {
+      const parsed = parseVst3AutomationTarget(item.target);
+      if (!parsed) continue;
+
+      if (
+        item.pluginClassId !== undefined &&
+        (typeof item.pluginClassId !== "string" ||
+          item.pluginClassId.toLowerCase() !== parsed.pluginClassId)
+      ) continue;
+
+      if (
+        item.pluginParameterId !== undefined &&
+        item.pluginParameterId !== parsed.pluginParameterId
+      ) continue;
+
+      if (
+        item.pluginParameterName !== undefined &&
+        (typeof item.pluginParameterName !== "string" ||
+          item.pluginParameterName.length > 128)
+      ) continue;
+
+      target = parsed.target;
+      range = { min: 0, max: 1 };
+      pluginMetadata = {
+        pluginClassId: parsed.pluginClassId,
+        pluginParameterId: parsed.pluginParameterId,
+        ...(typeof item.pluginParameterName === "string" &&
+            item.pluginParameterName.trim()
+          ? { pluginParameterName: item.pluginParameterName.trim() }
+          : {}),
+      };
+    }
+
+    if (seen.has(target)) continue;
     seen.add(target);
 
-    const range = AUTOMATION_RANGES[target];
     const byStep = new Map<number, number>();
-
     for (const point of item.points.slice(0, maxSteps)) {
       if (!isRecord(point) ||
         typeof point.step !== "number" || !Number.isInteger(point.step) ||
@@ -510,7 +598,7 @@ export function parseMusicAutomation(
       .map(([step, pointValue]) => ({ step, value: pointValue }))
       .sort((a, b) => a.step - b.step);
 
-    if (points.length) result.push({ target, points });
+    if (points.length) result.push({ target, points, ...pluginMetadata });
   }
   return result;
 }

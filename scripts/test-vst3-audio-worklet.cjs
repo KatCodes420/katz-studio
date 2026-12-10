@@ -312,4 +312,97 @@ test("Malformed transport messages are ignored", () => {
   assert.equal(h.processor.pendingTransportEvents.length, 0);
 });
 
+test("Parameter automation is emitted at its exact sample offset", () => {
+  const h = createHarness();
+  h.processor.port.onmessage({
+    data: {
+      type: "parameterAutomation",
+      time: 240 / 48000,
+      id: 0x12345678,
+      value: 0.625,
+    },
+  });
+
+  h.quanta(4);
+  const event = h.requests()[0].events.find(item => item.type === "parameter");
+  assert.ok(event);
+  assert.equal(event.sampleOffset, 240);
+  assert.equal(event.type, "parameter");
+  assert.equal(event.id, 0x12345678);
+  assert.equal(event.value, 0.625);
+});
+
+test("Emits the full combined MIDI and parameter event capacity", () => {
+  const h = createHarness();
+
+  for (let index = 0; index < 1024; index += 1) {
+    h.processor.port.onmessage({
+      data: {
+        type: "midi",
+        eventType: "noteOn",
+        time: 0,
+        channel: index % 16,
+        pitch: index % 128,
+        velocity: 0.5,
+      },
+    });
+    h.processor.port.onmessage({
+      data: {
+        type: "parameterAutomation",
+        time: 0,
+        id: index,
+        value: 0.5,
+      },
+    });
+  }
+
+  h.quanta(4);
+  const block = h.requests()[0];
+  assert.ok(block);
+  assert.equal(block.events.length, 2048);
+  assert.equal(
+    block.events.filter(event => event.type === "noteOn").length,
+    1024,
+  );
+  assert.equal(
+    block.events.filter(event => event.type === "parameter").length,
+    1024,
+  );
+});
+
+test("Playback stop cancels future parameter automation events", () => {
+  const h = createHarness();
+  h.processor.port.onmessage({
+    data: {
+      type: "parameterAutomation",
+      time: 1440 / 48000,
+      id: 42,
+      value: 0.9,
+    },
+  });
+  h.setTransport(240 / 48000, 0, 120, false);
+  h.quanta(12);
+
+  assert.equal(
+    h.requests().some(request =>
+      request.events.some(event => event.type === "parameter")
+    ),
+    false,
+  );
+});
+
+test("Invalid parameter automation messages are ignored", () => {
+  const h = createHarness();
+  for (const data of [
+    { type: "parameterAutomation", time: 0, id: -1, value: 0.5 },
+    { type: "parameterAutomation", time: 0, id: 1, value: 1.1 },
+    { type: "parameterAutomation", time: -1, id: 1, value: 0.5 },
+  ]) {
+    h.processor.port.onmessage({ data });
+  }
+
+  h.quanta(4);
+  assert.equal(h.requests()[0].events.length, 0);
+});
+
 console.log(`\n${passed} VST3 audio worklet tests passed; 0 failed.`);

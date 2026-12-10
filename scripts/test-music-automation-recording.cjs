@@ -162,4 +162,59 @@ test("An unchanged value at the same step does not create duplicate history data
   );
 });
 
+test("VST3 recording clamps normalized values and saves plugin identity", () => {
+  const classId = "0123456789abcdef0123456789abcdef";
+  const target = `vst3:${classId}:7`;
+  const result = recordMusicAutomationValue(
+    [],
+    armed,
+    target,
+    1.5,
+    {
+      pluginClassId: classId,
+      pluginParameterId: 7,
+      pluginParameterName: "Resonance",
+    },
+  );
+
+  assert.deepEqual(result, [{
+    target,
+    pluginClassId: classId,
+    pluginParameterId: 7,
+    pluginParameterName: "Resonance",
+    points: [{ step: 12, value: 1 }],
+  }]);
+});
+
+test("Recording preserves VST3 metadata when replacing an existing point", () => {
+  const classId = "0123456789abcdef0123456789abcdef";
+  const target = `vst3:${classId}:9`;
+  const original = [{
+    target,
+    pluginClassId: classId,
+    pluginParameterId: 9,
+    pluginParameterName: "Drive",
+    points: [{ step: 12, value: 0.2 }],
+  }];
+
+  const result = recordMusicAutomationValue(
+    original,
+    armed,
+    target,
+    0.75,
+  );
+
+  assert.equal(result[0].pluginClassId, classId);
+  assert.equal(result[0].pluginParameterId, 9);
+  assert.equal(result[0].pluginParameterName, "Drive");
+  assert.deepEqual(result[0].points, [{ step: 12, value: 0.75 }]);
+});
+
+test("Invalid VST3 target identities cannot be recorded", () => {
+  assert.equal(
+    getMusicAutomationRecordingPoint(armed, "vst3:invalid:3", 0.5),
+    null,
+  );
+});
+
 console.log(`\n${passed} automation recording tests passed; 0 failed.`);
