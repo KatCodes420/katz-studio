@@ -1,11 +1,13 @@
 import { app } from "electron";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { createConnection } from "node:net";
 import { access, stat } from "node:fs/promises";
 import path from "node:path";
 import { getDefaultVst3SearchPaths, scanVst3Plugins as scanBundles } from "./vst3-scanner.mjs";
 
 let activeHost = null;
+const offlineHosts = new Map();
 
 function executablePath(binaryName = "katz-vst3-server") {
   if (!["linux", "win32", "darwin"].includes(process.platform)) {
@@ -220,6 +222,9 @@ function handleOutput(entry, line) {
     if (message.ok && message.event === "ready") {
       entry.ready = true;
       entry.instrument = message.instrument === true;
+      entry.maxBlock = Number.isInteger(message.maxBlock) ? message.maxBlock : 512;
+      entry.sampleRate = Number.isFinite(message.sampleRate) ? message.sampleRate : 48000;
+      entry.offline = message.offline === true;
       clearTimeout(entry.startTimer);
       entry.resolveReady(message);
     } else {
@@ -370,6 +375,165 @@ export async function loadVst3Host(pluginPath) {
   }
 }
 
+
+export async function beginVst3OfflineRender(sampleRate) {
+  if (![44100, 48000, 96000].includes(sampleRate)) {
+    throw new Error("Offline VST3 sample rate must be 44100, 48000, or 96000.");
+  }
+
+  const liveHost = await requireActive();
+  if (!liveHost.pluginPath || !liveHost.classId) {
+    throw new Error("The active VST3 plugin does not have a usable bundle path or class ID.");
+  }
+
+  const savedState = await sendLine(liveHost, "saveState");
+  if (
+    !savedState?.ok ||
+    typeof savedState.component !== "string" ||
+    typeof savedState.controller !== "string" ||
+    !savedState.component ||
+    !savedState.controller ||
+    savedState.component.length + savedState.controller.length > 90000000
+  ) {
+    throw new Error(savedState?.error || "Could not capture the active VST3 plugin state.");
+  }
+
+  const executable = executablePath();
+  await access(executable);
+
+  const sessionId = randomUUID();
+  const child = spawn(
+    executable,
+    [liveHost.pluginPath, "--offline", String(sampleRate)],
+    {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    }
+  );
+
+  let resolveExit;
+  const entry = {
+    child,
+    pluginPath: liveHost.pluginPath,
+    sessionId,
+    audioPort: null,
+    editorOpen: false,
+    instrument: false,
+    plugin: null,
+    classId: null,
+    ready: false,
+    closed: false,
+    buffer: "",
+    pending: [],
+    audioSocket: null,
+    audioBuffer: Buffer.alloc(0),
+    audioQueue: [],
+    audioInFlight: null,
+    resolveReady: null,
+    rejectReady: null,
+    startTimer: null,
+    maxBlock: 4096,
+    sampleRate,
+    offline: true,
+    exitPromise: new Promise(resolve => {
+      resolveExit = resolve;
+    }),
+  };
+
+  offlineHosts.set(sessionId, entry);
+
+  const readyPromise = new Promise((resolve, reject) => {
+    entry.resolveReady = resolve;
+    entry.rejectReady = reject;
+  });
+
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", chunk => {
+    entry.buffer += chunk;
+
+    let newline;
+    while ((newline = entry.buffer.indexOf("\n")) >= 0) {
+      const line = entry.buffer.slice(0, newline).trim();
+      entry.buffer = entry.buffer.slice(newline + 1);
+      if (line) handleOutput(entry, line);
+    }
+  });
+
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", chunk => {
+    console.error("[KatZ VST3 offline]", chunk.trim());
+  });
+
+  child.stdin.on("error", () => {});
+
+  child.once("error", error => {
+    entry.rejectReady?.(error);
+    failPending(entry, error);
+  });
+
+  child.once("exit", (code, signal) => {
+    entry.closed = true;
+    clearTimeout(entry.startTimer);
+    resolveExit({ code, signal });
+    offlineHosts.delete(sessionId);
+
+    const error = new Error(
+      `Offline VST3 host exited (code ${code ?? "none"}, signal ${signal ?? "none"}).`
+    );
+    entry.rejectReady?.(error);
+    failPending(entry, error);
+    failAudioQueue(entry, error);
+  });
+
+  entry.startTimer = setTimeout(() => {
+    entry.rejectReady?.(new Error("Offline VST3 plugin initialization timed out."));
+    child.kill("SIGTERM");
+  }, 20000);
+
+  try {
+    const result = await readyPromise;
+
+    entry.plugin = result.plugin;
+    entry.classId = result.classId;
+    entry.audioPort = result.audioPort;
+
+    if (
+      result.offline !== true ||
+      result.sampleRate !== sampleRate ||
+      result.classId !== liveHost.classId ||
+      !Number.isInteger(result.maxBlock) ||
+      result.maxBlock < 1 ||
+      result.maxBlock > 4096
+    ) {
+      throw new Error("Offline VST3 host returned unexpected plugin, mode, or audio settings.");
+    }
+
+    await connectAudioSocket(entry);
+
+    const restored = await sendLine(
+      entry,
+      `loadState ${savedState.component} ${savedState.controller}`
+    );
+    if (!restored?.ok) {
+      throw new Error(restored?.error || "Offline VST3 plugin state could not be restored.");
+    }
+
+    return {
+      ok: true,
+      offline: true,
+      sessionId,
+      plugin: entry.plugin,
+      classId: entry.classId,
+      instrument: entry.instrument,
+      sampleRate: entry.sampleRate,
+      maxBlock: entry.maxBlock,
+    };
+  } catch (error) {
+    await stopHostEntry(entry);
+    throw error;
+  }
+}
+
 export function sendVst3Command(request) {
   if (!request || typeof request !== "object") {
     throw new Error("Invalid VST3 command.");
@@ -444,11 +608,9 @@ async function requireActive() {
   return activeHost;
 }
 
-export async function processVst3AudioBlock(
-  leftValue, rightValue, transportValue, eventsValue = []
+async function processAudioBlockForEntry(
+  entry, leftValue, rightValue, transportValue, eventsValue = []
 ) {
-  const entry = await requireActive();
-
   const toBuffer = value => {
     if (value instanceof ArrayBuffer) return Buffer.from(value);
     if (ArrayBuffer.isView(value)) {
@@ -469,8 +631,9 @@ export async function processVst3AudioBlock(
   }
 
   const frames = left.byteLength / 4;
-  if (frames > 512) {
-    throw new Error("VST3 audio blocks cannot exceed 512 frames.");
+  const maxBlock = Number.isInteger(entry.maxBlock) ? entry.maxBlock : 512;
+  if (frames > maxBlock) {
+    throw new Error(`VST3 audio blocks cannot exceed ${maxBlock} frames.`);
   }
 
   if (!entry.audioSocket || entry.audioSocket.destroyed) {
@@ -582,6 +745,32 @@ export async function processVst3AudioBlock(
   });
 }
 
+export async function processVst3AudioBlock(
+  leftValue, rightValue, transportValue, eventsValue = []
+) {
+  const entry = await requireActive();
+  return processAudioBlockForEntry(
+    entry, leftValue, rightValue, transportValue, eventsValue
+  );
+}
+
+export async function processVst3OfflineAudioBlock(
+  sessionId, leftValue, rightValue, transportValue, eventsValue = []
+) {
+  if (typeof sessionId !== "string" || !sessionId.trim()) {
+    throw new Error("Invalid offline VST3 session ID.");
+  }
+
+  const entry = offlineHosts.get(sessionId);
+  if (!entry || !entry.ready || entry.closed || entry.offline !== true) {
+    throw new Error("Offline VST3 render session is not running.");
+  }
+
+  return processAudioBlockForEntry(
+    entry, leftValue, rightValue, transportValue, eventsValue
+  );
+}
+
 export function getVst3Status() {
   return {
     running: Boolean(activeHost && !activeHost.closed),
@@ -591,13 +780,13 @@ export function getVst3Status() {
     instrument: Boolean(activeHost?.instrument),
     classId: activeHost?.classId ?? null,
     plugin: activeHost?.plugin ?? null,
-    path: activeHost?.pluginPath ?? null
+    path: activeHost?.pluginPath ?? null,
+    offlineSessions: offlineHosts.size
   };
 }
 
-export async function stopVst3Host() {
-  const entry = activeHost;
-  if (!entry) return { ok: true, loaded: false };
+async function stopHostEntry(entry) {
+  if (!entry) return;
 
   entry.audioSocket?.destroy();
   failAudioQueue(entry, new Error("VST3 host is unloading."));
@@ -620,7 +809,27 @@ export async function stopVst3Host() {
   }
 
   if (!entry.closed) entry.child.kill("SIGTERM");
-  if (activeHost === entry) activeHost = null;
 
+  if (entry.sessionId) offlineHosts.delete(entry.sessionId);
+  if (activeHost === entry) activeHost = null;
+}
+
+export async function endVst3OfflineRender(sessionId) {
+  if (typeof sessionId !== "string" || !sessionId.trim()) {
+    throw new Error("Invalid offline VST3 session ID.");
+  }
+
+  const entry = offlineHosts.get(sessionId);
+  if (!entry) return { ok: true, closed: false };
+
+  await stopHostEntry(entry);
+  return { ok: true, closed: true };
+}
+
+export async function stopVst3Host() {
+  const entries = [...offlineHosts.values()];
+  if (activeHost) entries.unshift(activeHost);
+
+  await Promise.all(entries.map(entry => stopHostEntry(entry)));
   return { ok: true, loaded: false };
 }

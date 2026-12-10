@@ -7,7 +7,15 @@ contextBridge.exposeInMainWorld("katzVst3", Object.freeze({
   processAudioBlock: (left, right, transport, events = []) =>
     ipcRenderer.invoke("katz:vst3:audio", left, right, transport, events),
   getStatus: () => ipcRenderer.invoke("katz:vst3:status"),
-  unloadPlugin: () => ipcRenderer.invoke("katz:vst3:unload")
+  unloadPlugin: () => ipcRenderer.invoke("katz:vst3:unload"),
+  beginOfflineRender: sampleRate =>
+    ipcRenderer.invoke("katz:vst3:offline:start", sampleRate),
+  processOfflineAudioBlock: (sessionId, left, right, transport, events = []) =>
+    ipcRenderer.invoke(
+      "katz:vst3:offline:audio", sessionId, left, right, transport, events
+    ),
+  endOfflineRender: sessionId =>
+    ipcRenderer.invoke("katz:vst3:offline:stop", sessionId)
 }));
 
 

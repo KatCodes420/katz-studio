@@ -10,6 +10,7 @@ const types = fs.readFileSync("src/electron.d.ts", "utf8");
 const nativeBridge = fs.readFileSync(
   "native/vst3-host/src/audio-bridge.hpp", "utf8"
 );
+const nativeServer = fs.readFileSync("native/vst3-host/src/server.cpp", "utf8");
 
 let passed = 0;
 function test(name, callback) {
@@ -62,7 +63,7 @@ test("The worklet remains inserted between the mixer input and output", () => {
 
 test("Electron still applies a bounded native audio request queue", () => {
   assert.match(manager, /entry\.audioQueue\.length \+ \(entry\.audioInFlight \? 1 : 0\) >= 4/);
-  assert.match(manager, /frames > 512/);
+  assert.match(manager, /frames > maxBlock/);
 });
 
 test("VST3 audio IPC remains restricted to the trusted renderer", () => {
@@ -137,6 +138,65 @@ test("Electron and native host accept both bounded worklet event queues", () => 
   assert.match(
     nativeBridge,
     /ParameterChanges blockParameterChanges\(MaxParameterQueues\)/,
+  );
+});
+
+
+test("Offline host is separate from the live instance and restores the current plugin state", () => {
+  assert.match(manager, /const offlineHosts = new Map\(\)/);
+  assert.match(manager, /sendLine\(liveHost, "saveState"\)/);
+  assert.match(manager, /\[liveHost\.pluginPath, "--offline", String\(sampleRate\)\]/);
+  assert.match(manager, /result\.offline !== true/);
+  assert.match(manager, /loadState \$\{savedState\.component\} \$\{savedState\.controller\}/);
+  assert.match(manager, /result\.classId !== liveHost\.classId/);
+});
+
+test("Offline audio blocks honor the negotiated native block size", () => {
+  assert.match(manager, /const maxBlock = Number\.isInteger\(entry\.maxBlock\) \? entry\.maxBlock : 512/);
+  assert.match(manager, /frames > maxBlock/);
+  assert.match(manager, /processVst3OfflineAudioBlock/);
+  assert.match(manager, /offlineHosts\.get\(sessionId\)/);
+});
+
+test("Offline VST3 IPC is restricted to the trusted renderer", () => {
+  assert.match(main, /katz:vst3:offline:start[\s\S]*?assertTrustedVst3Sender\(event\)/);
+  assert.match(main, /katz:vst3:offline:audio[\s\S]*?assertTrustedVst3Sender\(event\)/);
+  assert.match(main, /katz:vst3:offline:stop[\s\S]*?assertTrustedVst3Sender\(event\)/);
+  assert.match(preload, /beginOfflineRender:[\s\S]*?katz:vst3:offline:start/);
+  assert.match(preload, /processOfflineAudioBlock:[\s\S]*?katz:vst3:offline:audio/);
+  assert.match(preload, /endOfflineRender:[\s\S]*?katz:vst3:offline:stop/);
+});
+
+test("Offline rendering sends instrument MIDI and sample-offset parameter automation", () => {
+  assert.match(studio, /event: \{ type: "parameter", id: parameterId, value \}/);
+  assert.match(studio, /event: \{\s*type: "noteOn"/);
+  assert.match(studio, /event: \{\s*type: "noteOff"/);
+  assert.match(studio, /sampleOffset: scheduled\.sample - blockStart/);
+});
+
+test("Native plugin processing happens before render-tail trimming", () => {
+  const processingIndex = studio.indexOf("await processOfflineVst3Buffer(");
+  const peakIndex = studio.indexOf("let peak = 0;", processingIndex);
+  assert.ok(processingIndex >= 0, "offline plugin processing is present");
+  assert.ok(peakIndex > processingIndex, "tail trimming follows plugin processing");
+});
+
+
+test("App shutdown closes offline sessions even after the live host exits", () => {
+  assert.match(manager, /offlineSessions: offlineHosts\.size/);
+  assert.match(main, /vst3Status\.running \|\| vst3Status\.offlineSessions > 0/);
+  assert.match(manager, /await Promise\.all\(entries\.map\(entry => stopHostEntry\(entry\)\)\)/);
+  assert.match(types, /offlineSessions: number/);
+});
+
+test("Offline Linux hosting skips X11 and retains the stdin command fallback", () => {
+  assert.match(
+    nativeServer,
+    /if \(processMode != Steinberg::Vst::kOffline\) \{\s*if \(const char\* displayName = std::getenv\("DISPLAY"\)\)/,
+  );
+  assert.match(
+    nativeServer,
+    /else \{\s*std::string fallbackLine;\s*while \(!shouldStop && std::getline\(std::cin, fallbackLine\)\)/,
   );
 });
 

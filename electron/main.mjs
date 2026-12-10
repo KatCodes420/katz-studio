@@ -10,6 +10,9 @@ import {
   scanVst3Plugins,
   sendVst3Command,
   processVst3AudioBlock,
+  beginVst3OfflineRender,
+  processVst3OfflineAudioBlock,
+  endVst3OfflineRender,
   stopVst3Host
 } from "./vst3-manager.mjs";
 
@@ -204,6 +207,26 @@ ipcMain.handle("katz:vst3:command", (event, request) => {
 ipcMain.handle("katz:vst3:audio", (event, left, right, transport, events) => {
   assertTrustedVst3Sender(event);
   return processVst3AudioBlock(left, right, transport, events);
+});
+
+ipcMain.handle("katz:vst3:offline:start", (event, sampleRate) => {
+  assertTrustedVst3Sender(event);
+  return beginVst3OfflineRender(sampleRate);
+});
+
+ipcMain.handle(
+  "katz:vst3:offline:audio",
+  (event, sessionId, left, right, transport, events) => {
+    assertTrustedVst3Sender(event);
+    return processVst3OfflineAudioBlock(
+      sessionId, left, right, transport, events
+    );
+  }
+);
+
+ipcMain.handle("katz:vst3:offline:stop", (event, sessionId) => {
+  assertTrustedVst3Sender(event);
+  return endVst3OfflineRender(sessionId);
 });
 
 ipcMain.handle("katz:vst3:status", event => {
@@ -442,7 +465,8 @@ if (!hasSingleInstance) {
   });
 
   app.on("before-quit", event => {
-    if (getVst3Status().running && !vst3ShutdownStarted) {
+    const vst3Status = getVst3Status();
+  if ((vst3Status.running || vst3Status.offlineSessions > 0) && !vst3ShutdownStarted) {
       event.preventDefault();
       vst3ShutdownStarted = true;
       void stopVst3Host().finally(() => app.quit());

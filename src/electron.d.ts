@@ -22,6 +22,21 @@ declare global {
     timeSigDenominator: number;
   }
 
+  type Vst3AudioEvent =
+    | {
+        sampleOffset: number;
+        type: "noteOn" | "noteOff";
+        channel?: number;
+        pitch: number;
+        velocity: number;
+      }
+    | {
+        sampleOffset: number;
+        type: "parameter";
+        id: number;
+        value: number;
+      };
+
   interface Vst3Response {
     ok: boolean;
     error?: string;
@@ -34,6 +49,10 @@ declare global {
     normalized?: number;
     plain?: number;
     audio?: boolean;
+    offline?: boolean;
+    sessionId?: string;
+    instrument?: boolean;
+    maxBlock?: number;
     editorOpen?: boolean;
     editorAttached?: boolean;
     parameterRevision?: number;
@@ -87,18 +106,33 @@ declare global {
         left: ArrayBuffer,
         right: ArrayBuffer,
         transport: Vst3TransportContext,
-        events?: Array<{
-          sampleOffset: number;
-          type: "noteOn" | "noteOff";
-          channel: number;
-          pitch: number;
-          velocity: number;
-        }>,
+        events?: Vst3AudioEvent[],
       ) => Promise<Vst3Response>;
+      beginOfflineRender: (
+        sampleRate: 44100 | 48000 | 96000,
+      ) => Promise<Vst3Response & {
+        offline: true;
+        sessionId: string;
+        classId: string;
+        instrument: boolean;
+        sampleRate: number;
+        maxBlock: number;
+      }>;
+      processOfflineAudioBlock: (
+        sessionId: string,
+        left: ArrayBuffer,
+        right: ArrayBuffer,
+        transport: Vst3TransportContext,
+        events?: Vst3AudioEvent[],
+      ) => Promise<Vst3Response>;
+      endOfflineRender: (
+        sessionId: string,
+      ) => Promise<{ ok: boolean; closed: boolean }>;
       getStatus: () => Promise<{
         running: boolean;
         loaded: boolean;
         audioReady: boolean;
+        offlineSessions: number;
         editorOpen: boolean;
         instrument: boolean;
         classId: string | null;
