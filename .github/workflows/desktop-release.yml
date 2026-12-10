@@ -1,6 +1,9 @@
 name: Desktop Build Artifacts
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
 
 permissions:
@@ -39,6 +42,20 @@ jobs:
         with:
           node-version: 24
           cache: npm
+
+      - name: Verify release tag matches package version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          expected="v${version}"
+          if [[ "$GITHUB_REF_NAME" != "$expected" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package version $expected"
+            exit 1
+          fi
+
+      - name: Run desktop artifact naming tests
+        run: npm run test:desktop-artifacts
 
       - name: Use npm with package allowScripts support
         run: npm install --global npm@12.2.3
@@ -101,6 +118,9 @@ jobs:
       - name: Build desktop package
         run: npm run ${{ matrix.script }} -- --${{ matrix.electron_arch }}
 
+      - name: Normalize and verify installer filenames
+        run: node scripts/normalize-desktop-artifacts.mjs "${{ matrix.id }}"
+
       - name: Upload installers
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -112,3 +132,52 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
+
+  release:
+    name: Create draft GitHub Release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out release notes
+        uses: actions/checkout@v7.0.1
+
+      - name: Download platform installers
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: katz-studio-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify all five release assets
+        shell: bash
+        run: |
+          expected=(
+            "KatZ.Studio-${GITHUB_REF_NAME#v}.AppImage"
+            "KatZ.Studio.Setup.${GITHUB_REF_NAME#v}.exe"
+            "KatZ.Studio.${GITHUB_REF_NAME#v}.exe"
+            "KatZ.Studio-${GITHUB_REF_NAME#v}-x64.dmg"
+            "KatZ.Studio-${GITHUB_REF_NAME#v}-arm64.dmg"
+          )
+          for file in "${expected[@]}"; do
+            if [[ ! -s "release-assets/$file" ]]; then
+              echo "::error::Missing release asset: $file"
+              exit 1
+            fi
+          done
+          echo "All five release assets are present."
+
+      - name: Create draft release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: KatZ Studio ${{ github.ref_name }}
+          draft: true
+          generate_release_notes: false
+          body_path: RELEASE_NOTES_0.5.0.md
+          files: release-assets/*
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

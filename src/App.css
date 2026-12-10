@@ -2070,6 +2070,48 @@
 
 
 /* KatZ Studio appearance themes */
+/* Light white-and-pink theme */
+.app-shell[data-theme="blossom"] {
+  --bg: #fff8fc;
+  --panel: #ffffff;
+  --panel-light: #fff0f7;
+  --border: #efd4e2;
+  --muted: #8d7181;
+  --text: #382838;
+  --accent: #e65396;
+  --accent-bg: #ffe2ef;
+  --accent-hover: #d33782;
+  --app-topbar: #ffffff;
+  --app-rail: #fff2f8;
+  --app-workspace: #fff9fc;
+  --app-canvas: #fffafd;
+  --app-canvas-dots: #edd2e0;
+  --app-brand-gradient: linear-gradient(135deg, #f58ab9, #c83b82);
+  --app-brand-text: #ffffff;
+  --app-selection-border: #d8629d;
+  --app-selection-text: #6e294a;
+}
+
+.app-shell[data-theme="blossom"] .topbar {
+  background: var(--app-topbar);
+  border-bottom-color: var(--border);
+}
+
+.app-shell[data-theme="blossom"] .brand-name strong,
+.app-shell[data-theme="blossom"] .document-title {
+  color: var(--text);
+}
+
+.app-shell[data-theme="blossom"] .brand-name span,
+.app-shell[data-theme="blossom"] .save-indicator {
+  color: var(--muted);
+}
+
+.app-shell[data-theme="blossom"] .document-format {
+  border-color: var(--border);
+  color: var(--muted);
+}
+
 .app-shell[data-theme="midnight"] {
   --bg: #10131d; --panel: #171b28; --panel-light: #1d2232;
   --border: #292f41; --muted: #858da4; --text: #e6e9f2;
@@ -2872,4 +2914,172 @@
 .gradient-editor input:disabled,
 .gradient-editor select:disabled {
   opacity: 0.45;
+}
+
+/* 0.5.0 mobile workspace refinements */
+@media (max-width: 760px) {
+  .app-shell .topbar {
+    height: auto;
+    min-height: 100px;
+    flex-shrink: 0;
+    padding: 7px 10px 8px;
+    gap: 7px;
+    flex-wrap: wrap;
+    justify-content: space-between;
+  }
+
+  .app-shell .brand {
+    order: 0;
+    flex: 0 0 auto;
+    min-width: 0;
+    gap: 8px;
+  }
+
+  .app-shell .topbar-actions {
+    order: 1;
+    flex: 0 0 auto;
+    margin-left: auto;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .app-shell .document-title {
+    display: none;
+  }
+
+  .app-shell .workspace-mode-switch {
+    order: 2;
+    flex: 1 0 100%;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    overflow-x: auto;
+    justify-content: flex-start;
+    scrollbar-width: none;
+  }
+
+  .app-shell .workspace-mode-switch::-webkit-scrollbar {
+    display: none;
+  }
+
+  .app-shell .workspace-mode-button {
+    flex: 1 0 auto;
+    min-height: 40px;
+    padding: 0 11px;
+    white-space: nowrap;
+  }
+
+  .app-shell .editor-layout {
+    min-height: 0;
+    grid-template-columns: 52px minmax(0, 1fr);
+  }
+
+  .app-shell .layers-panel,
+  .app-shell .inspector {
+    display: none;
+  }
+
+  .app-shell .tool-rail {
+    min-width: 0;
+    padding: 8px 0;
+    gap: 8px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .app-shell .tool-rail button {
+    min-width: 40px;
+    min-height: 40px;
+  }
+
+  .app-shell .workspace {
+    width: 100%;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .app-shell .workspace-heading {
+    height: auto;
+    min-height: 48px;
+    flex-wrap: wrap;
+    gap: 7px;
+    padding: 7px 9px;
+  }
+
+  .app-shell .workspace-heading > div {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .app-shell .viewport-controls {
+    max-width: 100%;
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    overflow-x: auto;
+    scrollbar-width: thin;
+  }
+
+  .app-shell .canvas-stage {
+    min-width: 0;
+    padding: 8px;
+    overscroll-behavior: contain;
+  }
+
+  .app-shell .kc-options-popover {
+    right: 0;
+    width: min(312px, calc(100vw - 76px));
+    max-height: min(65dvh, 480px);
+    overflow-y: auto;
+  }
+
+  .app-shell .export-button {
+    min-height: 38px;
+    padding: 0 9px;
+  }
+}
+
+@media (max-width: 420px) {
+  .app-shell .topbar {
+    min-height: 94px;
+  }
+
+  .app-shell .brand-mark {
+    width: 32px;
+    height: 32px;
+  }
+
+  .app-shell .brand-name strong {
+    font-size: 14px;
+  }
+
+  .app-shell .topbar-actions {
+    gap: 4px;
+  }
+
+  .app-shell .export-button {
+    padding: 0 7px;
+    font-size: 10px;
+  }
+
+  .app-shell .workspace-mode-button {
+    min-height: 42px;
+    padding: 0 9px;
+    font-size: 10px;
+  }
+
+  .app-shell .editor-layout {
+    grid-template-columns: 50px minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 760px) and (max-height: 560px) {
+  .app-shell .topbar {
+    min-height: 88px;
+    padding-top: 4px;
+    padding-bottom: 4px;
+  }
+
+  .app-shell .workspace-mode-button {
+    min-height: 34px;
+  }
 }

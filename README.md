@@ -4,17 +4,18 @@
 
 A local-first creative workspace for music composition, vector drawing, 2D animation, and multitrack video and audio editing.
 
-**Latest release: 0.4.0** · [Downloads](https://github.com/KatCodes420/katz-studio/releases)
+**Application version: 0.5.0** · [Downloads](https://github.com/KatCodes420/katz-studio/releases)
 
-## What's New in 0.4.0
+## What's New in 0.5.0
 
-- **Music Studio:** Eight-bar arrangements, independent drum and melody clips, and a 16-step sequencer with tempo, swing and metronome controls.
-- **Piano Roll and MIDI:** Note editing, quantization, velocity controls, MIDI import and export.
-- **Synthesizer and mixer:** ADSR envelopes, oscillator layering, presets, volume, pan and effect sends.
-- **Audio effects and automation:** Delay, reverb, EQ, compressor and automation lanes.
-- **Samples and plugins:** WAV loading, trimming, volume, slicing and VST3 plugin integration through the native host.
-- **Playback workflow:** Sticky transport toolbar and Spacebar Play/Stop shortcut.
-- **Desktop packages:** Linux AppImage, Windows installer and portable executable, macOS Intel DMG and Apple Silicon DMG.
+- **Asset workflow:** New Asset Browser and Command Center, with shared asset handoff between creative workspaces.
+- **Drawing and animation:** Improved selection, clipboard, history, image placement, layer appearance controls, and animation workflows.
+- **Music Studio security:** Native desktop vault with ML-KEM-1024 key encapsulation, HKDF-SHA-512, AES-256-GCM encryption, and scrypt-based passphrase protection.
+- **Encrypted recovery:** Encrypted autosaves, recovery snapshots, project exports, and portable vault backup and restore in the desktop app.
+- **Video Studio:** Multi-clip editing, transitions, nested sequences, color scopes, and render-queue improvements.
+- **Persistent video workspace:** Preview zoom and timeline height preferences survive application restarts.
+- **Mobile appearance:** Blossom, a light white-and-pink theme, plus improved phone-width workspace layout and touch targets.
+- **Desktop distribution:** Linux x64 AppImage, Windows x64 installer and portable EXE, macOS Intel x64 DMG, and Apple Silicon ARM64 DMG.
 
 ## Other creative tools
 

@@ -159,6 +159,7 @@ const UI_SCALE_PRESETS = [
 ] as const;
 
 const APP_THEMES = [
+  { id: "blossom", label: "Blossom", kind: "Solid", swatch: "linear-gradient(135deg, #fff8fc 0 70%, #e65396 70%)" },
   { id: "midnight", label: "Midnight", kind: "Solid", swatch: "linear-gradient(135deg, #10131d 0 70%, #8797ff 70%)" },
   { id: "sapphire", label: "Sapphire", kind: "Solid", swatch: "linear-gradient(135deg, #0e1726 0 70%, #69b9ff 70%)" },
   { id: "amethyst", label: "Amethyst", kind: "Solid", swatch: "linear-gradient(135deg, #160f22 0 70%, #c08aff 70%)" },
@@ -687,13 +688,25 @@ function App() {
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [appTheme, setAppTheme] = useState<AppTheme>(() => {
     try {
-      const saved = window.localStorage.getItem("katz-studio.theme");
+      const themeKey = "katz-studio.theme";
+      const migrationKey = "katz-studio.theme.blossom-default-v1";
+      let saved = window.localStorage.getItem(themeKey);
+
+      if (window.localStorage.getItem(migrationKey) !== "1") {
+        // Midnight was the previous first-run default; move that default to Blossom.
+        if (!saved || saved === "midnight") {
+          saved = "blossom";
+          window.localStorage.setItem(themeKey, saved);
+        }
+        window.localStorage.setItem(migrationKey, "1");
+      }
+
       return saved === "classic-inverted" ||
         APP_THEMES.some(item => item.id === saved)
         ? saved as AppTheme
-        : "midnight";
+        : "blossom";
     } catch {
-      return "midnight";
+      return "blossom";
     }
   });
 

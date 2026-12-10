@@ -1,7 +1,7 @@
 {
   "name": "katz-studio",
   "private": true,
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -40,7 +40,8 @@
     "test:music-vault": "node --check electron/music-vault.mjs && node --check electron/ipc-security.mjs && node --check electron/main.mjs && node --check electron/preload.cjs && ELECTRON_RUN_AS_NODE=1 ./node_modules/.bin/electron scripts/test-music-vault.mjs && node scripts/test-electron-security.mjs && npm run test:music && npm run build && npm run lint && npm run test:music-vault-e2e",
     "test:music-vault-e2e": "node scripts/test-music-vault-e2e.mjs",
     "test:video-workspace": "node scripts/test-video-workspace-preferences.cjs",
-    "test:music-vault-ui-security": "node scripts/test-music-vault-ui-security.mjs"
+    "test:music-vault-ui-security": "node scripts/test-music-vault-ui-security.mjs",
+    "test:desktop-artifacts": "node scripts/test-desktop-artifact-names.cjs"
   },
   "dependencies": {
     "fflate": "^0.8.3",
