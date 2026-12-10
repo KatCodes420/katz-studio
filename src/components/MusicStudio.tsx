@@ -3,6 +3,7 @@ import { AudioLines, Circle, Minus, Play, Plus, RotateCcw, Square, Volume2, Undo
 import "./MusicStudio.css";
 import { Vst3Panel, type Vst3SavedState } from "./Vst3Panel";
 import { createWavBlob, downloadAudio, encodeFlac } from "../music/export";
+import { createStoredZip } from "../music/zip";
 import {
   MUSIC_BARS,
   MUSIC_STEPS as STEPS,
@@ -11,16 +12,23 @@ import {
   clampMusicMasterVolume,
   clampMusicSwing,
   cloneMusicBar,
+  copyMusicBarGroup,
+  pasteMusicBarGroup,
+  duplicateMusicBarGroup,
+  clearMusicBarGroup,
   createDefaultMusicPattern,
+  createMusicStemMixer,
   createEmptyMusicPattern,
   getMusicNoteFrequency,
   MUSIC_BUILT_IN_PRESETS,
   getMusicAutomationValue,
+  getMusicArrangementPlaybackStep,
   getMusicNotesForStep,
   getMusicStepDuration,
   getMusicStepTime,
   getMusicTapBpm,
   getMusicTracksForStep,
+  getMusicSampleSliceBounds,
   parseMusicProject,
   toggleMusicBar,
   toggleMusicNote,
@@ -29,6 +37,7 @@ import {
   toggleMusicStep,
   updateMusicNote,
   type MusicNote,
+  type MusicBarClipboardItem,
   type MusicAutomationPoint,
   type MusicAutomationTarget,
   type MusicDrumSampleSettings,
@@ -37,15 +46,47 @@ import {
   type MusicProject as Project,
   type MusicTrack as Track,
 } from "../music/model";
+import {
+  parseMusicStudioPreferences,
+  type MusicStudioPreferences,
+} from "../music/preferences";
+import { STUDIO_COMMAND_EVENT, type StudioCommandRequest } from "../shortcuts/registry";
+import { selectRange, toggleSelection } from "../shared/selection";
+import { appendIndexedHistory, stepIndexedHistory } from "../shared/history";
+import { loadRecoverySnapshot, saveRecoverySnapshot } from "../storage/recovery";
+import { isRecoveryNewer } from "../storage/recoveryModel";
 
+import {
+  STUDIO_ASSET_USE_EVENT,
+  fetchStudioAssetFile,
+  type StudioAssetUseRequest,
+} from "../studioAssetEvents";
+
+const PREFERENCES_STORAGE_KEY = "katz-studio.music-studio-preferences.v1";
 const STORAGE_KEY = "katz-studio.music-project.v1";
 const RECOVERY_KEY = "katz-studio.music-project.recovery.v1";
 const SESSION_KEY = "katz-studio.music-project.session.v1";
+const PRIMARY_SAVED_AT_KEY = "katz-studio.music-project.saved-at.v1";
+
+type MusicRecoveryPayload = {
+  project: Project;
+  vst3States: Vst3SavedState[];
+};
 function loadProject(): Project {
   try {
     return parseMusicProject(window.localStorage.getItem(STORAGE_KEY));
   } catch {
     return parseMusicProject(null);
+  }
+}
+
+function loadStudioPreferences(): MusicStudioPreferences {
+  try {
+    return parseMusicStudioPreferences(
+      window.localStorage.getItem(PREFERENCES_STORAGE_KEY),
+    );
+  } catch {
+    return parseMusicStudioPreferences(null);
   }
 }
 
@@ -566,6 +607,27 @@ async function decodeDrumSamples(
   return decoded;
 }
 
+function createSampleSlice(
+  context: BaseAudioContext,
+  source: AudioBuffer,
+  sliceCount: number,
+  sliceIndex: number,
+): AudioBuffer {
+  const bounds = getMusicSampleSliceBounds(source.length, sliceCount, sliceIndex);
+  if (!bounds) throw new Error("The selected sample slice is invalid.");
+
+  const channels = Math.max(1, Math.min(2, source.numberOfChannels));
+  const result = context.createBuffer(
+    channels, bounds.end - bounds.start, source.sampleRate,
+  );
+  for (let channel = 0; channel < channels; channel += 1) {
+    result.getChannelData(channel).set(
+      source.getChannelData(channel).subarray(bounds.start, bounds.end),
+    );
+  }
+  return result;
+}
+
 function playHit(
   context: BaseAudioContext,
   noise: AudioBuffer,
@@ -794,15 +856,29 @@ function updateMusicPlayhead(root: HTMLElement | null, bar: number, step: number
   root.querySelector(`[data-bar="${bar}"]`)?.classList.add("is-playhead");
 }
 
+const IS_ELECTRON_RUNTIME =
+  typeof navigator !== "undefined" && /\bElectron\//.test(navigator.userAgent);
+
 export default function MusicStudio() {
   const [project, setProject] = useState<Project>(loadProject);
+  const [vaultGate, setVaultGate] = useState<
+    "checking" | "setup" | "locked" | "unlocked" | "unavailable" | "error"
+  >(window.katzMusicVault ? "checking" : (IS_ELECTRON_RUNTIME ? "error" : "unavailable"));
+  const [vaultPassphrase, setVaultPassphrase] = useState("");
+  const [vaultPassphraseConfirm, setVaultPassphraseConfirm] = useState("");
+  const [vaultBusy, setVaultBusy] = useState(false);
+  const [vaultError, setVaultError] = useState("");
+  const [recoveryReady, setRecoveryReady] = useState(false);
+  const [preferences, setPreferences] = useState<MusicStudioPreferences>(loadStudioPreferences);
+  const exportSampleRate = preferences.exportSampleRate;
   const [selectedBar, setSelectedBar] = useState(0);
   const [selectedBars, setSelectedBars] = useState<number[]>([0]);
+  const selectionAnchorRef = useRef(0);
   const [selectedTemplateId, setSelectedTemplateId] = useState("hip-hop");
   const [selectedAutomationTarget, setSelectedAutomationTarget] =
     useState<MusicAutomationTarget>("masterVolume");
   const [dropTargetBar, setDropTargetBar] = useState<number | null>(null);
-  const [clipClipboard, setClipClipboard] = useState<Project["bars"][number] | null>(null);
+  const [clipClipboard, setClipClipboard] = useState<MusicBarClipboardItem[] | null>(null);
   const [selectedInstrumentPreset, setSelectedInstrumentPreset] = useState("manual");
   const [newInstrumentPresetName, setNewInstrumentPresetName] = useState("My Preset");
   const { bpm, swing, metronome, masterVolume, drumSamples, drumSampleSettings, arrangement, mixer, instrument, effects } = project;
@@ -812,10 +888,17 @@ export default function MusicStudio() {
   );
   const { pattern, notes } = activeClip;
   const [playing, setPlaying] = useState(false);
+  const [loopEnabled, setLoopEnabled] = useState(false);
+  const [loopStartBar, setLoopStartBar] = useState(0);
+  const [loopEndBar, setLoopEndBar] = useState(MUSIC_BARS - 1);
+  const [sampleSliceSource, setSampleSliceSource] = useState<AudioBuffer | null>(null);
+  const [sampleSliceSourceName, setSampleSliceSourceName] = useState("");
+  const [sampleSliceCount, setSampleSliceCount] = useState(4);
+  const [sampleSliceIndex, setSampleSliceIndex] = useState(0);
+  const [sampleSliceTarget, setSampleSliceTarget] = useState<Track>("kick");
 
   const [audioError, setAudioError] = useState("");
-  const [exporting, setExporting] = useState<"wav" | "flac" | "stem" | "bar" | null>(null);
-  const [exportSampleRate, setExportSampleRate] = useState(44100);
+  const [exporting, setExporting] = useState<"wav" | "flac" | "stem" | "stems" | "bar" | null>(null);
   const [exportBitDepth, setExportBitDepth] = useState<16 | 24 | 32>(16);
   const [exportStemTrack, setExportStemTrack] = useState<MusicMixerTrack>("kick");
   const [exportError, setExportError] = useState("");
@@ -841,6 +924,7 @@ export default function MusicStudio() {
   const barsRef = useRef(project.bars);
   const instrumentRef = useRef(instrument);
   const arrangementRef = useRef(arrangement);
+  const loopSettingsRef = useRef({ enabled: false, start: 0, end: MUSIC_BARS - 1 });
   const uiTimersRef = useRef(new Set<number>());
   const projectFileInputRef = useRef<HTMLInputElement | null>(null);
   const midiFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -848,6 +932,8 @@ export default function MusicStudio() {
   const recordDestinationRef = useRef<MediaStreamAudioDestinationNode | null>(null);
   const projectHistoryRef = useRef<Project[]>([project]);
   const historyIndexRef = useRef(0);
+  const autosaveRevisionRef = useRef(0);
+  const autosaveQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   const commitProject = useCallback((updater: (current: Project) => Project) => {
     const current = projectHistoryRef.current[historyIndexRef.current];
@@ -855,12 +941,13 @@ export default function MusicStudio() {
     const next = updater(current);
     if (next === current) return;
 
-    const history = projectHistoryRef.current.slice(0, historyIndexRef.current + 1);
-    history.push(next);
-    if (history.length > 101) history.shift();
+    const history = appendIndexedHistory(
+      { entries: projectHistoryRef.current, index: historyIndexRef.current },
+      next,
+    );
 
-    projectHistoryRef.current = history;
-    historyIndexRef.current = history.length - 1;
+    projectHistoryRef.current = history.entries;
+    historyIndexRef.current = history.index;
     setProject(next);
     setHistoryAvailability({
       canUndo: historyIndexRef.current > 0,
@@ -869,9 +956,14 @@ export default function MusicStudio() {
   }, []);
 
   const undoProject = useCallback(() => {
-    if (historyIndexRef.current <= 0) return;
-    historyIndexRef.current -= 1;
-    setProject(projectHistoryRef.current[historyIndexRef.current]);
+    const result = stepIndexedHistory(
+      { entries: projectHistoryRef.current, index: historyIndexRef.current },
+      -1,
+    );
+    if (result.snapshot === null) return;
+
+    historyIndexRef.current = result.history.index;
+    setProject(result.snapshot);
     setHistoryAvailability({
       canUndo: historyIndexRef.current > 0,
       canRedo: historyIndexRef.current < projectHistoryRef.current.length - 1,
@@ -879,9 +971,14 @@ export default function MusicStudio() {
   }, []);
 
   const redoProject = useCallback(() => {
-    if (historyIndexRef.current >= projectHistoryRef.current.length - 1) return;
-    historyIndexRef.current += 1;
-    setProject(projectHistoryRef.current[historyIndexRef.current]);
+    const result = stepIndexedHistory(
+      { entries: projectHistoryRef.current, index: historyIndexRef.current },
+      1,
+    );
+    if (result.snapshot === null) return;
+
+    historyIndexRef.current = result.history.index;
+    setProject(result.snapshot);
     setHistoryAvailability({
       canUndo: historyIndexRef.current > 0,
       canRedo: historyIndexRef.current < projectHistoryRef.current.length - 1,
@@ -924,9 +1021,17 @@ export default function MusicStudio() {
     barsRef.current = project.bars;
     instrumentRef.current = instrument;
     arrangementRef.current = arrangement;
+    loopSettingsRef.current = {
+      enabled: loopEnabled,
+      start: loopStartBar,
+      end: loopEndBar,
+    };
     automationRef.current = project.automation;
     masterVolumeRef.current = masterVolume;
-  }, [bpm, swing, metronome, project.bars, arrangement, instrument, project.automation, masterVolume]);
+  }, [
+    bpm, swing, metronome, project.bars, arrangement, instrument,
+    project.automation, masterVolume, loopEnabled, loopStartBar, loopEndBar,
+  ]);
 
   useEffect(() => {
     mixerRef.current = mixer;
@@ -958,67 +1063,37 @@ export default function MusicStudio() {
     if (mixerNodesRef.current) applyEffectsSettings(mixerNodesRef.current, effects);
   }, [effects]);
 
-  // Detect an interrupted previous session and offer the latest recovery snapshot.
   useEffect(() => {
-    let recoveryTimer: number | undefined;
+    const bridge = window.katzMusicVault;
+    if (!bridge) return;
+
+    let active = true;
+    void bridge.getStatus().then((status) => {
+      if (!active) return;
+      setVaultGate(status.configured
+        ? (status.unlocked ? "unlocked" : "locked")
+        : "setup");
+    }).catch((error) => {
+      if (!active) return;
+      setVaultError(error instanceof Error ? error.message : "Could not read vault status.");
+      setVaultGate("error");
+    });
+
+    return () => { active = false; };
+  }, []);
+
+  // Detect an interrupted session and offer a newer IndexedDB recovery snapshot.
+  useEffect(() => {
+    if ((IS_ELECTRON_RUNTIME || window.katzMusicVault) && vaultGate !== "unlocked") return;
+    let active = true;
+    let previousSessionWasActive = false;
+
     try {
-      const previousSessionWasActive =
+      previousSessionWasActive =
         window.localStorage.getItem(SESSION_KEY) === "active";
-
-      if (previousSessionWasActive) {
-        const rawSnapshot = window.localStorage.getItem(RECOVERY_KEY);
-        if (rawSnapshot) {
-          const snapshot: unknown = JSON.parse(rawSnapshot);
-
-          if (
-            snapshot &&
-            typeof snapshot === "object" &&
-            "project" in snapshot &&
-            snapshot.project
-          ) {
-            const recovered = parseMusicProject(
-              JSON.stringify(snapshot.project)
-            );
-            const savedAt =
-              "savedAt" in snapshot && typeof snapshot.savedAt === "string"
-                ? new Date(snapshot.savedAt).toLocaleString()
-                : "the previous session";
-
-            const shouldRecover = window.confirm(
-              `KatZ Studio did not close normally.\\n\\n` +
-              `A recovery snapshot from ${savedAt} is available.\\n\\n` +
-              `Restore the recovered project?`
-            );
-
-            if (shouldRecover) {
-              projectHistoryRef.current = [recovered];
-              historyIndexRef.current = 0;
-              const recovery = snapshot as Record<string, unknown>;
-              const recoveryProject = recovery.project &&
-                typeof recovery.project === "object"
-                ? recovery.project as Record<string, unknown> : {};
-              vst3ProjectStatesRef.current = parseSavedVst3States(
-                recovery.vst3States ??
-                recoveryProject.vst3States ??
-                recoveryProject.vst3
-              );
-              recoveryTimer = window.setTimeout(() => {
-                setProject(recovered);
-                setVst3StateRevision(revision => revision + 1);
-              }, 0);
-            }
-          }
-        }
-      }
-
       window.localStorage.setItem(SESSION_KEY, "active");
     } catch {
-      // Recovery storage is optional; the normal project remains available.
-      try {
-        window.localStorage.setItem(SESSION_KEY, "active");
-      } catch {
-        // Ignore storage failures; recovery storage is optional.
-      }
+      // Session markers are optional.
     }
 
     const markSessionClosed = () => {
@@ -1030,39 +1105,253 @@ export default function MusicStudio() {
     };
 
     window.addEventListener("beforeunload", markSessionClosed);
-    return () => {
-      window.removeEventListener("beforeunload", markSessionClosed);
-      if (recoveryTimer !== undefined) {
-        window.clearTimeout(recoveryTimer);
+
+    void (async () => {
+      try {
+        if (previousSessionWasActive) {
+          let recovery = await loadRecoverySnapshot<
+            MusicRecoveryPayload | { encryptedEnvelope: string }
+          >(RECOVERY_KEY);
+          let recoveryPayload: MusicRecoveryPayload | null = null;
+
+          // Migrate recovery snapshots written by older versions to localStorage.
+          if (!recovery) {
+            const rawLegacy = window.localStorage.getItem(RECOVERY_KEY);
+            if (rawLegacy) {
+              try {
+                const legacy: unknown = JSON.parse(rawLegacy);
+                if (
+                  legacy &&
+                  typeof legacy === "object" &&
+                  "project" in legacy &&
+                  legacy.project &&
+                  typeof legacy.project === "object"
+                ) {
+                  const legacyRecord = legacy as Record<string, unknown>;
+                  const legacyProject = legacy.project as Record<string, unknown>;
+                  const parsedTime = typeof legacyRecord.savedAt === "string"
+                    ? Date.parse(legacyRecord.savedAt)
+                    : typeof legacyRecord.savedAt === "number"
+                      ? legacyRecord.savedAt
+                      : Date.now();
+                  const savedAt = Number.isFinite(parsedTime) && parsedTime > 0
+                    ? parsedTime
+                    : Date.now();
+
+                  const payload: MusicRecoveryPayload = {
+                    project: parseMusicProject(JSON.stringify(legacy.project)),
+                    vst3States: parseSavedVst3States(
+                      legacyRecord.vst3States ??
+                      legacyProject.vst3States ??
+                      legacyProject.vst3,
+                    ),
+                  };
+
+                  const bridge = window.katzMusicVault;
+                  const storedData = bridge
+                    ? { encryptedEnvelope: await bridge.encryptText(JSON.stringify(payload)) }
+                    : payload;
+                  await saveRecoverySnapshot(RECOVERY_KEY, storedData, savedAt);
+                  recovery = {
+                    version: 1,
+                    savedAt,
+                    data: storedData,
+                  };
+                  recoveryPayload = payload;
+                }
+              } catch {
+                // Leave an unreadable legacy snapshot untouched.
+              }
+            }
+          }
+
+          if (recovery?.data) {
+            if ("encryptedEnvelope" in recovery.data) {
+              const bridge = window.katzMusicVault;
+              if (!bridge) throw new Error("The native vault is required for encrypted recovery.");
+
+              const decoded: unknown = JSON.parse(
+                await bridge.decryptText(recovery.data.encryptedEnvelope),
+              );
+              if (
+                !decoded || typeof decoded !== "object" || Array.isArray(decoded) ||
+                !("project" in decoded) || !decoded.project ||
+                typeof decoded.project !== "object"
+              ) {
+                throw new Error("The encrypted recovery snapshot is invalid.");
+              }
+
+              const record = decoded as Record<string, unknown>;
+              recoveryPayload = {
+                project: parseMusicProject(JSON.stringify(record.project)),
+                vst3States: parseSavedVst3States(record.vst3States),
+              };
+            } else if ("project" in recovery.data) {
+              recoveryPayload = recovery.data;
+
+              // Upgrade older plaintext IndexedDB snapshots after the vault is unlocked.
+              const bridge = window.katzMusicVault;
+              if (bridge) {
+                const encryptedEnvelope = await bridge.encryptText(
+                  JSON.stringify(recoveryPayload),
+                );
+                const storedData = { encryptedEnvelope };
+                await saveRecoverySnapshot(
+                  RECOVERY_KEY,
+                  storedData,
+                  recovery.savedAt,
+                );
+                recovery = {
+                  version: 1,
+                  savedAt: recovery.savedAt,
+                  data: storedData,
+                };
+              }
+            }
+          }
+
+          if (active && recovery && recoveryPayload?.project) {
+            const primaryTime = Number(
+              window.localStorage.getItem(PRIMARY_SAVED_AT_KEY) ?? 0,
+            );
+            const primarySavedAt = Number.isFinite(primaryTime)
+              ? Math.max(0, primaryTime)
+              : 0;
+
+            if (isRecoveryNewer(recovery, primarySavedAt)) {
+              const recovered = parseMusicProject(
+                JSON.stringify(recoveryPayload.project),
+              );
+              const savedAt = new Date(recovery.savedAt).toLocaleString();
+
+              const shouldRecover = window.confirm(
+                `KatZ Studio did not close normally.\\n\\n` +
+                `A recovery snapshot from ${savedAt} is available.\\n\\n` +
+                `Restore the recovered project?`,
+              );
+
+              if (shouldRecover) {
+                projectHistoryRef.current = [recovered];
+                historyIndexRef.current = 0;
+
+                const recoveryProject = recoveryPayload.project as unknown as
+                  Record<string, unknown>;
+                vst3ProjectStatesRef.current = parseSavedVst3States(
+                  recoveryPayload.vst3States ??
+                  recoveryProject.vst3States ??
+                  recoveryProject.vst3,
+                );
+
+                setProject(recovered);
+                setVst3StateRevision(revision => revision + 1);
+              }
+            }
+          }
+        }
+      } catch {
+        console.warn("Music recovery check failed.");
+      } finally {
+        if (active) setRecoveryReady(true);
       }
+    })();
+
+    return () => {
+      active = false;
+      window.removeEventListener("beforeunload", markSessionClosed);
       markSessionClosed();
     };
-  }, []);
+  }, [vaultGate]);
 
-  // Maintain the normal autosave and a separate timestamped recovery snapshot.
+  // Maintain the primary localStorage save and an independent IndexedDB recovery copy.
   useEffect(() => {
-    const vst3States = vst3ProjectStatesRef.current;
+    const bridge = window.katzMusicVault;
+    if (!recoveryReady || ((IS_ELECTRON_RUNTIME || bridge) && vaultGate !== "unlocked")) return;
+
+    const revision = ++autosaveRevisionRef.current;
+    const vst3States = [...vst3ProjectStatesRef.current];
+    const savedAt = Date.now();
     const serialized = JSON.stringify({ ...project, vst3States });
+    const recoveryPayload: MusicRecoveryPayload = { project, vst3States };
 
-    try {
-      window.localStorage.setItem(STORAGE_KEY, serialized);
-    } catch {
-      // Keep recovery storage independent from normal project autosave.
-    }
+    const persist = async () => {
+      if (revision !== autosaveRevisionRef.current) return;
 
+      if (bridge) {
+        const encryptedEnvelope = await bridge.encryptText(serialized);
+        if (revision !== autosaveRevisionRef.current) return;
+
+        try {
+          window.localStorage.setItem(STORAGE_KEY, encryptedEnvelope);
+          window.localStorage.setItem(PRIMARY_SAVED_AT_KEY, String(savedAt));
+        } catch {
+          // The independent IndexedDB recovery copy may still succeed.
+        }
+
+        await saveRecoverySnapshot(
+          RECOVERY_KEY,
+          { encryptedEnvelope },
+          savedAt,
+        );
+      } else {
+        await saveRecoverySnapshot(RECOVERY_KEY, recoveryPayload, savedAt);
+        if (revision !== autosaveRevisionRef.current) return;
+
+        try {
+          window.localStorage.setItem(STORAGE_KEY, serialized);
+          window.localStorage.setItem(PRIMARY_SAVED_AT_KEY, String(savedAt));
+        } catch {
+          // The independent IndexedDB recovery copy may still succeed.
+        }
+      }
+
+      if (revision === autosaveRevisionRef.current) {
+        try {
+          window.localStorage.removeItem(RECOVERY_KEY);
+        } catch {
+          // Ignore optional legacy cleanup failures.
+        }
+      }
+    };
+
+    autosaveQueueRef.current = autosaveQueueRef.current
+      .then(persist, persist)
+      .catch(() => {
+        console.warn("Music project autosave failed.");
+      });
+
+    return () => {
+      if (autosaveRevisionRef.current === revision) {
+        autosaveRevisionRef.current += 1;
+      }
+    };
+  }, [project, vst3StateRevision, recoveryReady, vaultGate]);
+
+
+  useEffect(() => {
     try {
       window.localStorage.setItem(
-        RECOVERY_KEY,
-        JSON.stringify({
-          savedAt: new Date().toISOString(),
-          project,
-          vst3States,
-        }),
+        PREFERENCES_STORAGE_KEY,
+        JSON.stringify(preferences),
       );
     } catch {
-      // Recovery snapshots may exceed available browser storage.
+      // Preferences storage is optional.
     }
-  }, [project, vst3StateRevision]);
+  }, [preferences]);
+
+  useEffect(() => {
+    const context = contextRef.current;
+    if (!context || context.state === "closed") return;
+
+    const nodes = mixerNodesRef.current;
+    if (nodes) disconnectVst3Processor(nodes);
+
+    contextRef.current = null;
+    noiseRef.current = null;
+    mixerNodesRef.current = null;
+    drumSamplesRef.current = { kick: null, snare: null, hat: null };
+
+    void context.close().catch(() => undefined);
+  }, [preferences.latencyMode]);
 
   const setTempo = (value: number) =>
     commitProject((current) => ({ ...current, bpm: clampMusicBpm(value) }));
@@ -1247,20 +1536,49 @@ export default function MusicStudio() {
   const cloneClip = (clip: Project["bars"][number]): Project["bars"][number] =>
     cloneMusicBar(clip);
 
-  const copySelectedClip = useCallback(
-    () => setClipClipboard(cloneMusicBar(activeClip)),
-    [activeClip],
-  );
+  const copySelectedClip = useCallback(() => {
+    setClipClipboard(
+      copyMusicBarGroup(project.bars, project.arrangement, selectedBars)
+    );
+  }, [project.bars, project.arrangement, selectedBars]);
 
   const pasteClip = useCallback(() => {
-    if (!clipClipboard) return;
+    if (!clipClipboard?.length) return;
 
+    const targets = clipClipboard.map((item) => selectedBar + item.offset);
+    if (targets.some((index) => index < 0 || index >= MUSIC_BARS)) {
+      setAudioError("The copied bar group does not fit at this position.");
+      return;
+    }
+
+    const labels = targets.map((index) => index + 1).join(", ");
+    if (!window.confirm(`Replace the content of bar(s) ${labels}?`)) return;
+
+    let pastedTargets: number[] = [];
     commitProject((current) => {
-      const bars = current.bars.map((bar, index) =>
-        index === selectedBar ? cloneMusicBar(clipClipboard) : bar
+      const result = pasteMusicBarGroup(
+        current.bars,
+        current.arrangement,
+        clipClipboard,
+        selectedBar,
       );
-      return { ...current, bars, pattern: bars[0].pattern, notes: bars[0].notes };
+      if (!result) return current;
+
+      pastedTargets = result.targetIndices;
+      return {
+        ...current,
+        bars: result.bars,
+        arrangement: result.arrangement,
+        pattern: result.bars[0].pattern,
+        notes: result.bars[0].notes,
+      };
     });
+
+    if (pastedTargets.length) {
+      setSelectedBars(pastedTargets);
+      setSelectedBar(pastedTargets[0]);
+      setAudioError("");
+    }
   }, [clipClipboard, selectedBar, commitProject]);
 
   const moveClipBetweenBars = (sourceIndex: number, destinationIndex: number) => {
@@ -1317,26 +1635,66 @@ export default function MusicStudio() {
     return { ...current, bars };
   });
 
+  const updateClipTrimFromPointer = (
+    index: number,
+    edge: "startStep" | "endStep",
+    clientX: number,
+    track: HTMLElement | null,
+  ) => {
+    const bounds = track?.getBoundingClientRect();
+    if (!bounds || bounds.width <= 0) return;
+
+    const progress = Math.max(0, Math.min(1, (clientX - bounds.left) / bounds.width));
+    const step = Math.round(progress * STEPS);
+    updateClipTrim(index, edge === "startStep"
+      ? { startStep: step }
+      : { endStep: step });
+  };
+
+  const adjustClipTrimFromKey = (
+    index: number,
+    edge: "startStep" | "endStep",
+    key: string,
+  ) => {
+    const clip = project.bars[index];
+    if (!clip) return;
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) return;
+
+    const isStart = edge === "startStep";
+    const current = isStart ? clip.startStep : clip.endStep;
+    const minimum = isStart ? 0 : clip.startStep + 1;
+    const maximum = isStart ? clip.endStep - 1 : STEPS;
+    const next = key === "Home" ? minimum
+      : key === "End" ? maximum
+      : key === "ArrowLeft" ? current - 1
+      : current + 1;
+
+    updateClipTrim(index, isStart
+      ? { startStep: next }
+      : { endStep: next });
+  };
+
   const clearSelectedClips = () => {
-    const selected = new Set(selectedBars);
-    if (!selected.size) return;
+    const indices = [...new Set(selectedBars)]
+      .filter((index) => Number.isInteger(index) && index >= 0 && index < MUSIC_BARS);
+    if (!indices.length) return;
+
+    const labels = [...indices].sort((a, b) => a - b)
+      .map((index) => index + 1).join(", ");
+    if (!window.confirm(`Clear all drum and melody content in bar(s) ${labels}?`)) {
+      return;
+    }
+
     commitProject((current) => {
-      let changed = false;
-      const bars = current.bars.map((clip, index) => {
-        if (!selected.has(index)) return clip;
-        changed = true;
-        return {
-          ...clip,
-          pattern: createEmptyMusicPattern(),
-          notes: [],
-          startStep: 0,
-          endStep: STEPS,
-        };
-      });
-      return changed
-        ? { ...current, bars, pattern: bars[0].pattern, notes: bars[0].notes }
-        : current;
+      const bars = clearMusicBarGroup(current.bars, indices);
+      return {
+        ...current,
+        bars,
+        pattern: bars[0].pattern,
+        notes: bars[0].notes,
+      };
     });
+    setAudioError("");
   };
 
   const updateSelectedClipsMute = (muted: boolean) => {
@@ -1362,6 +1720,52 @@ export default function MusicStudio() {
       return { ...current, bars, pattern: bars[0].pattern, notes: bars[0].notes };
     });
     setSelectedBar(nextBar);
+  };
+
+  const duplicateSelectedBars = () => {
+    const sourceIndices = [...new Set(selectedBars)]
+      .filter((index) => Number.isInteger(index) && index >= 0 && index < MUSIC_BARS)
+      .sort((a, b) => a - b);
+    if (!sourceIndices.length) return;
+
+    const first = sourceIndices[0];
+    const last = sourceIndices[sourceIndices.length - 1];
+    const targets = sourceIndices.map((index) => last + 1 + index - first);
+
+    if (targets[targets.length - 1] >= MUSIC_BARS) {
+      setAudioError("There is not enough room after the selected bars to duplicate this group.");
+      return;
+    }
+
+    const labels = targets.map((index) => index + 1).join(", ");
+    if (!window.confirm(
+      `Duplicate the selected bars into bar(s) ${labels}? Existing content will be replaced.`
+    )) return;
+
+    let duplicatedTargets: number[] = [];
+    commitProject((current) => {
+      const result = duplicateMusicBarGroup(
+        current.bars,
+        current.arrangement,
+        sourceIndices,
+      );
+      if (!result) return current;
+
+      duplicatedTargets = result.targetIndices;
+      return {
+        ...current,
+        bars: result.bars,
+        arrangement: result.arrangement,
+        pattern: result.bars[0].pattern,
+        notes: result.bars[0].notes,
+      };
+    });
+
+    if (duplicatedTargets.length) {
+      setSelectedBars(duplicatedTargets);
+      setSelectedBar(duplicatedTargets[0]);
+      setAudioError("");
+    }
   };
 
   useEffect(() => {
@@ -1603,7 +2007,7 @@ export default function MusicStudio() {
     try {
       let context = contextRef.current;
       if (!context || context.state === "closed") {
-        context = new AudioContext();
+        context = new AudioContext({ latencyHint: preferences.latencyMode });
         contextRef.current = context;
         noiseRef.current = makeNoise(context);
         mixerNodesRef.current = createMixerNodes(context);
@@ -1743,14 +2147,49 @@ export default function MusicStudio() {
     };
   });
 
-  const loadDrumSample = async (
-    track: Track,
-    event: ChangeEvent<HTMLInputElement>,
-  ) => {
-    const input = event.currentTarget;
-    const file = input.files?.[0];
-    if (!file) return;
+  const studioCommandActionsRef = useRef({
+    undoProject, redoProject, copySelectedClip, pasteClip,
+    recording, exporting, playing, stop, start,
+  });
+  useEffect(() => {
+    studioCommandActionsRef.current = {
+      undoProject, redoProject, copySelectedClip, pasteClip,
+      recording, exporting, playing, stop, start,
+    };
+  });
 
+  useEffect(() => {
+    const handleStudioCommand = (event: Event) => {
+      const request = (event as CustomEvent<StudioCommandRequest>).detail;
+      if (!request) return;
+
+      const actions = studioCommandActionsRef.current;
+      switch (request.id) {
+        case "music.undo":
+          if (!actions.recording && !actions.exporting) actions.undoProject();
+          break;
+        case "music.redo":
+        case "music.redo-y":
+          if (!actions.recording && !actions.exporting) actions.redoProject();
+          break;
+        case "music.copy":
+          if (!actions.recording && !actions.exporting) actions.copySelectedClip();
+          break;
+        case "music.paste":
+          if (!actions.recording && !actions.exporting) actions.pasteClip();
+          break;
+        case "music.playback":
+          if (actions.playing) actions.stop();
+          else void actions.start();
+          break;
+      }
+    };
+
+    window.addEventListener(STUDIO_COMMAND_EVENT, handleStudioCommand);
+    return () => window.removeEventListener(STUDIO_COMMAND_EVENT, handleStudioCommand);
+  }, []);
+
+  const importDrumSample = async (track: Track, file: File) => {
     try {
       const isWav = file.name.toLowerCase().endsWith(".wav") ||
         ["audio/wav", "audio/x-wav", "audio/wave"].includes(file.type);
@@ -1785,8 +2224,205 @@ export default function MusicStudio() {
       setAudioError("");
     } catch (error) {
       setAudioError(error instanceof Error ? error.message : "Could not load drum sample.");
+    }
+  };
+
+  const importDrumSampleRef = useRef(importDrumSample);
+  useEffect(() => {
+    importDrumSampleRef.current = importDrumSample;
+  });
+
+
+
+  const loadDrumSample = async (
+    track: Track,
+    event: ChangeEvent<HTMLInputElement>,
+  ) => {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return;
+
+    try {
+      await importDrumSample(track, file);
     } finally {
       input.value = "";
+    }
+  };
+
+  const loadSampleSliceFile = useCallback(async (file: File) => {
+    try {
+      const isWav = file.name.toLowerCase().endsWith(".wav") ||
+        ["audio/wav", "audio/x-wav", "audio/wave"].includes(file.type);
+      if (!isWav) throw new Error("Please choose a WAV source file.");
+      if (file.size === 0 || file.size > 8 * 1024 * 1024) {
+        throw new Error("Slicer source WAV files must be between 1 byte and 8 MB.");
+      }
+
+      const context = contextRef.current && contextRef.current.state !== "closed"
+        ? contextRef.current
+        : new OfflineAudioContext(1, 1, 44100);
+      const decoded = await context.decodeAudioData(await file.arrayBuffer());
+      if (decoded.duration > 60 || decoded.length < 16) {
+        throw new Error("Choose a WAV between 16 samples and 60 seconds long.");
+      }
+
+      setSampleSliceSource(decoded);
+      setSampleSliceSourceName(file.name);
+      setSampleSliceCount(4);
+      setSampleSliceIndex(0);
+      setAudioError("");
+    } catch (error) {
+      setAudioError(error instanceof Error ? error.message : "Could not decode source WAV.");
+    }
+  }, []);
+
+  useEffect(() => {
+    const handleSharedAsset = (event: Event) => {
+      const request = (event as CustomEvent<StudioAssetUseRequest>).detail;
+      if (!request || request.workspace !== "music") return;
+
+      if (request.musicAction === "slicer") {
+        if (request.asset.kind !== "audio") {
+          setAudioError("Choose an audio WAV asset for the slicer.");
+          return;
+        }
+
+        void fetchStudioAssetFile(request.asset)
+          .then((file) => loadSampleSliceFile(file))
+          .catch((error) => {
+            setAudioError(
+              error instanceof Error ? error.message : "Could not load shared WAV source."
+            );
+          });
+        return;
+      }
+
+      if (request.asset.kind !== "audio" || !request.track) {
+        setAudioError("Choose an audio WAV asset and a drum lane.");
+        return;
+      }
+
+      void fetchStudioAssetFile(request.asset)
+        .then((file) => importDrumSampleRef.current(request.track!, file))
+        .catch((error) => {
+          setAudioError(
+            error instanceof Error ? error.message : "Could not load shared drum sample."
+          );
+        });
+    };
+
+    window.addEventListener(STUDIO_ASSET_USE_EVENT, handleSharedAsset);
+    return () => window.removeEventListener(STUDIO_ASSET_USE_EVENT, handleSharedAsset);
+  }, [loadSampleSliceFile]);
+
+  const loadSampleSliceSource = async (event: ChangeEvent<HTMLInputElement>) => {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return;
+
+    try {
+      await loadSampleSliceFile(file);
+    } finally {
+      input.value = "";
+    }
+  };
+
+  const getCurrentSampleSlice = () => {
+    if (!sampleSliceSource) return null;
+    const context = contextRef.current && contextRef.current.state !== "closed"
+      ? contextRef.current
+      : new OfflineAudioContext(2, 1, sampleSliceSource.sampleRate);
+    return createSampleSlice(
+      context, sampleSliceSource, sampleSliceCount, sampleSliceIndex,
+    );
+  };
+
+  const previewSampleSlice = async () => {
+    try {
+      if (!sampleSliceSource) return;
+
+      let context = contextRef.current;
+      if (!context || context.state === "closed") {
+        context = new AudioContext({ latencyHint: preferences.latencyMode });
+        contextRef.current = context;
+        noiseRef.current = makeNoise(context);
+        mixerNodesRef.current = createMixerNodes(context);
+      }
+      if (!noiseRef.current) noiseRef.current = makeNoise(context);
+      if (!mixerNodesRef.current) mixerNodesRef.current = createMixerNodes(context);
+      if (context.state === "suspended") await context.resume();
+      await connectVst3Processor(context, mixerNodesRef.current);
+
+      applyMixerSettings(mixerNodesRef.current, mixer);
+      applyMasterVolumeSettings(mixerNodesRef.current, masterVolume);
+      applyEffectsSettings(mixerNodesRef.current, effects);
+
+      const slice = createSampleSlice(
+        context, sampleSliceSource, sampleSliceCount, sampleSliceIndex,
+      );
+      playHit(
+        context, noiseRef.current, sampleSliceTarget, context.currentTime + 0.02,
+        mixerNodesRef.current.channels[sampleSliceTarget].gain,
+        slice, { start: 0, end: 1, volume: 1, slices: 1 },
+      );
+      setAudioError("");
+    } catch (error) {
+      setAudioError(error instanceof Error ? error.message : "Could not preview sample slice.");
+    }
+  };
+
+  const downloadSampleSlice = () => {
+    try {
+      const slice = getCurrentSampleSlice();
+      if (!slice) return;
+      downloadAudio(createWavBlob(slice), `katz-slice-${sampleSliceIndex + 1}.wav`);
+    } catch (error) {
+      setAudioError(error instanceof Error ? error.message : "Could not export sample slice.");
+    }
+  };
+
+  const assignSampleSlice = async () => {
+    try {
+      if (!sampleSliceSource) return;
+      const slice = getCurrentSampleSlice();
+      if (!slice) return;
+
+      const blob = createWavBlob(slice);
+      if (blob.size > 512 * 1024) {
+        throw new Error("This slice exceeds the 512 KB drum sample limit. Download it instead.");
+      }
+
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => typeof reader.result === "string"
+          ? resolve(reader.result)
+          : reject(new Error("Could not encode WAV slice."));
+        reader.onerror = () => reject(new Error("Could not encode WAV slice."));
+        reader.readAsDataURL(blob);
+      });
+
+      const totalSize = Object.values(project.drumSamples).reduce(
+        (total, sample) => total + (sample?.length ?? 0), 0
+      ) - (project.drumSamples[sampleSliceTarget]?.length ?? 0) + dataUrl.length;
+      if (totalSize > 2_200_000) {
+        throw new Error("The combined drum samples exceed the project storage limit.");
+      }
+
+      commitProject((current) => ({
+        ...current,
+        drumSamples: { ...current.drumSamples, [sampleSliceTarget]: dataUrl },
+        drumSampleSettings: {
+          ...current.drumSampleSettings,
+          [sampleSliceTarget]: { start: 0, end: 1, volume: 1, slices: 1 },
+        },
+      }));
+      drumSamplesRef.current = {
+        ...drumSamplesRef.current,
+        [sampleSliceTarget]: slice,
+      };
+      setAudioError("");
+    } catch (error) {
+      setAudioError(error instanceof Error ? error.message : "Could not assign sample slice.");
     }
   };
 
@@ -1794,7 +2430,7 @@ export default function MusicStudio() {
     try {
       let context = contextRef.current;
       if (!context || context.state === "closed") {
-        context = new AudioContext();
+        context = new AudioContext({ latencyHint: preferences.latencyMode });
         contextRef.current = context;
         noiseRef.current = makeNoise(context);
         mixerNodesRef.current = createMixerNodes(context);
@@ -1870,6 +2506,207 @@ export default function MusicStudio() {
     setAudioError("");
   };
 
+
+  const handleVaultBackup = async () => {
+    const bridge = window.katzMusicVault;
+    if (!bridge) return;
+
+    setVaultBusy(true);
+    setVaultError("");
+    try {
+      const result = await bridge.exportBackup();
+      if (result.ok) {
+        setVaultError("");
+      }
+    } catch (error) {
+      setVaultError(error instanceof Error ? error.message : "Could not back up the vault.");
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const handleVaultRestore = async () => {
+    const bridge = window.katzMusicVault;
+    if (!bridge) return;
+
+    setVaultBusy(true);
+    setVaultError("");
+    try {
+      // Prevent an autosave using the old vault key from finishing
+      // after a replacement vault has been restored.
+      autosaveRevisionRef.current += 1;
+      await autosaveQueueRef.current;
+
+      const result = await bridge.restoreBackup();
+      if (!result.ok || result.cancelled || !result.status) return;
+
+      stop();
+      const emptyProject = parseMusicProject(null);
+      projectHistoryRef.current = [emptyProject];
+      historyIndexRef.current = 0;
+      vst3ProjectStatesRef.current = [];
+      setProject(emptyProject);
+      setHistoryAvailability({ canUndo: false, canRedo: false });
+      setVst3StateRevision(revision => revision + 1);
+      setRecoveryReady(false);
+      setVaultPassphrase("");
+      setVaultPassphraseConfirm("");
+      setVaultGate("locked");
+      setVaultError("");
+    } catch (error) {
+      setVaultError(error instanceof Error ? error.message : "Could not restore the vault backup.");
+    } finally {
+      if (vaultGate === "unlocked") {
+        setVst3StateRevision(revision => revision + 1);
+      }
+      setVaultBusy(false);
+    }
+  };
+
+  const handleVaultSetupOrUnlock = async () => {
+    const bridge = window.katzMusicVault;
+    if (!bridge) {
+      setVaultError("The native Music Studio vault is unavailable.");
+      return;
+    }
+
+    const creatingVault = vaultGate === "setup";
+    if (creatingVault && vaultPassphrase !== vaultPassphraseConfirm) {
+      setVaultError("The passphrases do not match.");
+      return;
+    }
+
+    setVaultBusy(true);
+    setVaultError("");
+
+    try {
+      if (creatingVault) {
+        const raw = window.localStorage.getItem(STORAGE_KEY);
+        if (raw) {
+          let existing: unknown;
+          try {
+            existing = JSON.parse(raw);
+          } catch {
+            throw new Error("The existing project save is unreadable. Preserve a copy before creating a vault.");
+          }
+          if (
+            existing && typeof existing === "object" &&
+            (existing as Record<string, unknown>).format === "katz-studio-encrypted-project"
+          ) {
+            throw new Error(
+              "An encrypted save exists but its vault key file is missing. Restore the original vault file first.",
+            );
+          }
+        }
+
+        const priorRecovery = await loadRecoverySnapshot<unknown>(RECOVERY_KEY);
+        if (
+          priorRecovery?.data && typeof priorRecovery.data === "object" &&
+          "encryptedEnvelope" in priorRecovery.data
+        ) {
+          throw new Error(
+            "An encrypted recovery snapshot exists but its vault key file is missing. Restore the original vault file first.",
+          );
+        }
+
+        await bridge.setup(vaultPassphrase);
+      } else {
+        await bridge.unlock(vaultPassphrase);
+
+        let nextProject = project;
+        let nextVst3States = initialVst3States;
+        const raw = window.localStorage.getItem(STORAGE_KEY);
+
+        if (raw) {
+          let serialized = raw;
+          const savedValue: unknown = JSON.parse(raw);
+          if (
+            savedValue && typeof savedValue === "object" && !Array.isArray(savedValue) &&
+            (savedValue as Record<string, unknown>).format === "katz-studio-encrypted-project"
+          ) {
+            serialized = await bridge.decryptText(raw);
+          }
+
+          const savedRecord: unknown = JSON.parse(serialized);
+          if (!savedRecord || typeof savedRecord !== "object" || Array.isArray(savedRecord)) {
+            throw new Error("The saved Music Studio project is invalid.");
+          }
+
+          const record = savedRecord as Record<string, unknown>;
+          nextProject = parseMusicProject(serialized);
+          nextVst3States = parseSavedVst3States(record.vst3States ?? record.vst3);
+        }
+
+        stop();
+        projectHistoryRef.current = [nextProject];
+        historyIndexRef.current = 0;
+        setHistoryAvailability({ canUndo: false, canRedo: false });
+        vst3ProjectStatesRef.current = nextVst3States;
+        setVst3StateRevision((revision) => revision + 1);
+        setProject(nextProject);
+        setSelectedBar(0);
+        setSelectedBars([0]);
+      }
+
+      setRecoveryReady(false);
+      setVaultPassphrase("");
+      setVaultPassphraseConfirm("");
+      setVaultGate("unlocked");
+    } catch (error) {
+      setVaultError(error instanceof Error ? error.message : "Vault operation failed.");
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const handleVaultLock = async () => {
+    const bridge = window.katzMusicVault;
+    if (!bridge || vaultGate !== "unlocked") return;
+
+    setVaultBusy(true);
+    setVaultError("");
+    try {
+      autosaveRevisionRef.current += 1;
+      await autosaveQueueRef.current;
+
+      const vst3States = [...vst3ProjectStatesRef.current];
+      const serialized = JSON.stringify({ ...project, vst3States });
+      const encryptedEnvelope = await bridge.encryptText(serialized);
+      const savedAt = Date.now();
+
+      try {
+        window.localStorage.setItem(STORAGE_KEY, encryptedEnvelope);
+        window.localStorage.setItem(PRIMARY_SAVED_AT_KEY, String(savedAt));
+      } catch {
+        // IndexedDB remains an independent encrypted copy.
+      }
+
+      await saveRecoverySnapshot(
+        RECOVERY_KEY,
+        { encryptedEnvelope },
+        savedAt,
+      );
+
+      stop();
+      await bridge.lock();
+
+      const emptyProject = parseMusicProject(null);
+      projectHistoryRef.current = [emptyProject];
+      historyIndexRef.current = 0;
+      vst3ProjectStatesRef.current = [];
+      setProject(emptyProject);
+      setHistoryAvailability({ canUndo: false, canRedo: false });
+      setVst3StateRevision((revision) => revision + 1);
+      setRecoveryReady(false);
+      setVaultPassphrase("");
+      setVaultGate("locked");
+    } catch (error) {
+      setVaultError(error instanceof Error ? error.message : "Could not lock the vault.");
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
   const saveProjectFile = async () => {
     setExportError("");
     try {
@@ -1916,9 +2753,16 @@ export default function MusicStudio() {
         ...(vst3States.length ? { vst3States } : {}),
         ...(activeVst3State ? { vst3: activeVst3State } : {}),
       };
+      const vault = window.katzMusicVault;
+      const serialized = vault && vaultGate === "unlocked"
+        ? await vault.encryptText(JSON.stringify(file))
+        : JSON.stringify(file, null, 2);
+
       downloadAudio(
-        new Blob([JSON.stringify(file, null, 2)], { type: "application/json" }),
-        "katz-studio-project.json"
+        new Blob([serialized], { type: "application/json" }),
+        vault && vaultGate === "unlocked"
+          ? "katz-studio-project.encrypted.json"
+          : "katz-studio-project.json"
       );
     } catch (error) {
       setExportError(error instanceof Error ? error.message : "Could not save project.");
@@ -1931,7 +2775,34 @@ export default function MusicStudio() {
     if (!file) return;
 
     try {
-      const parsed: unknown = JSON.parse(await file.text());
+      const fileText = await file.text();
+      if (fileText.length > 230 * 1024 * 1024) {
+        throw new Error("Project file exceeds the import size limit.");
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(fileText);
+      } catch {
+        throw new Error("Project file is not valid JSON.");
+      }
+
+      if (
+        parsed && typeof parsed === "object" && !Array.isArray(parsed) &&
+        (parsed as Record<string, unknown>).format === "katz-studio-encrypted-project"
+      ) {
+        const vault = window.katzMusicVault;
+        if (!vault || vaultGate !== "unlocked") {
+          throw new Error("Unlock the Music Studio vault before importing this encrypted project.");
+        }
+
+        try {
+          parsed = JSON.parse(await vault.decryptText(fileText));
+        } catch {
+          throw new Error("Could not decrypt this project. Check that the correct vault is unlocked.");
+        }
+      }
+
       if (
         !parsed || typeof parsed !== "object" || Array.isArray(parsed) ||
         (parsed as Record<string, unknown>).format !== "katz-studio-project" ||
@@ -2108,6 +2979,43 @@ export default function MusicStudio() {
     }
   };
 
+  const exportAllStems = async () => {
+    if (exporting || recording) return;
+    setExporting("stems");
+    setExportError("");
+
+    try {
+      const tracks: MusicMixerTrack[] = ["kick", "snare", "hat", "melody"];
+      const entries: Array<{ name: string; data: Uint8Array }> = [];
+
+      for (const track of tracks) {
+        const stemProject: Project = {
+          ...project,
+          mixer: createMusicStemMixer(project.mixer, track),
+        };
+        const rendered = await renderMusicProject(stemProject, {
+          sampleRate: exportSampleRate,
+        });
+        const wav = createWavBlob(rendered, exportBitDepth);
+        entries.push({
+          name: `${track}.wav`,
+          data: new Uint8Array(await wav.arrayBuffer()),
+        });
+      }
+
+      const archive = createStoredZip(entries);
+      const blob = new Blob(
+        [archive.buffer as ArrayBuffer],
+        { type: "application/zip" },
+      );
+      downloadAudio(blob, "katz-studio-stems.zip");
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : "Stem export failed.");
+    } finally {
+      setExporting(null);
+    }
+  };
+
   const exportSelectedBar = async () => {
     if (exporting) return;
     setExporting("bar");
@@ -2219,10 +3127,16 @@ export default function MusicStudio() {
     if (!context || !noise || !mixerNodes || context.state === "closed") return;
 
     const uiTimers = uiTimersRef.current;
-    let songStep = 0;
+    const initialLoop = loopSettingsRef.current;
+    let songStep = initialLoop.enabled ? initialLoop.start * STEPS : 0;
     let nextTime = context.currentTime + 0.05;
     const scheduleAhead = () => {
       while (nextTime < context.currentTime + 0.12) {
+        const loop = loopSettingsRef.current;
+        const playbackStep = getMusicArrangementPlaybackStep(
+          songStep, loop.enabled, loop.start, loop.end,
+        );
+        songStep = playbackStep.step;
         const currentBar = Math.floor(songStep / STEPS);
         const currentStep = songStep % STEPS;
         const stepDuration = getMusicStepDuration(bpmRef.current);
@@ -2295,7 +3209,10 @@ export default function MusicStudio() {
         uiTimersRef.current.add(timer);
 
         nextTime += stepDuration;
-        songStep = (songStep + 1) % (MUSIC_BARS * STEPS);
+        const updatedLoop = loopSettingsRef.current;
+        songStep = getMusicArrangementPlaybackStep(
+          songStep, updatedLoop.enabled, updatedLoop.start, updatedLoop.end,
+        ).nextStep;
       }
     };
     const interval = window.setInterval(scheduleAhead, 25);
@@ -2326,6 +3243,108 @@ export default function MusicStudio() {
   const resetPattern = () => updateSelectedBar((bar) => ({
     ...bar, pattern: createDefaultMusicPattern(),
   }));
+
+  if (
+    vaultGate === "checking" ||
+    vaultGate === "setup" ||
+    vaultGate === "locked" ||
+    vaultGate === "error"
+  ) {
+    const creatingVault = vaultGate === "setup";
+    return (
+      <main className="music-studio music-vault-gate">
+        <section className="music-vault-card">
+          <div className="music-mark"><AudioLines size={24} /></div>
+          <span className="music-eyebrow">KATZ STUDIO / POST-QUANTUM SECURITY</span>
+          <h1>
+            {vaultGate === "checking" ? "Checking Music Studio vault"
+              : vaultGate === "error" ? "Vault unavailable"
+              : creatingVault ? "Create your Music Studio vault"
+              : "Unlock Music Studio"}
+          </h1>
+          <p>
+            {vaultGate === "checking"
+              ? "Checking the encrypted project vault..."
+              : creatingVault
+                ? "Create a passphrase to protect Music Studio projects and recovery snapshots."
+                : vaultGate === "locked"
+                  ? "Your Music Studio projects are encrypted. Enter your passphrase to continue."
+                  : "The native vault could not be reached. Project editing is paused to protect saved work."}
+          </p>
+          {vaultError && <p className="music-vault-error" role="alert">{vaultError}</p>}
+          {(vaultGate === "setup" || vaultGate === "locked") && (
+            <>
+              <label className="music-vault-field">
+                <span>{creatingVault ? "NEW PASSPHRASE" : "PASSPHRASE"}</span>
+                <input
+                  type="password"
+                  autoComplete={creatingVault ? "new-password" : "current-password"}
+                  value={vaultPassphrase}
+                  onChange={(event) => setVaultPassphrase(event.currentTarget.value)}
+                  minLength={12}
+                  maxLength={1024}
+                  placeholder="At least 12 characters"
+                />
+              </label>
+              {creatingVault && (
+                <label className="music-vault-field">
+                  <span>CONFIRM PASSPHRASE</span>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={vaultPassphraseConfirm}
+                    onChange={(event) => setVaultPassphraseConfirm(event.currentTarget.value)}
+                    minLength={12}
+                    maxLength={1024}
+                    placeholder="Enter it again"
+                  />
+                </label>
+              )}
+              <button
+                type="button"
+                disabled={vaultBusy || vaultPassphrase.length < 12 ||
+                  (creatingVault && vaultPassphrase !== vaultPassphraseConfirm)}
+                onClick={() => void handleVaultSetupOrUnlock()}
+              >
+                {vaultBusy ? "Please wait..." : creatingVault ? "Create encrypted vault" : "Unlock vault"}
+              </button>
+            </>
+          )}
+          {window.katzMusicVault && vaultGate !== "checking" && (
+            <button
+              type="button"
+              disabled={vaultBusy}
+              onClick={() => void handleVaultRestore()}
+            >Restore vault backup</button>
+          )}
+          {vaultGate === "error" && window.katzMusicVault && (
+            <button
+              type="button"
+              disabled={vaultBusy}
+              onClick={() => {
+                const bridge = window.katzMusicVault;
+                if (!bridge) return;
+                setVaultBusy(true);
+                void bridge.getStatus().then((status) => {
+                  setVaultGate(status.configured
+                    ? (status.unlocked ? "unlocked" : "locked")
+                    : "setup");
+                  setVaultError("");
+                }).catch((error) => {
+                  setVaultError(error instanceof Error ? error.message : "Vault status failed.");
+                }).finally(() => setVaultBusy(false));
+              }}
+            >Retry vault connection</button>
+          )}
+          <div className="music-vault-algorithms">
+            <strong>Encryption stack</strong>
+            <span>ML-KEM-1024 · HKDF-SHA-512 · AES-256-GCM</span>
+            <span>Passphrase protection: scrypt</span>
+          </div>
+        </section>
+      </main>
+    );
+  }
 
   return (
     <main className="music-studio" ref={studioRef}>
@@ -2403,6 +3422,21 @@ export default function MusicStudio() {
           onClick={saveProjectFile}>Save Project</button>
         <button type="button" disabled={exporting !== null || recording}
           onClick={() => projectFileInputRef.current?.click()}>Load Project</button>
+        {vaultGate === "unlocked" && (
+          <>
+            <button type="button" disabled={vaultBusy || exporting !== null || recording}
+              onClick={() => void handleVaultBackup()}>Backup Vault</button>
+            <button type="button" disabled={vaultBusy || exporting !== null || recording}
+              onClick={() => void handleVaultRestore()}>Restore Backup</button>
+            <button type="button" disabled={vaultBusy || exporting !== null || recording}
+              onClick={() => void handleVaultLock()}>Lock Vault</button>
+          </>
+        )}
+        {vaultGate === "unavailable" && (
+          <span className="music-vault-warning">
+            Native vault unavailable — local Music Studio saves are unencrypted
+          </span>
+        )}
         <input ref={projectFileInputRef} type="file" accept=".json,application/json"
           hidden onChange={(event) => void loadProjectFile(event)} />
         <span className="music-control-label">MIDI</span>
@@ -2417,7 +3451,10 @@ export default function MusicStudio() {
           <span>RATE</span>
           <select
             value={exportSampleRate}
-            onChange={(event) => setExportSampleRate(Number(event.currentTarget.value))}
+            onChange={(event) => setPreferences((current) => ({
+              ...current,
+              exportSampleRate: Number(event.currentTarget.value) as MusicStudioPreferences["exportSampleRate"],
+            }))}
             aria-label="Export sample rate"
           >
             <option value={44100}>44.1 kHz</option>
@@ -2454,6 +3491,10 @@ export default function MusicStudio() {
         <button type="button" disabled={exporting !== null || recording}
           onClick={() => void exportStem()}>
           {exporting === "stem" ? "Rendering Stem..." : "Export Stem"}
+        </button>
+        <button type="button" disabled={exporting !== null || recording}
+          onClick={() => void exportAllStems()}>
+          {exporting === "stems" ? "Rendering Stems..." : "Export All Stems (ZIP)"}
         </button>
         <button type="button" disabled={exporting !== null || recording}
           onClick={() => void exportSelectedBar()}>
@@ -2601,6 +3642,100 @@ export default function MusicStudio() {
             })}
           </div>
 
+          <section className="music-slicer">
+            <div className="music-slicer-heading">
+              <div>
+                <span className="music-eyebrow">SAMPLE LAB</span>
+                <h3>WAV Slicer</h3>
+              </div>
+              <span>
+                {sampleSliceSource
+                  ? `${sampleSliceSourceName || "WAV"} · ${sampleSliceSource.duration.toFixed(2)}s`
+                  : "NO SOURCE"}
+              </span>
+            </div>
+
+            <div className="music-slicer-controls">
+              <label className="music-slicer-load">
+                LOAD SOURCE WAV
+                <input
+                  type="file"
+                  accept=".wav,audio/wav,audio/x-wav"
+                  onChange={(event) => void loadSampleSliceSource(event)}
+                />
+              </label>
+              <label>
+                <span>DIVISIONS</span>
+                <select
+                  value={sampleSliceCount}
+                  onChange={(event) => {
+                    setSampleSliceCount(Number(event.currentTarget.value));
+                    setSampleSliceIndex(0);
+                  }}
+                >
+                  {[2, 4, 8, 16].map((count) => (
+                    <option key={count} value={count}>{count} SLICES</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                <span>SLICE</span>
+                <select
+                  value={sampleSliceIndex}
+                  onChange={(event) => setSampleSliceIndex(Number(event.currentTarget.value))}
+                >
+                  {Array.from({ length: sampleSliceCount }, (_, index) => (
+                    <option key={index} value={index}>Slice {index + 1}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                <span>ASSIGN TO</span>
+                <select
+                  value={sampleSliceTarget}
+                  onChange={(event) => setSampleSliceTarget(event.currentTarget.value as Track)}
+                >
+                  {TRACKS.map((track) => (
+                    <option key={track.id} value={track.id}>{track.name}</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <div className="music-slicer-grid">
+              {Array.from({ length: sampleSliceCount }, (_, index) => (
+                <button
+                  type="button"
+                  key={index}
+                  className={sampleSliceIndex === index ? "is-selected" : ""}
+                  aria-pressed={sampleSliceIndex === index}
+                  aria-label={`Select slice ${index + 1}`}
+                  onClick={() => setSampleSliceIndex(index)}
+                >
+                  {String(index + 1).padStart(2, "0")}
+                </button>
+              ))}
+            </div>
+
+            <div className="music-slicer-actions">
+              <button
+                type="button"
+                disabled={!sampleSliceSource}
+                onClick={() => void previewSampleSlice()}
+              >Preview slice</button>
+              <button
+                type="button"
+                disabled={!sampleSliceSource}
+                onClick={downloadSampleSlice}
+              >Download WAV</button>
+              <button
+                type="button"
+                disabled={!sampleSliceSource || exporting !== null || recording}
+                onClick={() => void assignSampleSlice()}
+              >Assign to {sampleSliceTarget}</button>
+            </div>
+          </section>
+
           <div className="music-rack-footer">
             <div className="music-legend"><i /> Active step <span /> Playback position</div>
             <div className="music-pattern-actions">
@@ -2625,11 +3760,23 @@ export default function MusicStudio() {
         <section className="music-playlist">
           <div className="music-playlist-header">
             <div><span className="music-eyebrow">ARRANGEMENT</span><h2>Playlist</h2></div>
+            <div className="music-loop-controls">
+              <button
+                type="button"
+                className={`music-loop-toggle ${loopEnabled ? "is-active" : ""}`}
+                aria-pressed={loopEnabled}
+                onClick={() => setLoopEnabled((value) => !value)}
+              >
+                LOOP {loopEnabled ? "ON" : "OFF"}
+              </button>
+              <span>BARS {loopStartBar + 1}–{loopEndBar + 1}</span>
+            </div>
             <div className="music-playlist-actions">
-              <button type="button" className="music-playlist-action" onClick={copySelectedClip} title="Copy clip (Ctrl/Cmd+C)">Copy</button>
-              <button type="button" className="music-playlist-action" onClick={pasteClip} disabled={!clipClipboard} title="Paste clip (Ctrl/Cmd+V)">Paste</button>
+              <button type="button" className="music-playlist-action" onClick={copySelectedClip} disabled={!selectedBars.length} title="Copy selected bars (Ctrl/Cmd+C)">Copy {selectedBars.length > 1 ? `(${selectedBars.length})` : ""}</button>
+              <button type="button" className="music-playlist-action" onClick={pasteClip} disabled={!clipClipboard?.length} title="Paste copied bar group (Ctrl/Cmd+V)">Paste group</button>
               <button type="button" className="music-playlist-action" onClick={clearSelectedClip} title="Clear selected clip (undo available)">Clear clip</button>
               <button type="button" className="music-playlist-action" onClick={duplicateClipToNextBar} disabled={selectedBar >= MUSIC_BARS - 1}>Duplicate →</button>
+              <button type="button" className="music-playlist-action" onClick={duplicateSelectedBars} disabled={!selectedBars.length}>Duplicate group →</button>
               <button type="button" className="music-playlist-action" onClick={() => setSelectedBars(Array.from({ length: MUSIC_BARS }, (_, i) => i))}>Select all</button>
               <button type="button" className="music-playlist-action" onClick={clearSelectedClips} disabled={selectedBars.length === 0}>Clear selected</button>
               <button type="button" className="music-playlist-action" onClick={() => updateSelectedClipsMute(true)} disabled={selectedBars.length === 0}>Mute selected</button>
@@ -2655,14 +3802,27 @@ export default function MusicStudio() {
               >
                 <button
                   type="button"
-                  className={`music-playlist-bar ${active ? "is-active" : ""} ${selectedBar === index ? "is-selected" : ""}`} data-bar={index}
+                  className={`music-playlist-bar ${active ? "is-active" : ""} ${selectedBar === index ? "is-selected" : ""} ${loopEnabled && index >= loopStartBar && index <= loopEndBar ? "is-loop-range" : ""}`} data-bar={index}
                   onClick={(event) => {
                     setSelectedBar(index);
-                    if (event.ctrlKey || event.metaKey) {
-                      setSelectedBars((current) => current.includes(index)
-                        ? current.filter((item) => item !== index)
-                        : [...current, index].sort((a, b) => a - b));
+                    const additive = event.ctrlKey || event.metaKey;
+                    if (event.shiftKey) {
+                      setSelectedBars((current) =>
+                        selectRange(
+                          Array.from({ length: MUSIC_BARS }, (_, barIndex) => barIndex),
+                          selectionAnchorRef.current,
+                          index,
+                          current,
+                          additive,
+                        ).sort((a, b) => a - b)
+                      );
+                    } else if (additive) {
+                      selectionAnchorRef.current = index;
+                      setSelectedBars((current) =>
+                        toggleSelection(current, index).sort((a, b) => a - b)
+                      );
                     } else {
+                      selectionAnchorRef.current = index;
                       setSelectedBars([index]);
                     }
                   }}
@@ -2678,6 +3838,99 @@ export default function MusicStudio() {
                   <span>BAR {String(index + 1).padStart(2, "0")}</span>
                   <strong>{selectedBar === index ? "Editing" : `Clip ${String(index + 1).padStart(2, "0")}`}</strong>
                 </button>
+                <div
+                  className="music-clip-trim-visual"
+                  role="group"
+                  aria-label={`Bar ${index + 1} clip trim`}
+                >
+                  <div className="music-clip-trim-track" aria-hidden="true">
+                    <div
+                      className="music-clip-trim-fill"
+                      style={{
+                        left: `${(project.bars[index].startStep / STEPS) * 100}%`,
+                        width: `${((project.bars[index].endStep - project.bars[index].startStep) / STEPS) * 100}%`,
+                      }}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="music-clip-trim-handle is-start"
+                    role="slider"
+                    aria-label={`Bar ${index + 1} trim start`}
+                    aria-orientation="horizontal"
+                    aria-valuemin={0}
+                    aria-valuemax={project.bars[index].endStep - 1}
+                    aria-valuenow={project.bars[index].startStep}
+                    aria-valuetext={`Starts at step ${project.bars[index].startStep + 1}`}
+                    title="Drag to trim clip start"
+                    style={{ left: `${(project.bars[index].startStep / STEPS) * 100}%` }}
+                    onPointerDown={(event) => {
+                      event.preventDefault();
+                      event.currentTarget.setPointerCapture(event.pointerId);
+                      updateClipTrimFromPointer(index, "startStep", event.clientX, event.currentTarget.parentElement);
+                    }}
+                    onPointerMove={(event) => {
+                      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+                        updateClipTrimFromPointer(index, "startStep", event.clientX, event.currentTarget.parentElement);
+                      }
+                    }}
+                    onKeyDown={(event) => {
+                      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+                      event.preventDefault();
+                      adjustClipTrimFromKey(index, "startStep", event.key);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="music-clip-trim-handle is-end"
+                    role="slider"
+                    aria-label={`Bar ${index + 1} trim end`}
+                    aria-orientation="horizontal"
+                    aria-valuemin={project.bars[index].startStep + 1}
+                    aria-valuemax={STEPS}
+                    aria-valuenow={project.bars[index].endStep}
+                    aria-valuetext={`Ends at step ${project.bars[index].endStep}`}
+                    title="Drag to trim clip end"
+                    style={{ left: `${(project.bars[index].endStep / STEPS) * 100}%` }}
+                    onPointerDown={(event) => {
+                      event.preventDefault();
+                      event.currentTarget.setPointerCapture(event.pointerId);
+                      updateClipTrimFromPointer(index, "endStep", event.clientX, event.currentTarget.parentElement);
+                    }}
+                    onPointerMove={(event) => {
+                      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+                        updateClipTrimFromPointer(index, "endStep", event.clientX, event.currentTarget.parentElement);
+                      }
+                    }}
+                    onKeyDown={(event) => {
+                      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+                      event.preventDefault();
+                      adjustClipTrimFromKey(index, "endStep", event.key);
+                    }}
+                  />
+                </div>
+                <div className="music-playlist-loop-markers">
+                  <button
+                    type="button"
+                    className={loopStartBar === index ? "is-active" : ""}
+                    aria-pressed={loopStartBar === index}
+                    aria-label={`Set loop start to bar ${index + 1}`}
+                    onClick={() => {
+                      setLoopStartBar(index);
+                      setLoopEndBar((current) => Math.max(current, index));
+                    }}
+                  >IN</button>
+                  <button
+                    type="button"
+                    className={loopEndBar === index ? "is-active" : ""}
+                    aria-pressed={loopEndBar === index}
+                    aria-label={`Set loop end to bar ${index + 1}`}
+                    onClick={() => {
+                      setLoopEndBar(index);
+                      setLoopStartBar((current) => Math.min(current, index));
+                    }}
+                  >OUT</button>
+                </div>
                 <button
                   type="button"
                   className={`music-playlist-mute ${active ? "" : "is-muted"}`}
@@ -3047,6 +4300,33 @@ export default function MusicStudio() {
             onPluginChange={handleVst3PluginChange}
             onPluginStateSave={handleVst3PluginStateSave}
           />
+
+          <section className="music-side-section music-settings">
+            <span className="music-eyebrow">PREFERENCES</span>
+            <h2>Settings</h2>
+            <label className="music-settings-field">
+              <span>PLAYBACK LATENCY</span>
+              <select
+                value={preferences.latencyMode}
+                disabled={playing || recording}
+                onChange={(event) => setPreferences((current) => ({
+                  ...current,
+                  latencyMode: event.currentTarget.value as MusicStudioPreferences["latencyMode"],
+                }))}
+              >
+                <option value="interactive">Interactive — lowest latency</option>
+                <option value="balanced">Balanced</option>
+                <option value="playback">Playback — relaxed latency</option>
+              </select>
+            </label>
+            <small className="music-settings-note">
+              Export sample rate is controlled in the Render toolbar. Live recording uses the audio device sample rate.
+            </small>
+            <div className="music-settings-autosave">
+              <strong>PREFERENCES · SAVED</strong>
+              <p>Audio settings are stored separately from your project.</p>
+            </div>
+          </section>
 
           <section className="music-side-section music-modules">
             <span className="music-eyebrow">WORKSPACE MODULES</span>

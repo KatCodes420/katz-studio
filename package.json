@@ -1,7 +1,7 @@
 {
   "name": "katz-studio",
   "private": true,
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -23,7 +23,25 @@
     "test:layers": "node scripts/test-layers.cjs",
     "test:appearance": "node scripts/test-appearance.cjs",
     "test:music": "node scripts/test-music.cjs && node scripts/test-midi.cjs",
-    "test:midi": "node scripts/test-midi.cjs"
+    "test:midi": "node scripts/test-midi.cjs",
+    "test:assets": "node scripts/test-assets.cjs",
+    "test:asset-handoff": "node scripts/test-asset-handoff.cjs",
+    "test:drawing-images": "node scripts/test-drawing-images.cjs",
+    "test:shortcuts": "node scripts/test-shortcuts.cjs",
+    "test:selection": "node scripts/test-selection.cjs",
+    "test:clipboard": "node scripts/test-clipboard.cjs",
+    "test:history": "node scripts/test-history.cjs",
+    "test:recovery": "node scripts/test-recovery.cjs",
+    "test:video-recovery": "node scripts/test-video-recovery.cjs",
+    "test:video-multiselect": "node scripts/test-video-multiselect.cjs",
+    "test:video-transitions": "node scripts/test-video-transitions.cjs",
+    "test:video-nested-export": "node scripts/test-video-nested-export.cjs",
+    "test:video-transition-ui": "node scripts/test-video-transition-ui.cjs",
+    "test:music-vault": "node --check electron/music-vault.mjs && node --check electron/ipc-security.mjs && node --check electron/main.mjs && node --check electron/preload.cjs && ELECTRON_RUN_AS_NODE=1 ./node_modules/.bin/electron scripts/test-music-vault.mjs && node scripts/test-electron-security.mjs && npm run test:music && npm run build && npm run lint && npm run test:music-vault-e2e",
+    "test:music-vault-e2e": "node scripts/test-music-vault-e2e.mjs",
+    "test:video-workspace": "node scripts/test-video-workspace-preferences.cjs",
+    "test:music-vault-ui-security": "node scripts/test-music-vault-ui-security.mjs",
+    "test:desktop-artifacts": "node scripts/test-desktop-artifact-names.cjs"
   },
   "dependencies": {
     "fflate": "^0.8.3",
@@ -49,6 +67,7 @@
     "eslint-plugin-react-refresh": "^0.5.8",
     "ffmpeg-static": "^5.3.0",
     "globals": "^17.14.0",
+    "playwright": "^1.65.2",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.73.0",
     "vite": "^8.4.0"

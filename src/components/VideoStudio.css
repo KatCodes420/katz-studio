@@ -661,6 +661,66 @@
   outline-offset: -2px;
 }
 
+.vs-clip .vs-clip-transition {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 1;
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  border-right: 1px solid rgba(255, 255, 255, 0.8);
+  background: linear-gradient(90deg, rgba(255,255,255,0.04), rgba(255,255,255,0.34));
+  clip-path: polygon(0 100%, 100% 0, 100% 100%);
+  pointer-events: none;
+}
+
+.vs-clip .vs-clip-transition-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 4;
+  display: block;
+  width: 10px;
+  max-width: none;
+  padding: 0;
+  border: 0;
+  border-left: 2px solid rgba(255, 255, 255, 0.95);
+  border-radius: 0;
+  background: rgba(255, 255, 255, 0.12);
+  transform: translateX(-50%);
+  cursor: ew-resize;
+  touch-action: none;
+  pointer-events: auto;
+  overflow: visible;
+}
+
+.vs-clip .vs-clip-transition-handle::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: -4px;
+  width: 6px;
+  height: 12px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.95);
+  transform: translateY(-50%);
+}
+
+.vs-clip .vs-clip-transition-handle:focus-visible {
+  outline: 2px solid #f1d47c;
+  outline-offset: 2px;
+}
+
+.vs-clip .vs-clip-transition.fade-through-black {
+  background: linear-gradient(90deg, rgba(0,0,0,0.12), rgba(0,0,0,0.72));
+}
+
+.vs-clip .vs-clip-transition.wipe {
+  background: linear-gradient(90deg, rgba(255,255,255,0.08), rgba(255,255,255,0.42));
+}
+
 .vs-clip span {
   overflow: hidden;
   font-size: 10px;
@@ -2430,4 +2490,467 @@
 
 .app-shell[data-theme="aurora"] .vs-track-visual .vs-clip.selected {
   outline-color: #c1b6ff;
+}
+
+
+/* Multi-track visual preview: later timeline tracks render above earlier ones. */
+.vs-preview-stage .vs-preview-composite {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: #000;
+  isolation: isolate;
+}
+
+.vs-preview-stage .vs-preview-composite > video,
+.vs-preview-stage .vs-preview-composite > img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  object-fit: contain;
+  box-shadow: none;
+}
+
+/* Editable timeline title clips and live preview title overlays. */
+.vs-clip.title {
+  background: linear-gradient(135deg, #7055a8, #49346f);
+  border-color: #bda2f2;
+  color: #fff;
+}
+
+.vs-title-inspector textarea {
+  width: 100%;
+  min-height: 78px;
+  resize: vertical;
+  font: inherit;
+}
+
+.vs-preview-stage .vs-title-layer {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  padding: 3%;
+  overflow: hidden;
+  pointer-events: none;
+  box-shadow: none;
+  max-width: none;
+  max-height: none;
+  object-fit: initial;
+}
+
+.vs-preview-stage .vs-title-text {
+  max-width: 94%;
+  padding: 0.18em 0.32em;
+  line-height: 1.15;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  box-shadow: none;
+}
+
+
+/* Non-destructive clip effects in the Video Inspector. */
+.vs-effects-inspector {
+  display: grid;
+  gap: 9px;
+  padding: 10px;
+  border: 1px solid #35435e;
+  border-radius: 7px;
+  background: #141d2e;
+}
+
+.vs-effects-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: #dbe3fa;
+  font-size: 11px;
+}
+
+.vs-effects-heading button {
+  min-height: 25px;
+  padding: 3px 9px;
+  border: 1px solid #465574;
+  border-radius: 5px;
+  background: #202c42;
+  color: #cbd6ef;
+  font: inherit;
+  cursor: pointer;
+}
+
+.vs-effects-heading button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.vs-media-item .vs-proxy-button {
+  flex: 0 0 auto;
+  min-width: 68px;
+  height: 27px;
+  padding: 0 6px;
+  border: 1px solid #495a78;
+  border-radius: 5px;
+  background: #222d43;
+  color: #c8d7f0;
+  font-size: 10px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.vs-media-item .vs-proxy-button:disabled {
+  opacity: .58;
+  cursor: default;
+}
+
+
+/* Color correction controls and SVG preview filters. */
+.vs-color-filter-defs {
+  position: absolute;
+  left: -10000px;
+  top: -10000px;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: 0;
+}
+
+.vs-color-correction-group {
+  display: grid;
+  gap: 8px;
+  padding: 9px;
+  border: 1px solid #35435e;
+  border-radius: 6px;
+  background: #101827;
+}
+
+.vs-color-correction-heading {
+  color: #b7c8e8;
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.vs-color-correction-group label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 92px;
+  align-items: center;
+  gap: 8px;
+}
+
+.vs-color-correction-group input {
+  width: 100%;
+  min-width: 0;
+}
+
+.vs-preview-stage {
+  position: relative;
+}
+
+.vs-scopes-panel {
+  flex: 0 1 126px;
+  min-height: 94px;
+}
+
+.app-shell .vs-scopes-panel {
+  border-color: var(--border);
+  background: var(--panel);
+}
+
+.app-shell .vs-scopes-heading {
+  color: var(--text);
+}
+
+
+/* Render queue and reusable export presets */
+.app-shell .vs-export-preset-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin: -5px 0 12px;
+}
+
+.app-shell .vs-export-preset-actions button,
+.app-shell .vs-render-queue-heading button,
+.app-shell .vs-render-queue-actions button,
+.app-shell .vs-render-queue-actions a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 29px;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-light);
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.2;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.app-shell .vs-export-preset-actions button:hover:not(:disabled),
+.app-shell .vs-render-queue-heading button:hover:not(:disabled),
+.app-shell .vs-render-queue-actions button:hover:not(:disabled),
+.app-shell .vs-render-queue-actions a:hover {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+
+.app-shell .vs-export-preset-actions button:disabled,
+.app-shell .vs-render-queue-heading button:disabled,
+.app-shell .vs-render-queue-actions button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.app-shell .vs-render-queue {
+  display: grid;
+  gap: 10px;
+  margin-top: 15px;
+  padding-top: 13px;
+  border-top: 1px solid var(--border);
+}
+
+.app-shell .vs-render-queue-heading,
+.app-shell .vs-render-queue-item-heading,
+.app-shell .vs-render-queue-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.app-shell .vs-render-queue-heading strong {
+  color: var(--text);
+  font-size: 12px;
+}
+
+.app-shell .vs-render-queue-heading span,
+.app-shell .vs-render-queue-item-heading span,
+.app-shell .vs-render-queue-empty {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.app-shell .vs-render-queue-list {
+  display: grid;
+  gap: 8px;
+}
+
+.app-shell .vs-render-queue-item {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-light);
+}
+
+.app-shell .vs-render-queue-item-heading strong {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-shell .vs-render-queue-item-heading span {
+  flex: 0 0 auto;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: var(--panel);
+}
+
+.app-shell .vs-render-queue-item .vs-progress {
+  height: 5px;
+  overflow: hidden;
+  border-radius: 99px;
+}
+
+.app-shell .vs-render-queue-item .vs-progress div {
+  height: 100%;
+  border-radius: inherit;
+  transition: width 180ms ease;
+}
+
+.app-shell .vs-render-queue-error {
+  margin: 0;
+  color: #e58b91;
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.app-shell .vs-render-queue-actions {
+  justify-content: flex-start;
+}
+
+.app-shell .vs-render-queue-actions a {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  color: var(--text);
+}
+
+.app-shell .vs-render-queue-empty {
+  padding: 12px;
+  border: 1px dashed var(--border);
+  border-radius: 7px;
+  line-height: 1.5;
+}
+
+@media (max-width: 420px) {
+  .app-shell .vs-render-queue-item-heading {
+    align-items: flex-start;
+  }
+
+  .app-shell .vs-render-queue-actions > * {
+    flex: 1 1 auto;
+  }
+}
+
+
+/* KatZ Studio preview zoom and maximized preview controls */
+.vs-preview-heading {
+  gap: 12px;
+  min-width: 0;
+}
+
+.vs-preview-heading-tools {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  min-width: 0;
+}
+
+.vs-preview-zoom-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.vs-preview-zoom-controls button,
+.vs-preview-maximize-button {
+  min-width: 28px;
+  height: 27px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid #465474;
+  border-radius: 5px;
+  background: #29354d;
+  color: #e1e8fa;
+  cursor: pointer;
+}
+
+.vs-preview-zoom-controls button:hover,
+.vs-preview-maximize-button:hover {
+  border-color: #8293e8;
+  background: #354363;
+}
+
+.vs-preview-zoom-controls button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.vs-preview-zoom-slider {
+  width: clamp(68px, 8vw, 112px);
+  min-width: 55px;
+  margin: 0;
+  accent-color: #8293e8;
+  cursor: pointer;
+}
+
+.vs-preview-zoom-value {
+  min-width: 38px;
+  color: #aab8d5;
+  font-family: monospace;
+  font-size: 10px;
+  text-align: right;
+}
+
+.vs-preview-zoom-viewport {
+  grid-area: 1 / 1;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  transform-origin: center center;
+}
+
+/* Maximized mode only changes the editor layout, not project dimensions. */
+.vs-edit-area.vs-preview-maximized .vs-preview-panel {
+  flex: 1 1 100%;
+  min-height: 0;
+  border-bottom: 0;
+}
+
+.vs-edit-area.vs-preview-maximized .vs-timeline-resize-handle,
+.vs-edit-area.vs-preview-maximized .vs-timeline-panel {
+  display: none;
+}
+
+/* Make the existing preview/timeline divider easier to grab. */
+.vs-timeline-resize-handle {
+  flex-basis: 10px;
+  min-height: 10px;
+}
+
+.vs-timeline-resize-handle::after {
+  width: 54px;
+  height: 3px;
+}
+
+.app-shell .vs-preview-zoom-controls button,
+.app-shell .vs-preview-maximize-button {
+  border-color: var(--border);
+  background: var(--panel-light);
+  color: var(--text);
+}
+
+.app-shell .vs-preview-zoom-controls button:hover,
+.app-shell .vs-preview-maximize-button:hover {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+
+.app-shell .vs-preview-zoom-value {
+  color: var(--text);
+}
+
+@media (max-width: 760px) {
+  .vs-preview-heading-tools {
+    gap: 5px;
+  }
+
+  .vs-preview-zoom-controls {
+    gap: 3px;
+  }
+
+  .vs-preview-zoom-slider {
+    width: 58px;
+    min-width: 44px;
+  }
+
+  .vs-preview-zoom-value {
+    min-width: 32px;
+  }
 }

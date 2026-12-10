@@ -2,6 +2,8 @@ import { app, BrowserWindow, Menu, dialog, ipcMain, shell } from "electron";
 import { once } from "node:events";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { assertTrustedRendererFrame } from "./ipc-security.mjs";
+import { createMusicVault } from "./music-vault.mjs";
 import {
   getVst3Status,
   loadVst3Host,
@@ -17,12 +19,125 @@ let videoServer = null;
 let appUrl = null;
 let vst3ShutdownStarted = false;
 
+const vaultE2EDir =
+  !app.isPackaged &&
+  process.env.KATZ_STUDIO_VAULT_E2E === "1" &&
+  process.env.KATZ_STUDIO_VAULT_E2E_DIR
+    ? path.resolve(process.env.KATZ_STUDIO_VAULT_E2E_DIR)
+    : null;
+
+
+
 
 function assertTrustedVst3Sender(event) {
-  if (!mainWindow || event.sender !== mainWindow.webContents) {
-    throw new Error("Untrusted VST3 IPC sender.");
-  }
+  assertTrustedRendererFrame(event, mainWindow, appUrl, "VST3");
 }
+
+let musicVault;
+
+function getMusicVault() {
+  if (!musicVault) {
+    musicVault = createMusicVault({
+      vaultFilePath: path.join(app.getPath("userData"), "music-vault.v1.json"),
+    });
+  }
+  return musicVault;
+}
+
+function assertTrustedMusicVaultSender(event) {
+  assertTrustedRendererFrame(event, mainWindow, appUrl, "Music Studio vault");
+}
+
+ipcMain.handle("katz:music-vault:status", event => {
+  assertTrustedMusicVaultSender(event);
+  return getMusicVault().getStatus();
+});
+
+ipcMain.handle("katz:music-vault:setup", async (event, passphrase) => {
+  assertTrustedMusicVaultSender(event);
+  return getMusicVault().setup(passphrase);
+});
+
+ipcMain.handle("katz:music-vault:unlock", async (event, passphrase) => {
+  assertTrustedMusicVaultSender(event);
+  return getMusicVault().unlock(passphrase);
+});
+
+ipcMain.handle("katz:music-vault:lock", event => {
+  assertTrustedMusicVaultSender(event);
+  return getMusicVault().lock();
+});
+
+ipcMain.handle("katz:music-vault:encrypt", async (event, plaintext) => {
+  assertTrustedMusicVaultSender(event);
+  return getMusicVault().encryptText(plaintext);
+});
+
+ipcMain.handle("katz:music-vault:decrypt", async (event, envelope) => {
+  assertTrustedMusicVaultSender(event);
+  return getMusicVault().decryptText(envelope);
+});
+
+ipcMain.handle("katz:music-vault:backup", async event => {
+  assertTrustedMusicVaultSender(event);
+
+  if (vaultE2EDir) {
+    return getMusicVault().exportBackup(
+      path.join(vaultE2EDir, "music-vault-backup.json"),
+    );
+  }
+
+  const selection = await dialog.showSaveDialog(mainWindow, {
+    title: "Back up Music Studio vault",
+    defaultPath: "katz-studio-music-vault.backup.json",
+    filters: [{ name: "KatZ Studio vault backup", extensions: ["json"] }],
+  });
+  if (selection.canceled || !selection.filePath) {
+    return { ok: false, cancelled: true };
+  }
+  return getMusicVault().exportBackup(selection.filePath);
+});
+
+ipcMain.handle("katz:music-vault:restore", async event => {
+  assertTrustedMusicVaultSender(event);
+
+  if (vaultE2EDir) {
+    return {
+      ok: true,
+      status: await getMusicVault().restoreBackup(
+        path.join(vaultE2EDir, "music-vault-backup.json"),
+      ),
+    };
+  }
+
+  const selection = await dialog.showOpenDialog(mainWindow, {
+    title: "Restore Music Studio vault backup",
+    properties: ["openFile"],
+    filters: [{ name: "KatZ Studio vault backup", extensions: ["json"] }],
+  });
+  if (selection.canceled || !selection.filePaths[0]) {
+    return { ok: false, cancelled: true };
+  }
+
+  const confirmation = await dialog.showMessageBox(mainWindow, {
+    type: "warning",
+    title: "Replace Music Studio vault?",
+    message: "Restore the selected vault backup?",
+    detail: "This replaces the current local vault. The restored vault will be locked and requires its original passphrase.",
+    buttons: ["Cancel", "Restore vault"],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  });
+  if (confirmation.response !== 1) {
+    return { ok: false, cancelled: true };
+  }
+
+  return {
+    ok: true,
+    status: await getMusicVault().restoreBackup(selection.filePaths[0]),
+  };
+});
 
 ipcMain.handle("katz:vst3:load", async event => {
   assertTrustedVst3Sender(event);
@@ -64,6 +179,11 @@ ipcMain.handle("katz:vst3:unload", async event => {
 
 app.setName("KatZ Studio");
 app.setAppUserModelId("com.katcodes420.katzstudio");
+
+if (vaultE2EDir) {
+  app.setPath("userData", path.join(vaultE2EDir, "user-data"));
+  app.setPath("sessionData", path.join(vaultE2EDir, "session-data"));
+}
 Menu.setApplicationMenu(null);
 
 function resolveMediaTools() {
@@ -120,6 +240,7 @@ function createMainWindow() {
   });
 
   mainWindow.webContents.on("console-message", details => {
+    if (process.env.KATZ_STUDIO_INPUT_DIAGNOSTICS !== "1") return;
     const message = details?.message;
     if (typeof message === "string" && message.startsWith("[KatZ Input]")) {
       console.log(message);
@@ -127,6 +248,7 @@ function createMainWindow() {
   });
 
   mainWindow.webContents.on("before-mouse-event", (_event, mouse) => {
+    if (process.env.KATZ_STUDIO_INPUT_DIAGNOSTICS !== "1") return;
     if (mouse.type !== "mouseDown" && mouse.type !== "mouseUp") return;
 
     console.log("[KatZ NativeInput]", JSON.stringify({
@@ -142,6 +264,7 @@ function createMainWindow() {
   mainWindow.webContents.on("did-finish-load", () => {
     console.log(`[KatZ] Renderer loaded: ${appUrl}`);
 
+    if (process.env.KATZ_STUDIO_INPUT_DIAGNOSTICS !== "1") return;
     void mainWindow?.webContents.executeJavaScript(String.raw`
       (() => {
         console.info("[KatZ Input] probe installed", document.readyState);
@@ -229,7 +352,10 @@ function createMainWindow() {
 }
 
 async function startApp() {
-  process.env.KATZ_API_PORT = "0";
+  process.env.KATZ_API_PORT =
+    process.env.KATZ_API_PORT && process.env.KATZ_API_PORT !== "0"
+      ? process.env.KATZ_API_PORT
+      : "4318";
   process.env.KATZ_WEB_ROOT = path.join(app.getAppPath(), "dist");
 
   const mediaTools = resolveMediaTools();

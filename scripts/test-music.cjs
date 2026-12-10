@@ -52,6 +52,13 @@ const {
   moveMusicNote,
   quantizeMusicNote,
   updateMusicNote,
+  copyMusicBarGroup,
+  pasteMusicBarGroup,
+  duplicateMusicBarGroup,
+  clearMusicBarGroup,
+  getMusicSampleSliceBounds,
+  getMusicArrangementPlaybackStep,
+  createMusicStemMixer,
   toggleMusicStep
 } = moduleInstance.exports;
 
@@ -575,6 +582,165 @@ test("Melody note validation checks pitch, bar position, length and velocity", (
   assert.equal(isMusicNote({ pitch: 72, start: 8, length: 9, velocity: 127 }), false);
   assert.equal(isMusicNote({ pitch: 72, start: 8, length: 4, velocity: 128 }), false);
   assert.equal(isMusicNote({ pitch: 84, start: 8, length: 1, velocity: 90 }), false);
+});
+
+
+test("Playlist group copy preserves gaps, active states and independent clips", () => {
+  const bars = createMusicBars(createEmptyMusicPattern());
+  bars[1].pattern.kick[2] = true;
+  bars[3].notes = [{ pitch: 65, start: 4, length: 2, velocity: 90 }];
+  bars[3].startStep = 2;
+  bars[3].endStep = 12;
+  const arrangement = Array(8).fill(true);
+  arrangement[3] = false;
+
+  const copied = copyMusicBarGroup(bars, arrangement, [3, 1, 1, -1, 8]);
+  assert.deepEqual(copied.map(item => item.offset), [0, 2]);
+  assert.deepEqual(copied.map(item => item.active), [true, false]);
+  assert.equal(copied[1].clip.startStep, 2);
+  assert.equal(copied[1].clip.endStep, 12);
+
+  copied[0].clip.pattern.kick[2] = false;
+  assert.equal(bars[1].pattern.kick[2], true);
+});
+
+test("Playlist group copy returns empty for no valid selections", () => {
+  const bars = createMusicBars(createEmptyMusicPattern());
+  assert.deepEqual(copyMusicBarGroup(bars, Array(8).fill(true), []), []);
+  assert.deepEqual(copyMusicBarGroup(bars, Array(8).fill(true), [-1, 8]), []);
+});
+
+test("Playlist group paste preserves offsets, clips and arrangement states", () => {
+  const bars = createMusicBars(createEmptyMusicPattern());
+  bars[1].pattern.kick[3] = true;
+  bars[3].notes = [{ pitch: 70, start: 6, length: 2, velocity: 100 }];
+  bars[3].startStep = 3;
+  bars[3].endStep = 14;
+
+  const arrangement = Array(8).fill(true);
+  arrangement[3] = false;
+  const clipboard = copyMusicBarGroup(bars, arrangement, [1, 3]);
+  const result = pasteMusicBarGroup(bars, arrangement, clipboard, 4);
+
+  assert.deepEqual(result.targetIndices, [4, 6]);
+  assert.equal(result.bars[4].pattern.kick[3], true);
+  assert.equal(result.bars[6].notes[0].pitch, 70);
+  assert.equal(result.bars[6].startStep, 3);
+  assert.equal(result.bars[6].endStep, 14);
+  assert.equal(result.arrangement[4], true);
+  assert.equal(result.arrangement[6], false);
+
+  result.bars[4].pattern.kick[3] = false;
+  assert.equal(bars[1].pattern.kick[3], true);
+});
+
+test("Playlist group paste rejects invalid and out-of-range destinations", () => {
+  const bars = createMusicBars(createEmptyMusicPattern());
+  const clip = copyMusicBarGroup(bars, Array(8).fill(true), [0, 2]);
+  assert.equal(pasteMusicBarGroup(bars, Array(8).fill(true), clip, 6), null);
+  assert.equal(pasteMusicBarGroup(bars, Array(8).fill(true), clip, -1), null);
+  assert.equal(pasteMusicBarGroup(bars, Array(8).fill(true), [], 0), null);
+});
+
+test("Playlist group duplication writes after the last selected bar", () => {
+  const bars = createMusicBars(createEmptyMusicPattern());
+  bars[1].pattern.snare[4] = true;
+  bars[3].pattern.hat[7] = true;
+  const arrangement = Array(8).fill(true);
+  arrangement[3] = false;
+
+  const result = duplicateMusicBarGroup(bars, arrangement, [3, 1]);
+  assert.deepEqual(result.targetIndices, [4, 6]);
+  assert.equal(result.bars[4].pattern.snare[4], true);
+  assert.equal(result.bars[6].pattern.hat[7], true);
+  assert.equal(result.arrangement[6], false);
+  assert.equal(duplicateMusicBarGroup(bars, arrangement, [6, 7]), null);
+});
+
+test("Clearing selected bars removes content but preserves clip trim metadata", () => {
+  const bars = createMusicBars(createDefaultMusicPattern());
+  bars[2].notes = [{ pitch: 64, start: 3, length: 2, velocity: 80 }];
+  bars[2].startStep = 4;
+  bars[2].endStep = 13;
+
+  const cleared = clearMusicBarGroup(bars, [2, -1, 8]);
+  assert.equal(cleared[2].notes.length, 0);
+  assert.equal(cleared[2].pattern.kick.some(Boolean), false);
+  assert.equal(cleared[2].startStep, 4);
+  assert.equal(cleared[2].endStep, 13);
+  assert.equal(cleared[1], bars[1]);
+});
+
+test("WAV sample slicing calculates exact equal-sized frame boundaries", () => {
+  assert.deepEqual(getMusicSampleSliceBounds(1000, 4, 0), { start: 0, end: 250 });
+  assert.deepEqual(getMusicSampleSliceBounds(1000, 4, 2), { start: 500, end: 750 });
+  assert.deepEqual(getMusicSampleSliceBounds(1000, 4, 3), { start: 750, end: 1000 });
+  assert.deepEqual(getMusicSampleSliceBounds(1001, 4, 1), { start: 250, end: 500 });
+});
+
+test("WAV sample slicing rejects invalid sizes, divisions and indices", () => {
+  assert.equal(getMusicSampleSliceBounds(0, 4, 0), null);
+  assert.equal(getMusicSampleSliceBounds(3, 4, 0), null);
+  assert.equal(getMusicSampleSliceBounds(100, 3, 0), null);
+  assert.equal(getMusicSampleSliceBounds(100, 4, -1), null);
+  assert.equal(getMusicSampleSliceBounds(100, 4, 4), null);
+});
+
+test("Arrangement playback wraps normally when looping is disabled", () => {
+  assert.deepEqual(
+    getMusicArrangementPlaybackStep(127, false, 2, 4),
+    { step: 127, nextStep: 0 },
+  );
+  assert.deepEqual(
+    getMusicArrangementPlaybackStep(128, false, 0, 7),
+    { step: 0, nextStep: 1 },
+  );
+});
+
+test("Arrangement playback enters and wraps within selected loop bars", () => {
+  assert.deepEqual(
+    getMusicArrangementPlaybackStep(0, true, 2, 4),
+    { step: 32, nextStep: 33 },
+  );
+  assert.deepEqual(
+    getMusicArrangementPlaybackStep(79, true, 2, 4),
+    { step: 79, nextStep: 32 },
+  );
+  assert.deepEqual(
+    getMusicArrangementPlaybackStep(80, true, 2, 4),
+    { step: 32, nextStep: 33 },
+  );
+});
+
+test("Arrangement loop markers are clamped to valid bars", () => {
+  assert.deepEqual(
+    getMusicArrangementPlaybackStep(0, true, 99, 99),
+    { step: 112, nextStep: 113 },
+  );
+  assert.deepEqual(
+    getMusicArrangementPlaybackStep(0, true, 5, 2),
+    { step: 80, nextStep: 81 },
+  );
+});
+
+test("Stem mixer isolates one track and preserves its channel settings", () => {
+  const mixer = createDefaultMusicMixer();
+  mixer.kick = { ...mixer.kick, volume: 0.3, delaySend: 0.4 };
+  mixer.snare = { ...mixer.snare, volume: 0.6, pan: -0.5, reverbSend: 0.7 };
+
+  const stem = createMusicStemMixer(mixer, "snare");
+  assert.equal(stem.kick.muted, true);
+  assert.equal(stem.snare.muted, false);
+  assert.equal(stem.hat.muted, true);
+  assert.equal(stem.melody.muted, true);
+  for (const track of ["kick", "snare", "hat", "melody"]) {
+    assert.equal(stem[track].solo, false);
+  }
+  assert.equal(stem.kick.volume, 0.3);
+  assert.equal(stem.kick.delaySend, 0.4);
+  assert.equal(stem.snare.volume, 0.6);
+  assert.equal(stem.snare.pan, -0.5);
+  assert.equal(stem.snare.reverbSend, 0.7);
 });
 
 console.log(`\n${passed} music tests passed; ${failures.length} failed.`);

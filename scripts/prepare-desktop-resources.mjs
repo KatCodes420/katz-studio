@@ -12,7 +12,6 @@ const binDir = path.join(output, "bin");
 const licenseDir = path.join(output, "licenses");
 const extension = process.platform === "win32" ? ".exe" : "";
 
-fs.rmSync(output, { recursive: true, force: true });
 fs.mkdirSync(binDir, { recursive: true });
 fs.mkdirSync(licenseDir, { recursive: true });
 
