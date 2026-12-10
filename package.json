@@ -22,7 +22,7 @@
     "test:brush-presets": "node scripts/test-brush-presets.cjs",
     "test:layers": "node scripts/test-layers.cjs",
     "test:appearance": "node scripts/test-appearance.cjs",
-    "test:music": "node scripts/test-music.cjs && node scripts/test-midi.cjs",
+    "test:music": "node scripts/test-music.cjs && node scripts/test-midi.cjs && node scripts/test-music-metering.cjs && node scripts/test-music-metering-integration.cjs",
     "test:midi": "node scripts/test-midi.cjs",
     "test:assets": "node scripts/test-assets.cjs",
     "test:asset-handoff": "node scripts/test-asset-handoff.cjs",
