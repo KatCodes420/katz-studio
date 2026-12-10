@@ -74,10 +74,13 @@ private:
 class AudioBridge {
 public:
     static constexpr uint32_t MaxFrames = 512;
+    static constexpr uint32_t MaxEvents = 2048;
+    static constexpr uint32_t MaxMidiEvents = 1024;
+    static constexpr uint32_t MaxParameterQueues = 2048;
     static constexpr double SampleRate = 48000.0;
     static constexpr size_t TransportHeaderBytes = 60;
     static constexpr uint32_t AudioPacketMagic = 0x33565A4B;
-    static constexpr uint32_t AudioPacketVersion = 1;
+    static constexpr uint32_t AudioPacketVersion = 2;
     static constexpr uint32_t TransportPlaying = 1u << 0;
     static constexpr uint32_t TransportMusicValid = 1u << 1;
     static constexpr uint32_t TransportBarValid = 1u << 2;
@@ -465,7 +468,7 @@ private:
             if (
                 packetMagic != AudioPacketMagic ||
                 packetVersion != AudioPacketVersion ||
-                frames == 0 || frames > MaxFrames || eventCount > 128 ||
+                frames == 0 || frames > MaxFrames || eventCount > MaxEvents ||
                 !validTransport
             ) {
                 disconnectClient(client);
@@ -473,32 +476,57 @@ private:
                 continue;
             }
 
-            std::array<uint8_t, 128 * 12> eventBytes {};
-            const size_t eventByteCount = static_cast<size_t>(eventCount) * 12;
+            std::array<uint8_t, MaxEvents * 16> eventBytes {};
+            const size_t eventByteCount = static_cast<size_t>(eventCount) * 16;
             if (!readExact(client, eventBytes.data(), eventByteCount)) {
                 disconnectClient(client);
                 client = InvalidSocket;
                 continue;
             }
 
-            Steinberg::Vst::EventList inputEvents(128);
+            struct ParameterAutomationPoint {
+                uint32_t sampleOffset;
+                Steinberg::Vst::ParamID id;
+                Steinberg::Vst::ParamValue value;
+            };
+            std::vector<ParameterAutomationPoint> parameterEvents;
+
+            Steinberg::Vst::EventList inputEvents(MaxMidiEvents);
             bool validEvents = true;
 
             for (uint32_t index = 0; index < eventCount; ++index) {
-                const uint8_t* wire = eventBytes.data() + index * 12;
+                const uint8_t* wire = eventBytes.data() + index * 16;
                 uint32_t sampleOffset = 0;
-                float velocity = 0.0f;
+                uint32_t payload = 0;
+                float value = 0.0f;
                 std::memcpy(&sampleOffset, wire, sizeof(sampleOffset));
-                std::memcpy(&velocity, wire + 8, sizeof(velocity));
+                std::memcpy(&payload, wire + 8, sizeof(payload));
+                std::memcpy(&value, wire + 12, sizeof(value));
 
                 const uint8_t eventType = wire[4];
                 const uint8_t channel = wire[5];
-                const uint8_t pitch = wire[6];
 
-                if (sampleOffset >= frames || eventType > 1 ||
-                    channel > 15 || pitch > 127 ||
-                    !std::isfinite(velocity) || velocity < 0.0f ||
-                    velocity > 1.0f) {
+                if (sampleOffset >= frames || eventType > 2) {
+                    validEvents = false;
+                    break;
+                }
+
+                if (eventType == 2) {
+                    if (!std::isfinite(value) || value < 0.0f || value > 1.0f) {
+                        validEvents = false;
+                        break;
+                    }
+
+                    parameterEvents.push_back({
+                        sampleOffset,
+                        static_cast<Steinberg::Vst::ParamID>(payload),
+                        static_cast<Steinberg::Vst::ParamValue>(value),
+                    });
+                    continue;
+                }
+
+                if (channel > 15 || payload > 127 ||
+                    !std::isfinite(value) || value < 0.0f || value > 1.0f) {
                     validEvents = false;
                     break;
                 }
@@ -512,16 +540,16 @@ private:
                 if (eventType == 1) {
                     event.type = Steinberg::Vst::Event::kNoteOnEvent;
                     event.noteOn.channel = channel;
-                    event.noteOn.pitch = pitch;
+                    event.noteOn.pitch = static_cast<Steinberg::int16>(payload);
                     event.noteOn.tuning = 0.0f;
-                    event.noteOn.velocity = velocity;
+                    event.noteOn.velocity = value;
                     event.noteOn.length = 0;
                     event.noteOn.noteId = -1;
                 } else {
                     event.type = Steinberg::Vst::Event::kNoteOffEvent;
                     event.noteOff.channel = channel;
-                    event.noteOff.pitch = pitch;
-                    event.noteOff.velocity = velocity;
+                    event.noteOff.pitch = static_cast<Steinberg::int16>(payload);
+                    event.noteOff.velocity = value;
                     event.noteOff.noteId = -1;
                     event.noteOff.tuning = 0.0f;
                 }
@@ -559,17 +587,55 @@ private:
             {
                 std::lock_guard<std::mutex> lock(processorMutex_);
 
-                Steinberg::Vst::ParameterChanges blockParameterChanges(1024);
+                struct BlockParameterPoint {
+                    Steinberg::Vst::ParamID id;
+                    Steinberg::Vst::ParamValue value;
+                    Steinberg::int32 sampleOffset;
+                };
+
+                std::vector<BlockParameterPoint> blockPoints;
                 const auto pendingChanges = parameterChanges_.take();
+                blockPoints.reserve(pendingChanges.size() + parameterEvents.size());
+
                 for (const auto& change : pendingChanges) {
+                    blockPoints.push_back({change.id, change.value, 0});
+                }
+                for (const auto& event : parameterEvents) {
+                    blockPoints.push_back({
+                        event.id,
+                        event.value,
+                        static_cast<Steinberg::int32>(event.sampleOffset),
+                    });
+                }
+
+                std::stable_sort(
+                    blockPoints.begin(), blockPoints.end(),
+                    [](const auto& left, const auto& right) {
+                        if (left.id != right.id) return left.id < right.id;
+                        return left.sampleOffset < right.sampleOffset;
+                    });
+
+                Steinberg::Vst::ParameterChanges blockParameterChanges(MaxParameterQueues);
+                for (size_t index = 0; index < blockPoints.size(); ++index) {
+                    const auto& change = blockPoints[index];
+
+                    // When a manual edit and automation share an exact offset,
+                    // the later automation event takes precedence.
+                    if (
+                        index + 1 < blockPoints.size() &&
+                        blockPoints[index + 1].id == change.id &&
+                        blockPoints[index + 1].sampleOffset == change.sampleOffset
+                    ) continue;
+
                     Steinberg::int32 queueIndex = 0;
                     auto* queue = blockParameterChanges.addParameterData(
                         change.id, queueIndex);
                     if (queue) {
                         Steinberg::int32 pointIndex = 0;
-                        queue->addPoint(0, change.value, pointIndex);
+                        queue->addPoint(change.sampleOffset, change.value, pointIndex);
                     }
                 }
+
 
                 float* inputChannels[2] = {
                     inputLeft.data(), inputRight.data()
@@ -618,7 +684,7 @@ private:
                 data.processContext = &processContext;
 
                 data.inputEvents = &inputEvents;
-                data.inputParameterChanges = pendingChanges.empty()
+                data.inputParameterChanges = blockPoints.empty()
                     ? nullptr : &blockParameterChanges;
 
                 const auto processResult = processor_->process(data);

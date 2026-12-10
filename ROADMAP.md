@@ -414,11 +414,11 @@ Verification: 114/114 timeline tests and 34/34 Video multi-selection/nesting tes
 - **Asset and media browser — foundation complete.** The Asset Browser and supported media handoff are implemented; richer management capabilities remain future work.
 - **Timeline editing — major Video milestone complete.** Video grouping, nesting, ripple editing and related workflows are implemented. Animation and Music timeline workflows still need specialist improvements.
 - **Non-destructive editing — partially complete.** Video clip effects and keyframes, plus Drawing layer opacity and blend modes, are available. Broader masks and adjustment-layer workflows remain.
-- **Export and rendering — partially complete.** Video render-queue and export-preset work is implemented. Music stem export and sample-rate/bit-depth controls remain open.
+- **Export and rendering — partially complete.** Video render-queue and export-preset work is implemented. Music stem export and sample-rate/bit-depth controls are implemented; offline VST3 rendering remains open.
 - **Drawing and Animation specialist tools — ongoing.** Continue toward the long-term capabilities in their studio roadmaps.
 - **Music instruments and sample management — foundation complete.** Sample browsing, slicing and presets are implemented; additional instruments remain.
 - **Video specialist capabilities — substantially advanced.** Proxy/relinking, transitions, color tools and render management are checked off in the Video milestone list.
-- **VST3 — native foundation complete, real-time processing remains open.** Inspection, instantiation and parameter control exist; audio processing, mixer routing, state restoration and automation remain.
+- **VST3 — live hosting and automation implemented.** Inspection, scanning, instantiation, native audio processing, mixer routing, editor/state restoration and live parameter automation are implemented. Offline VST3 rendering for WAV/FLAC and stem exports remains open.
 - **Collaboration, advanced AI and expensive rigging/multicamera systems — postponed.** Keep these behind reliable core workflows.
 
 ### Next major milestone — Piano Roll clipboard and keyboard workflow

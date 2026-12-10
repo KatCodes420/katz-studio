@@ -2,12 +2,13 @@ import type {
   MusicAutomationLane,
   MusicAutomationPoint,
   MusicAutomationTarget,
+  MusicBuiltInAutomationTarget,
 } from "./model";
 
 export const MUSIC_AUTOMATION_RECORDING_STEP_COUNT = 128;
 
 const AUTOMATION_RANGES: Record<
-  MusicAutomationTarget,
+  MusicBuiltInAutomationTarget,
   { min: number; max: number }
 > = {
   masterVolume: { min: 0, max: 1 },
@@ -39,7 +40,18 @@ export function getMusicAutomationRecordingPoint(
       state.step >= MUSIC_AUTOMATION_RECORDING_STEP_COUNT) return null;
   if (!Number.isFinite(value)) return null;
 
-  const range = AUTOMATION_RANGES[target];
+  const builtInRange = AUTOMATION_RANGES[target as MusicBuiltInAutomationTarget];
+  const vst3Match = /^vst3:([0-9a-f]{32}):([0-9]{1,10})$/i.exec(target);
+  const vst3ParameterId = vst3Match ? Number(vst3Match[2]) : -1;
+  const validVst3Target = Boolean(
+    vst3Match &&
+    Number.isInteger(vst3ParameterId) &&
+    vst3ParameterId >= 0 &&
+    vst3ParameterId <= 0xffffffff
+  );
+  const range = builtInRange ?? (validVst3Target ? { min: 0, max: 1 } : null);
+  if (!range) return null;
+
   return {
     step: state.step,
     value: Math.min(range.max, Math.max(range.min, value)),
@@ -51,6 +63,10 @@ export function recordMusicAutomationValue(
   state: MusicAutomationRecordingState,
   target: MusicAutomationTarget,
   value: number,
+  metadata?: Pick<
+    MusicAutomationLane,
+    "pluginClassId" | "pluginParameterId" | "pluginParameterName"
+  >,
 ): MusicAutomationLane[] {
   const point = getMusicAutomationRecordingPoint(state, target, value);
   if (!point) return lanes;
@@ -68,7 +84,12 @@ export function recordMusicAutomationValue(
     .sort((a, b) => a.step - b.step);
 
   const next = [...lanes];
-  const lane = { target, points };
+  const lane: MusicAutomationLane = {
+    ...(existingLane ?? {}),
+    ...metadata,
+    target,
+    points,
+  };
 
   if (laneIndex < 0) next.push(lane);
   else next[laneIndex] = lane;

@@ -481,8 +481,8 @@ export async function processVst3AudioBlock(
     throw new Error("VST3 audio queue is full.");
   }
 
-  if (!Array.isArray(eventsValue) || eventsValue.length > 128) {
-    throw new Error("Invalid VST3 MIDI event list.");
+  if (!Array.isArray(eventsValue) || eventsValue.length > 2048) {
+    throw new Error("Invalid VST3 audio event list.");
   }
 
   const transport = transportValue;
@@ -506,40 +506,55 @@ export async function processVst3AudioBlock(
     throw new Error("Invalid VST3 transport context.");
   }
 
-  const eventBytes = Buffer.alloc(eventsValue.length * 12);
+  // Version 2 uses 16-byte event records for MIDI and parameter automation.
+  const eventBytes = Buffer.alloc(eventsValue.length * 16);
   eventsValue.forEach((event, index) => {
-    if (
-      !event ||
-      !Number.isInteger(event.sampleOffset) ||
-      event.sampleOffset < 0 ||
-      event.sampleOffset >= frames ||
-      !["noteOn", "noteOff"].includes(event.type) ||
-      !Number.isInteger(event.pitch) || event.pitch < 0 || event.pitch > 127 ||
-      !Number.isInteger(event.channel ?? 0) ||
-      (event.channel ?? 0) < 0 || (event.channel ?? 0) > 15 ||
-      typeof event.velocity !== "number" ||
-      !Number.isFinite(event.velocity) ||
-      event.velocity < 0 || event.velocity > 1
-    ) {
-      throw new Error("Invalid VST3 MIDI event.");
+    const isParameter = event?.type === "parameter";
+    const validCommon =
+      event &&
+      Number.isInteger(event.sampleOffset) &&
+      event.sampleOffset >= 0 &&
+      event.sampleOffset < frames;
+
+    const validParameter = isParameter &&
+      Number.isInteger(event.id) &&
+      event.id >= 0 && event.id <= 0xffffffff &&
+      typeof event.value === "number" &&
+      Number.isFinite(event.value) &&
+      event.value >= 0 && event.value <= 1;
+
+    const validMidi = !isParameter &&
+      ["noteOn", "noteOff"].includes(event?.type) &&
+      Number.isInteger(event.pitch) && event.pitch >= 0 && event.pitch <= 127 &&
+      Number.isInteger(event.channel ?? 0) &&
+      (event.channel ?? 0) >= 0 && (event.channel ?? 0) <= 15 &&
+      typeof event.velocity === "number" &&
+      Number.isFinite(event.velocity) &&
+      event.velocity >= 0 && event.velocity <= 1;
+
+    if (!validCommon || (!validParameter && !validMidi)) {
+      throw new Error("Invalid VST3 MIDI or parameter automation event.");
     }
 
-    const offset = index * 12;
+    const offset = index * 16;
     eventBytes.writeUInt32LE(event.sampleOffset, offset);
-    eventBytes.writeUInt8(event.type === "noteOn" ? 1 : 0, offset + 4);
-    eventBytes.writeUInt8(event.channel ?? 0, offset + 5);
-    eventBytes.writeUInt8(event.pitch, offset + 6);
-    eventBytes.writeUInt8(0, offset + 7);
-    eventBytes.writeFloatLE(event.velocity, offset + 8);
+    eventBytes.writeUInt8(
+      isParameter ? 2 : event.type === "noteOn" ? 1 : 0,
+      offset + 4,
+    );
+    eventBytes.writeUInt8(isParameter ? 0 : (event.channel ?? 0), offset + 5);
+    eventBytes.writeUInt16LE(0, offset + 6);
+    eventBytes.writeUInt32LE(isParameter ? event.id : event.pitch, offset + 8);
+    eventBytes.writeFloatLE(isParameter ? event.value : event.velocity, offset + 12);
   });
 
-  // KZV3 / version 1 / 60-byte fixed header.
+  // KZV3 / version 2 / 60-byte fixed header; event records are 16 bytes.
   // Flags: playing=1, musical position=2, bar position=4, tempo=8,
   // time signature=16. The project sample clock is always valid.
   const header = Buffer.alloc(60);
   const transportFlags = (transport.playing ? 1 : 0) | 2 | 4 | 8 | 16;
   header.writeUInt32LE(0x33565a4b, 0);
-  header.writeUInt32LE(1, 4);
+  header.writeUInt32LE(2, 4);
   header.writeUInt32LE(frames, 8);
   header.writeUInt32LE(eventsValue.length, 12);
   header.writeUInt32LE(transportFlags, 16);

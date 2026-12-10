@@ -42,6 +42,8 @@ import {
   updateMusicNote,
   type MusicNote,
   type MusicBarClipboardItem,
+  createVst3AutomationTarget,
+  type MusicAutomationLane,
   type MusicAutomationPoint,
   type MusicAutomationTarget,
   type MusicDrumSampleSettings,
@@ -1030,11 +1032,17 @@ export default function MusicStudio() {
   const drumSamplesRef = useRef<DecodedDrumSamples>({ kick: null, snare: null, hat: null });
   const mixerNodesRef = useRef<MixerNodes | null>(null);
   const [initialVst3States] = useState<Vst3SavedState[]>(loadVst3ProjectStates);
+  const [vst3AutomationParameters, setVst3AutomationParameters] = useState<{
+    classId: string;
+    parameters: Vst3Parameter[];
+  } | null>(null);
   const vst3ProjectStatesRef = useRef<Vst3SavedState[]>(initialVst3States);
   const [vst3StateRevision, setVst3StateRevision] = useState(0);
   const mixerRef = useRef(mixer);
   const effectsRef = useRef(effects);
   const automationRef = useRef(project.automation);
+  const activeVst3ClassIdRef = useRef<string | null>(null);
+  const vst3ParametersRef = useRef<Vst3Parameter[]>([]);
   const automationWriteArmedRef = useRef(false);
   const selectedAutomationTargetRef = useRef(selectedAutomationTarget);
   const playingRef = useRef(false);
@@ -1571,6 +1579,51 @@ export default function MusicStudio() {
   const setMetronome = (enabled: boolean) =>
     commitProject((current) => ({ ...current, metronome: enabled }));
 
+  const vst3AutomationTargets = (() => {
+    const options = new Map<MusicAutomationTarget, {
+      value: MusicAutomationTarget;
+      label: string;
+    }>();
+
+    for (const lane of project.automation) {
+      if (
+        !lane.pluginClassId ||
+        typeof lane.pluginParameterId !== "number"
+      ) continue;
+
+      const value = createVst3AutomationTarget(
+        lane.pluginClassId,
+        lane.pluginParameterId,
+      );
+      if (!value || value !== lane.target) continue;
+
+      const name = lane.pluginParameterName || `Parameter ${lane.pluginParameterId}`;
+      options.set(value, {
+        value,
+        label: `Saved VST3 · ${name} · ${lane.pluginClassId.slice(0, 8)}`,
+      });
+    }
+
+    if (vst3AutomationParameters) {
+      for (const parameter of vst3AutomationParameters.parameters) {
+        if (parameter.readOnly) continue;
+
+        const value = createVst3AutomationTarget(
+          vst3AutomationParameters.classId,
+          parameter.id,
+        );
+        if (!value) continue;
+
+        options.set(value, {
+          value,
+          label: `VST3 · ${parameter.name}`,
+        });
+      }
+    }
+
+    return [...options.values()];
+  })();
+
   const selectAutomationTarget = (target: MusicAutomationTarget) => {
     selectedAutomationTargetRef.current = target;
     setSelectedAutomationTarget(target);
@@ -1586,6 +1639,10 @@ export default function MusicStudio() {
     current: Project,
     target: MusicAutomationTarget,
     value: number,
+    metadata?: Pick<
+      MusicAutomationLane,
+      "pluginClassId" | "pluginParameterId" | "pluginParameterName"
+    >,
   ): Project => {
     if (selectedAutomationTargetRef.current !== target) return current;
 
@@ -1598,6 +1655,7 @@ export default function MusicStudio() {
       },
       target,
       value,
+      metadata,
     );
 
     return automation === current.automation
@@ -1648,7 +1706,32 @@ export default function MusicStudio() {
     points.sort((a, b) => a.step - b.step);
 
     const automation = current.automation.filter((item) => item.target !== target);
-    automation.push({ target, points });
+    const pluginMatch = /^vst3:([0-9a-f]{32}):([0-9]{1,10})$/i.exec(target);
+    let pluginMetadata: Pick<
+      MusicAutomationLane,
+      "pluginClassId" | "pluginParameterId" | "pluginParameterName"
+    > = {};
+
+    if (pluginMatch) {
+      const pluginClassId = pluginMatch[1].toLowerCase();
+      const pluginParameterId = Number(pluginMatch[2]);
+      const liveName = activeVst3ClassIdRef.current === pluginClassId
+        ? vst3ParametersRef.current.find(
+            parameter => parameter.id === pluginParameterId
+          )?.name
+        : undefined;
+      const pluginParameterName = liveName ?? lane?.pluginParameterName;
+
+      pluginMetadata = {
+        pluginClassId,
+        pluginParameterId,
+        ...(pluginParameterName
+          ? { pluginParameterName: pluginParameterName.slice(0, 128) }
+          : {}),
+      };
+    }
+
+    automation.push({ ...(lane ?? {}), ...pluginMetadata, target, points });
     return { ...current, automation };
   }), [commitProject]);
 
@@ -1661,7 +1744,7 @@ export default function MusicStudio() {
 
     const points = lane.points.filter((point) => point.step !== step);
     const automation = current.automation.filter((item) => item.target !== target);
-    if (points.length) automation.push({ target, points });
+    if (points.length) automation.push({ ...lane, points });
     return { ...current, automation };
   }), [commitProject]);
 
@@ -2312,6 +2395,56 @@ export default function MusicStudio() {
     }
   };
 
+  const handleVst3ParameterChange = useCallback((
+    classId: string,
+    id: number,
+    name: string,
+    value: number,
+  ) => {
+    const target = createVst3AutomationTarget(classId, id);
+    if (
+      !target ||
+      activeVst3ClassIdRef.current !== classId.toLowerCase() ||
+      selectedAutomationTargetRef.current !== target
+    ) return;
+
+    commitProject(current => {
+      const automation = recordMusicAutomationValue(
+        current.automation,
+        {
+          armed: automationWriteArmedRef.current,
+          playing: playingRef.current,
+          step: playheadStepRef.current,
+        },
+        target,
+        value,
+        {
+          pluginClassId: classId.toLowerCase(),
+          pluginParameterId: id,
+          pluginParameterName: name.slice(0, 128),
+        },
+      );
+
+      return automation === current.automation
+        ? current
+        : { ...current, automation };
+    });
+  }, [commitProject]);
+
+  const handleVst3PluginParametersChange = useCallback((
+    classId: string | null,
+    parameters: Vst3Parameter[],
+  ) => {
+    const normalizedClassId = classId?.toLowerCase() ?? null;
+    activeVst3ClassIdRef.current = normalizedClassId;
+    vst3ParametersRef.current = parameters;
+    setVst3AutomationParameters(
+      normalizedClassId
+        ? { classId: normalizedClassId, parameters }
+        : null
+    );
+  }, []);
+
   const handleVst3PluginStateSave = useCallback((saved: Vst3SavedState) => {
     const current = vst3ProjectStatesRef.current;
     const index = current.findIndex(state => state.classId === saved.classId);
@@ -2340,11 +2473,18 @@ export default function MusicStudio() {
     instrument: boolean,
     classId: string | null
   ) => {
-    const nodes = mixerNodesRef.current;
+    activeVst3ClassIdRef.current = loaded && classId
+      ? classId.toLowerCase()
+      : null;
     if (!loaded) {
+      vst3ParametersRef.current = [];
+      setVst3AutomationParameters(null);
+      const nodes = mixerNodesRef.current;
       if (nodes) disconnectVst3Processor(nodes);
       return;
     }
+
+    const nodes = mixerNodesRef.current;
 
     const savedStates = vst3ProjectStatesRef.current;
     const pendingState = savedStates.find(state => state.classId === classId);
@@ -3473,6 +3613,37 @@ export default function MusicStudio() {
             timeSigDenominator: 4,
             playing: true,
           });
+
+          const activePluginClassId = activeVst3ClassIdRef.current;
+          if (activePluginClassId) {
+            const lanes = automationRef.current;
+            for (const lane of lanes) {
+              const parameterId = lane.pluginParameterId;
+              if (
+                lane.pluginClassId !== activePluginClassId ||
+                typeof parameterId !== "number" ||
+                !Number.isInteger(parameterId) ||
+                parameterId < 0 ||
+                parameterId > 0xffffffff ||
+                !lane.points.length ||
+                songStep < lane.points[0].step
+              ) continue;
+
+              const value = getMusicAutomationValue(
+                lanes,
+                lane.target,
+                songStep,
+                lane.points[0].value,
+              );
+
+              mixerNodes.vst3Worklet.port.postMessage({
+                type: "parameterAutomation",
+                time: scheduledTime,
+                id: parameterId,
+                value,
+              });
+            }
+          }
         }
 
         const filterCutoff = applyMusicAutomation(
@@ -4391,6 +4562,9 @@ export default function MusicStudio() {
                 {AUTOMATION_TARGETS.map((item) => (
                   <option key={item.value} value={item.value}>{item.label}</option>
                 ))}
+                {vst3AutomationTargets.map((item) => (
+                  <option key={item.value} value={item.value}>{item.label}</option>
+                ))}
               </select>
             </label>
             <button
@@ -4738,6 +4912,8 @@ export default function MusicStudio() {
           <Vst3Panel
             onPluginChange={handleVst3PluginChange}
             onPluginStateSave={handleVst3PluginStateSave}
+            onPluginParametersChange={handleVst3PluginParametersChange}
+            onParameterChange={handleVst3ParameterChange}
           />
 
           <section className="music-side-section music-settings">

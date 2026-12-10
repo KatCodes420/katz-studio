@@ -10,9 +10,13 @@ export type Vst3SavedState = {
 export function Vst3Panel({
   onPluginChange,
   onPluginStateSave,
+  onPluginParametersChange,
+  onParameterChange,
 }: {
   onPluginChange?: (loaded: boolean, audioReady: boolean, instrument: boolean, classId: string | null) => void | Promise<void>;
   onPluginStateSave?: (state: Vst3SavedState) => void | Promise<void>;
+  onPluginParametersChange?: (classId: string | null, parameters: Vst3Parameter[]) => void;
+  onParameterChange?: (classId: string, id: number, name: string, value: number) => void;
 } = {}) {
   const [plugin, setPlugin] = useState<string | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
@@ -24,6 +28,43 @@ export function Vst3Panel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const stateSaveTimerRef = useRef<number | null>(null);
+  const classIdRef = useRef<string | null>(null);
+  const parametersRef = useRef<Vst3Parameter[]>([]);
+
+  const publishParameters = useCallback((
+    nextParameters: Vst3Parameter[],
+    detectChanges = true,
+  ) => {
+    const previous = parametersRef.current;
+    const classId = classIdRef.current;
+
+    parametersRef.current = nextParameters;
+    setParameters(nextParameters);
+    onPluginParametersChange?.(classId, nextParameters);
+
+    if (!detectChanges || !classId) return;
+
+    const previousById = new Map(previous.map(parameter => [
+      parameter.id,
+      parameter,
+    ]));
+
+    for (const parameter of nextParameters) {
+      const oldParameter = previousById.get(parameter.id);
+      if (
+        oldParameter &&
+        !parameter.readOnly &&
+        oldParameter.normalized !== parameter.normalized
+      ) {
+        onParameterChange?.(
+          classId,
+          parameter.id,
+          parameter.name,
+          parameter.normalized,
+        );
+      }
+    }
+  }, [onPluginParametersChange, onParameterChange]);
 
   useEffect(() => () => {
     if (stateSaveTimerRef.current !== null) {
@@ -31,7 +72,7 @@ export function Vst3Panel({
     }
   }, []);
 
-  const preservePluginState = async () => {
+  const preservePluginState = useCallback(async () => {
     const bridge = window.katzVst3;
     if (!bridge) return;
 
@@ -51,9 +92,9 @@ export function Vst3Panel({
       component: state.component,
       controller: state.controller,
     });
-  };
+  }, [onPluginStateSave]);
 
-  const schedulePluginStateSave = () => {
+  const schedulePluginStateSave = useCallback(() => {
     if (stateSaveTimerRef.current !== null) {
       window.clearTimeout(stateSaveTimerRef.current);
     }
@@ -63,7 +104,7 @@ export function Vst3Panel({
         setError(reason instanceof Error ? reason.message : String(reason));
       });
     }, 300);
-  };
+  }, [preservePluginState]);
 
   const refreshParameters = useCallback(async () => {
     const bridge = window.katzVst3;
@@ -72,8 +113,8 @@ export function Vst3Panel({
     const result = await bridge.sendCommand({ action: "parameters" });
     if (!result.ok) throw new Error(result.error || "Could not read parameters.");
 
-    setParameters(result.parameters ?? []);
-  }, []);
+    publishParameters(result.parameters ?? []);
+  }, [publishParameters]);
 
   useEffect(() => {
     const bridge = window.katzVst3;
@@ -83,16 +124,22 @@ export function Vst3Panel({
 
     void bridge.getStatus().then(async status => {
       if (cancelled) return;
+
+      classIdRef.current = status.loaded ? status.classId ?? null : null;
+      publishParameters([], false);
       setEditorOpen(status.editorOpen === true);
       await onPluginChange?.(status.loaded, status.audioReady, status.instrument, status.classId);
-      if (!status.loaded) return;
+      if (!status.loaded) {
+        setPlugin(null);
+        return;
+      }
 
       setPlugin(status.plugin || "VST3 Plugin");
 
       try {
         const result = await bridge.sendCommand({ action: "parameters" });
         if (!cancelled && result.ok) {
-          setParameters(result.parameters ?? []);
+          publishParameters(result.parameters ?? [], false);
         }
       } catch (reason) {
         if (!cancelled) {
@@ -106,7 +153,7 @@ export function Vst3Panel({
     });
 
     return () => { cancelled = true; };
-  }, [onPluginChange]);
+  }, [onPluginChange, publishParameters]);
 
   useEffect(() => {
     const bridge = window.katzVst3;
@@ -153,7 +200,7 @@ export function Vst3Panel({
       active = false;
       window.clearInterval(timer);
     };
-  }, [plugin]);
+  }, [plugin, refreshParameters, schedulePluginStateSave]);
 
   const loadPlugin = async (pluginPath?: string) => {
     const bridge = window.katzVst3;
@@ -175,6 +222,8 @@ export function Vst3Panel({
       setPlugin(result.plugin || "VST3 Plugin");
       setEditorOpen(false);
       const status = await bridge.getStatus();
+      classIdRef.current = status.loaded ? status.classId ?? null : null;
+      publishParameters([], false);
       setEditorOpen(status.editorOpen === true);
       await onPluginChange?.(status.loaded, status.audioReady, status.instrument, status.classId);
       await refreshParameters();
@@ -224,8 +273,9 @@ export function Vst3Panel({
       await preservePluginState();
       await bridge.unloadPlugin();
       setPlugin(null);
+      classIdRef.current = null;
+      publishParameters([], false);
       setEditorOpen(false);
-      setParameters([]);
       await onPluginChange?.(false, false, false, null);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -305,7 +355,7 @@ export function Vst3Panel({
       if (!result.ok) throw new Error(result.error || "Parameter update failed.");
       schedulePluginStateSave();
 
-      setParameters(current => current.map(parameter =>
+      const nextParameters = parametersRef.current.map(parameter =>
         parameter.id === id
           ? {
               ...parameter,
@@ -313,8 +363,10 @@ export function Vst3Panel({
               plain: result.plain ?? parameter.plain
             }
           : parameter
-      ));
+      );
+      publishParameters(nextParameters);
     } catch (reason) {
+      setParameters(parametersRef.current);
       setError(reason instanceof Error ? reason.message : String(reason));
     }
   };
