@@ -114,8 +114,8 @@ Updated: 10 December 2026
 - [x] Vault locks on desktop application restart and requires passphrase unlock
 - [x] Export individual stems (single-track WAV and all-stems ZIP)
 - [x] Export sample-rate selection (44.1/48/96 kHz) and WAV bit-depth options (16/24/32-bit)
-- [ ] CPU and audio latency monitoring
-- [ ] Audio engine performance improvements
+- [x] Main-thread audio scheduler-load and browser AudioContext latency monitoring (sample rate and base/output latency where supported; does not report audio-render-thread CPU).
+- [x] Targeted live-scheduler allocation reduction using direct drum-lane checks and melody-note iteration; offline rendering remains unchanged.
 
 ### Completed milestone — Music Studio 0.5.0 encrypted desktop vault
 
@@ -155,5 +155,4 @@ The cryptographic implementation has not received an independent external securi
 
 ### Updated next priorities
 
-1. CPU and audio-latency monitoring plus audio-engine performance improvements.
-2. VST3 plugin editor windows, scanning/management and parameter automation.
+1. VST3 plugin editor windows, scanning/management and parameter automation.

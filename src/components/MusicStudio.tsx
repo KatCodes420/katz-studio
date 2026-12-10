@@ -53,6 +53,14 @@ import {
 import { recordMusicAutomationValue } from "../music/automationRecording";
 import { createMusicVoicePlan } from "../music/synth";
 import {
+  getMusicAudioLatencyMetrics,
+  summarizeMusicSchedulerSamples,
+  MUSIC_PERFORMANCE_REPORT_INTERVAL_MS,
+  MUSIC_SCHEDULER_INTERVAL_MS,
+  MUSIC_SCHEDULER_LOOKAHEAD_SECONDS,
+  type MusicAudioPerformanceSnapshot,
+} from "../music/performance";
+import {
   parseMusicStudioPreferences,
   type MusicStudioPreferences,
 } from "../music/preferences";
@@ -1012,6 +1020,8 @@ export default function MusicStudio() {
   const [exportError, setExportError] = useState("");
   const [recording, setRecording] = useState(false);
   const [meterSources, setMeterSources] = useState<MusicMeterSources | null>(null);
+  const [audioPerformance, setAudioPerformance] =
+    useState<MusicAudioPerformanceSnapshot | null>(null);
   const [historyAvailability, setHistoryAvailability] = useState({ canUndo: false, canRedo: false });
   const contextRef = useRef<AudioContext | null>(null);
   const studioRef = useRef<HTMLElement | null>(null);
@@ -1507,10 +1517,33 @@ export default function MusicStudio() {
     noiseRef.current = null;
     mixerNodesRef.current = null;
     setMeterSources(null);
+    setAudioPerformance(null);
     drumSamplesRef.current = { kick: null, snare: null, hat: null };
 
     void context.close().catch(() => undefined);
   }, [preferences.latencyMode]);
+
+  useEffect(() => {
+    const context = contextRef.current;
+    if (!meterSources || !context || context.state === "closed") {
+      setAudioPerformance(null);
+      return;
+    }
+
+    const updateContextDiagnostics = () => {
+      setAudioPerformance({
+        ...getMusicAudioLatencyMetrics(context),
+        contextState: context.state,
+        scheduler: null,
+      });
+    };
+
+    updateContextDiagnostics();
+    context.addEventListener("statechange", updateContextDiagnostics);
+    return () => {
+      context.removeEventListener("statechange", updateContextDiagnostics);
+    };
+  }, [meterSources]);
 
   const setTempo = (value: number) =>
     commitProject((current) => ({ ...current, bpm: clampMusicBpm(value) }));
@@ -3408,8 +3441,12 @@ export default function MusicStudio() {
     const initialLoop = loopSettingsRef.current;
     let songStep = initialLoop.enabled ? initialLoop.start * STEPS : 0;
     let nextTime = context.currentTime + 0.05;
+    const schedulerSamples: number[] = [];
+    let lastPerformanceReportAt = performance.now();
+
     const scheduleAhead = () => {
-      while (nextTime < context.currentTime + 0.12) {
+      const schedulerPassStartedAt = performance.now();
+      while (nextTime < context.currentTime + MUSIC_SCHEDULER_LOOKAHEAD_SECONDS) {
         const loop = loopSettingsRef.current;
         const playbackStep = getMusicArrangementPlaybackStep(
           songStep, loop.enabled, loop.start, loop.end,
@@ -3457,37 +3494,79 @@ export default function MusicStudio() {
         if (arrangementRef.current[currentBar]) {
           const clip = barsRef.current[currentBar];
           const isClipStep = currentStep >= clip.startStep && currentStep < clip.endStep;
-          for (const track of isClipStep ? getMusicTracksForStep(clip.pattern, currentStep) : []) {
-            playHit(context, noise, track, scheduledTime, mixerNodes.channels[track].gain, drumSamplesRef.current[track], drumSampleSettingsRef.current[track], currentStep);
-          }
-          for (const note of isClipStep ? getMusicNotesForStep(clip.notes, currentStep) : []) {
-            const noteEnd = getMusicStepTime(
-              barStartTime, Math.min(clip.endStep, currentStep + note.length), bpmRef.current, swingRef.current
-            );
-            if (mixerNodes.vst3Instrument && mixerNodes.vst3Worklet) {
-              const port = mixerNodes.vst3Worklet.port;
-              port.postMessage({
-                type: "midi",
-                eventType: "noteOn",
-                time: scheduledTime,
-                pitch: note.pitch,
-                velocity: Math.max(0, Math.min(1, note.velocity / 127)),
-                channel: 0,
-              });
-              port.postMessage({
-                type: "midi",
-                eventType: "noteOff",
-                time: noteEnd,
-                pitch: note.pitch,
-                velocity: 0,
-                channel: 0,
-              });
-            } else {
-              playMelodyNote(
-                context, note, scheduledTime, noteEnd - scheduledTime,
-                mixerNodes.channels.melody.gain,
-                { ...instrumentRef.current, filterCutoff }
+
+          if (isClipStep) {
+            const pattern = clip.pattern;
+
+            // Inspect the three fixed drum lanes directly. This avoids
+            // allocating filtered track arrays on every scheduler step.
+            if (pattern.kick[currentStep]) {
+              playHit(
+                context, noise, "kick", scheduledTime,
+                mixerNodes.channels.kick.gain,
+                drumSamplesRef.current.kick,
+                drumSampleSettingsRef.current.kick,
+                currentStep,
               );
+            }
+            if (pattern.snare[currentStep]) {
+              playHit(
+                context, noise, "snare", scheduledTime,
+                mixerNodes.channels.snare.gain,
+                drumSamplesRef.current.snare,
+                drumSampleSettingsRef.current.snare,
+                currentStep,
+              );
+            }
+            if (pattern.hat[currentStep]) {
+              playHit(
+                context, noise, "hat", scheduledTime,
+                mixerNodes.channels.hat.gain,
+                drumSamplesRef.current.hat,
+                drumSampleSettingsRef.current.hat,
+                currentStep,
+              );
+            }
+
+            // Iterate the clip's notes without creating a filtered array.
+            for (const note of clip.notes) {
+              if (note.start !== currentStep) continue;
+
+              const noteEnd = getMusicStepTime(
+                barStartTime,
+                Math.min(clip.endStep, currentStep + note.length),
+                bpmRef.current,
+                swingRef.current,
+              );
+
+              if (mixerNodes.vst3Instrument && mixerNodes.vst3Worklet) {
+                const port = mixerNodes.vst3Worklet.port;
+                port.postMessage({
+                  type: "midi",
+                  eventType: "noteOn",
+                  time: scheduledTime,
+                  pitch: note.pitch,
+                  velocity: Math.max(0, Math.min(1, note.velocity / 127)),
+                  channel: 0,
+                });
+                port.postMessage({
+                  type: "midi",
+                  eventType: "noteOff",
+                  time: noteEnd,
+                  pitch: note.pitch,
+                  velocity: 0,
+                  channel: 0,
+                });
+              } else {
+                playMelodyNote(
+                  context,
+                  note,
+                  scheduledTime,
+                  noteEnd - scheduledTime,
+                  mixerNodes.channels.melody.gain,
+                  { ...instrumentRef.current, filterCutoff },
+                );
+              }
             }
           }
         }
@@ -3509,8 +3588,24 @@ export default function MusicStudio() {
           barsRef.current.length,
         ).nextStep;
       }
+
+      // Publish diagnostics at a relaxed cadence, not on every audio step.
+      const reportTime = performance.now();
+      schedulerSamples.push(reportTime - schedulerPassStartedAt);
+      if (reportTime - lastPerformanceReportAt >= MUSIC_PERFORMANCE_REPORT_INTERVAL_MS) {
+        setAudioPerformance({
+          ...getMusicAudioLatencyMetrics(context),
+          contextState: context.state,
+          scheduler: summarizeMusicSchedulerSamples(
+            schedulerSamples,
+            MUSIC_SCHEDULER_INTERVAL_MS,
+          ),
+        });
+        schedulerSamples.length = 0;
+        lastPerformanceReportAt = reportTime;
+      }
     };
-    const interval = window.setInterval(scheduleAhead, 25);
+    const interval = window.setInterval(scheduleAhead, MUSIC_SCHEDULER_INTERVAL_MS);
     scheduleAhead();
 
     return () => {
@@ -4669,6 +4764,77 @@ export default function MusicStudio() {
             <div className="music-settings-autosave">
               <strong>PREFERENCES · SAVED</strong>
               <p>Audio settings are stored separately from your project.</p>
+            </div>
+
+            <div className="music-settings-autosave music-performance-panel" aria-live="polite">
+              <strong>SCHEDULER & AUDIO DIAGNOSTICS</strong>
+              <div className="music-performance-grid">
+                <div>
+                  <span>AUDIO CONTEXT</span>
+                  <strong>{audioPerformance?.contextState ?? "Not initialized"}</strong>
+                </div>
+                <div>
+                  <span>SAMPLE RATE</span>
+                  <strong>
+                    {audioPerformance?.sampleRateHz
+                      ? `${audioPerformance.sampleRateHz.toLocaleString()} Hz`
+                      : "N/A"}
+                  </strong>
+                </div>
+                <div>
+                  <span>BASE LATENCY</span>
+                  <strong>
+                    {audioPerformance?.baseLatencyMs == null
+                      ? "N/A"
+                      : `${audioPerformance.baseLatencyMs.toFixed(1)} ms`}
+                  </strong>
+                </div>
+                <div>
+                  <span>OUTPUT LATENCY</span>
+                  <strong>
+                    {audioPerformance?.outputLatencyMs == null
+                      ? "N/A"
+                      : `${audioPerformance.outputLatencyMs.toFixed(1)} ms`}
+                  </strong>
+                </div>
+                <div>
+                  <span>SCHEDULER LOAD</span>
+                  <strong>
+                    {audioPerformance?.scheduler
+                      ? `${audioPerformance.scheduler.loadPercent.toFixed(1)}%`
+                      : "—"}
+                  </strong>
+                </div>
+                <div>
+                  <span>AVERAGE PASS</span>
+                  <strong>
+                    {audioPerformance?.scheduler
+                      ? `${audioPerformance.scheduler.averagePassMs.toFixed(2)} ms`
+                      : "—"}
+                  </strong>
+                </div>
+                <div>
+                  <span>MAXIMUM PASS</span>
+                  <strong>
+                    {audioPerformance?.scheduler
+                      ? `${audioPerformance.scheduler.maxPassMs.toFixed(2)} ms`
+                      : "—"}
+                  </strong>
+                </div>
+                <div>
+                  <span>OVERRUNS / WINDOW</span>
+                  <strong>{audioPerformance?.scheduler?.overrunCount ?? "—"}</strong>
+                </div>
+                <div>
+                  <span>SAMPLES / WINDOW</span>
+                  <strong>{audioPerformance?.scheduler?.passCount ?? "—"}</strong>
+                </div>
+              </div>
+              <p className="music-performance-note">
+                Scheduler load measures main-thread scheduling time against the 25 ms
+                polling interval. It is not total system CPU or audio-render-thread usage.
+                Latency figures are browser estimates and may be unavailable.
+              </p>
             </div>
           </section>
 
