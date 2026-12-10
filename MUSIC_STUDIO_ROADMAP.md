@@ -94,6 +94,16 @@ Updated: 10 December 2026
 - [ ] Parameter automation
 - [x] Package native host with desktop builds
 
+### VST3 real-time transport hardening
+
+- [x] Match processed audio blocks to sequence IDs and play them in order.
+- [x] Bound completed and dry-fallback block queues.
+- [x] Use the original mixer signal when processing misses its output deadline.
+- [x] Drop late blocks instead of inserting them mid-playback.
+- [x] Surface native processing failures in Music Studio.
+- [x] Test delayed, reordered, duplicate, malformed and overflowing responses.
+- [x] Preserve sample-accurate MIDI event offsets in the worklet.
+
 ## Phase 6 — Professional workflow
 - [x] Autosave and crash recovery
 - [x] Project templates

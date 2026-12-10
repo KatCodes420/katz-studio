@@ -1,0 +1,238 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const source = fs.readFileSync("public/vst3-audio-processor.js", "utf8");
+
+class MockPort {
+  constructor() {
+    this.onmessage = null;
+    this.messages = [];
+    this.closed = false;
+  }
+  postMessage(data) {
+    this.messages.push(data);
+  }
+  close() {
+    this.closed = true;
+  }
+}
+
+class MockAudioWorkletProcessor {
+  constructor() {
+    this.port = new MockPort();
+  }
+}
+
+function createHarness() {
+  let Processor;
+  const sandbox = {
+    AudioWorkletProcessor: MockAudioWorkletProcessor,
+    Float32Array,
+    ArrayBuffer,
+    registerProcessor(name, constructor) {
+      assert.equal(name, "katz-vst3-processor");
+      Processor = constructor;
+    },
+    sampleRate: 48000,
+    currentFrame: 0,
+  };
+
+  vm.runInNewContext(source, sandbox);
+  assert.equal(typeof Processor, "function");
+
+  const processor = new Processor();
+  let frame = 0;
+
+  function quantum(inputValue = 0) {
+    sandbox.currentFrame = frame;
+
+    const inputLeft = new Float32Array(128).fill(inputValue);
+    const inputRight = new Float32Array(128).fill(inputValue);
+    const outputLeft = new Float32Array(128);
+    const outputRight = new Float32Array(128);
+
+    processor.process(
+      [[inputLeft, inputRight]],
+      [[outputLeft, outputRight]],
+    );
+
+    frame += 128;
+    return { left: outputLeft, right: outputRight };
+  }
+
+  function quanta(count, inputValue = 0) {
+    return Array.from({ length: count }, () => quantum(inputValue));
+  }
+
+  function renderBlock(inputValue = 0) {
+    return quanta(4, inputValue);
+  }
+
+  function respond(id, value) {
+    const left = new Float32Array(512).fill(value);
+    const right = new Float32Array(512).fill(value);
+    processor.port.onmessage({
+      data: {
+        type: "processed",
+        id,
+        left: left.buffer,
+        right: right.buffer,
+      },
+    });
+  }
+
+  function requests() {
+    return processor.port.messages.filter(message => message.type === "process");
+  }
+
+  function flatten(block) {
+    return block.flatMap(quantum => Array.from(quantum.left));
+  }
+
+  function expectValue(samples, expected) {
+    assert.ok(
+      samples.every(value => Math.abs(value - expected) < 0.000001),
+      `Expected every sample to be ${expected}; got ${samples.slice(0, 8).join(", ")}`,
+    );
+  }
+
+  return {
+    processor, quantum, quanta, renderBlock, respond, requests,
+    flatten, expectValue,
+  };
+}
+
+let passed = 0;
+function test(name, callback) {
+  callback();
+  passed += 1;
+  console.log(`PASS ${passed}: ${name}`);
+}
+
+test("Emits sequential 512-frame processing requests", () => {
+  const h = createHarness();
+  h.quanta(8, 0.2);
+  const requests = h.requests();
+
+  assert.deepEqual(requests.map(item => item.id), [1, 2]);
+  assert.equal(requests[0].left.byteLength, 512 * 4);
+  assert.equal(requests[0].right.byteLength, 512 * 4);
+});
+
+test("Uses processed audio when it arrives before the output deadline", () => {
+  const h = createHarness();
+  h.quanta(8, 0.2);
+  h.respond(1, 0.75);
+
+  const output = h.flatten(h.renderBlock(0.2));
+  h.expectValue(output, 0.75);
+});
+
+test("Uses the original dry mixer audio when processing misses its deadline", () => {
+  const h = createHarness();
+  h.quanta(8, 0.25);
+
+  const output = h.flatten(h.renderBlock(0.25));
+  h.expectValue(output, 0.25);
+  assert.equal(h.processor.nextOutputId, 2);
+});
+
+test("A late response cannot begin halfway through an output block", () => {
+  const h = createHarness();
+  h.quanta(8, 0.25);
+
+  const firstQuantum = h.quantum(0.25);
+  h.expectValue(Array.from(firstQuantum.left), 0.25);
+
+  h.respond(1, 0.9);
+  const remaining = h.quanta(3, 0.25);
+  h.expectValue(remaining.flatMap(item => Array.from(item.left)), 0.25);
+  assert.equal(h.processor.nextOutputId, 2);
+});
+
+test("Out-of-order responses are played in their original block order", () => {
+  const h = createHarness();
+  h.quanta(8, 0.2);
+
+  h.respond(2, 0.8);
+  h.respond(1, 0.6);
+
+  h.expectValue(h.flatten(h.renderBlock(0.2)), 0.6);
+  h.expectValue(h.flatten(h.renderBlock(0.2)), 0.8);
+});
+
+test("Duplicate and stale responses cannot replace a block", () => {
+  const h = createHarness();
+  h.quanta(8, 0.2);
+
+  h.respond(1, 0.4);
+  h.respond(1, 0.9);
+  h.expectValue(h.flatten(h.renderBlock(0.2)), 0.4);
+
+  h.respond(1, 0.99);
+  h.expectValue(h.flatten(h.renderBlock(0.2)), 0.2);
+  assert.equal(h.processor.pendingProcessed.has(1), false);
+});
+
+test("The completed-block queue is bounded and retains nearer deadlines", () => {
+  const h = createHarness();
+  h.quanta(8, 0.25);
+
+  h.respond(4, 0.4);
+  h.respond(3, 0.3);
+  h.respond(2, 0.2);
+  h.respond(5, 0.5);
+  h.respond(1, 0.1);
+
+  assert.equal(h.processor.pendingProcessed.size, 4);
+  assert.equal(h.processor.pendingProcessed.has(5), false);
+
+  h.expectValue(h.flatten(h.renderBlock(0.25)), 0.1);
+  h.expectValue(h.flatten(h.renderBlock(0.25)), 0.2);
+  h.expectValue(h.flatten(h.renderBlock(0.25)), 0.3);
+  h.expectValue(h.flatten(h.renderBlock(0.25)), 0.4);
+  h.expectValue(h.flatten(h.renderBlock(0.25)), 0.25);
+});
+
+test("Malformed responses are ignored", () => {
+  const h = createHarness();
+  h.quanta(8);
+
+  h.processor.port.onmessage({
+    data: { type: "processed", id: 0, left: new ArrayBuffer(2048), right: new ArrayBuffer(2048) },
+  });
+  h.processor.port.onmessage({
+    data: { type: "processed", id: 1, left: new ArrayBuffer(32), right: new ArrayBuffer(32) },
+  });
+  h.processor.port.onmessage({
+    data: { type: "processed", id: 1.5, left: new ArrayBuffer(2048), right: new ArrayBuffer(2048) },
+  });
+
+  assert.equal(h.processor.pendingProcessed.size, 0);
+});
+
+test("MIDI events retain their sample-accurate offsets within a block", () => {
+  const h = createHarness();
+  h.quanta(4, 0.1);
+
+  h.processor.port.onmessage({
+    data: {
+      type: "midi",
+      eventType: "noteOn",
+      time: 543 / 48000,
+      channel: 0,
+      pitch: 60,
+      velocity: 0.8,
+    },
+  });
+  h.quanta(4, 0.1);
+
+  const secondBlock = h.requests().find(item => item.id === 2);
+  assert.ok(secondBlock);
+  assert.equal(secondBlock.events.length, 1);
+  assert.equal(secondBlock.events[0].sampleOffset, 31);
+  assert.equal(secondBlock.events[0].type, "noteOn");
+});
+
+console.log(`\n${passed} VST3 audio worklet tests passed; 0 failed.`);

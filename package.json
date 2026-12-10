@@ -22,7 +22,7 @@
     "test:brush-presets": "node scripts/test-brush-presets.cjs",
     "test:layers": "node scripts/test-layers.cjs",
     "test:appearance": "node scripts/test-appearance.cjs",
-    "test:music": "node scripts/test-music.cjs && node scripts/test-midi.cjs && node scripts/test-music-metering.cjs && node scripts/test-music-metering-integration.cjs && node scripts/test-music-automation-recording.cjs && node scripts/test-music-automation-recording-integration.cjs",
+    "test:music": "node scripts/test-music.cjs && node scripts/test-midi.cjs && node scripts/test-music-metering.cjs && node scripts/test-music-metering-integration.cjs && node scripts/test-music-automation-recording.cjs && node scripts/test-music-automation-recording-integration.cjs && npm run test:vst3-audio",
     "test:midi": "node scripts/test-midi.cjs",
     "test:assets": "node scripts/test-assets.cjs",
     "test:asset-handoff": "node scripts/test-asset-handoff.cjs",
@@ -41,7 +41,8 @@
     "test:music-vault-e2e": "node scripts/test-music-vault-e2e.mjs",
     "test:video-workspace": "node scripts/test-video-workspace-preferences.cjs",
     "test:music-vault-ui-security": "node scripts/test-music-vault-ui-security.mjs",
-    "test:desktop-artifacts": "node scripts/test-desktop-artifact-names.cjs"
+    "test:desktop-artifacts": "node scripts/test-desktop-artifact-names.cjs",
+    "test:vst3-audio": "node scripts/test-vst3-audio-worklet.cjs && node scripts/test-vst3-audio-integration.cjs"
   },
   "dependencies": {
     "fflate": "^0.8.3",

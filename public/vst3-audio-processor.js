@@ -1,3 +1,5 @@
+const KATZ_VST3_MAX_PENDING_BLOCKS = 4;
+
 class KatzVst3Processor extends AudioWorkletProcessor {
   constructor() {
     super();
@@ -5,7 +7,11 @@ class KatzVst3Processor extends AudioWorkletProcessor {
     this.captureRight = new Float32Array(512);
     this.captureIndex = 0;
     this.nextId = 1;
-    this.outputQueue = [];
+
+    // Processed blocks and dry fallbacks are kept by sequence ID.
+    this.pendingProcessed = new Map();
+    this.pendingDry = new Map();
+    this.nextOutputId = 1;
     this.outputBlock = null;
     this.outputOffset = 0;
     this.startupFrames = 1024;
@@ -33,17 +39,47 @@ class KatzVst3Processor extends AudioWorkletProcessor {
         return;
       }
 
-      if (data?.type !== "processed" ||
-          !(data.left instanceof ArrayBuffer) ||
-          !(data.right instanceof ArrayBuffer)) return;
+      if (
+        data?.type !== "processed" ||
+        !Number.isSafeInteger(data.id) ||
+        data.id < this.nextOutputId ||
+        !(data.left instanceof ArrayBuffer) ||
+        !(data.right instanceof ArrayBuffer)
+      ) return;
 
       const left = new Float32Array(data.left);
       const right = new Float32Array(data.right);
       if (left.length !== 512 || right.length !== 512) return;
 
-      if (this.outputQueue.length >= 8) this.outputQueue.shift();
-      this.outputQueue.push({ left, right });
+      this.storePendingBlock(
+        this.pendingProcessed,
+        data.id,
+        { left, right },
+      );
     };
+  }
+
+  storePendingBlock(queue, id, block) {
+    if (queue.has(id)) return;
+
+    if (queue.size >= KATZ_VST3_MAX_PENDING_BLOCKS) {
+      let highestId = -1;
+      for (const pendingId of queue.keys()) {
+        if (pendingId > highestId) highestId = pendingId;
+      }
+
+      // Keep the blocks nearest to the next output deadline.
+      if (id >= highestId) return;
+      queue.delete(highestId);
+    }
+
+    queue.set(id, block);
+  }
+
+  discardStaleBlocks(queue) {
+    for (const id of queue.keys()) {
+      if (id < this.nextOutputId) queue.delete(id);
+    }
   }
 
   process(inputs, outputs) {
@@ -69,20 +105,30 @@ class KatzVst3Processor extends AudioWorkletProcessor {
       if (this.startupFrames > 0) {
         this.startupFrames -= 1;
       } else {
-        if (!this.outputBlock && this.outputQueue.length) {
-          this.outputBlock = this.outputQueue.shift();
-          this.outputOffset = 0;
+        // Select exactly once at the beginning of each 512-frame output block.
+        // Never start a late response in the middle of an output block.
+        if (this.outputOffset === 0) {
+          this.outputBlock =
+            this.pendingProcessed.get(this.nextOutputId) ??
+            this.pendingDry.get(this.nextOutputId) ??
+            null;
+
+          this.pendingProcessed.delete(this.nextOutputId);
+          this.pendingDry.delete(this.nextOutputId);
         }
 
         if (this.outputBlock) {
           left = this.outputBlock.left[this.outputOffset];
           right = this.outputBlock.right[this.outputOffset];
-          this.outputOffset += 1;
+        }
 
-          if (this.outputOffset === 512) {
-            this.outputBlock = null;
-            this.outputOffset = 0;
-          }
+        this.outputOffset += 1;
+        if (this.outputOffset === 512) {
+          this.outputOffset = 0;
+          this.outputBlock = null;
+          this.nextOutputId += 1;
+          this.discardStaleBlocks(this.pendingProcessed);
+          this.discardStaleBlocks(this.pendingDry);
         }
       }
 
@@ -98,6 +144,14 @@ class KatzVst3Processor extends AudioWorkletProcessor {
       this.captureLeft = new Float32Array(512);
       this.captureRight = new Float32Array(512);
       this.captureIndex = 0;
+
+      // Retain a local copy so a missed deadline can bypass the plugin
+      // without interrupting the rest of the mixer.
+      this.storePendingBlock(
+        this.pendingDry,
+        id,
+        { left: left.slice(), right: right.slice() },
+      );
 
       const blockEndFrame = this.captureBlockStartFrame + 512;
       const dueEvents = [];
