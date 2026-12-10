@@ -70,6 +70,25 @@ test("Workspace lookup includes global and matching studio shortcuts only", () =
   assert.ok(!music.some((item) => item.id === "video.split"));
 });
 
+test("Piano Roll clipboard commands are discoverable with contextual shortcuts", () => {
+  const music = getShortcutsForWorkspace("music");
+  for (const id of [
+    "music.piano.copy",
+    "music.piano.paste",
+    "music.piano.duplicate",
+  ]) {
+    assert.ok(music.some((item) => item.id === id), `Missing ${id}`);
+    assert.equal(shortcut(id).context, "piano-roll");
+  }
+
+  assert.equal(shortcut("music.copy").context, "arrangement");
+  assert.equal(shortcut("music.paste").context, "arrangement");
+
+  assert.equal(formatShortcut(shortcut("music.piano.copy")), "Ctrl+C");
+  assert.equal(formatShortcut(shortcut("music.piano.paste")), "Ctrl+V");
+  assert.equal(formatShortcut(shortcut("music.piano.duplicate")), "Ctrl+D");
+});
+
 test("Mod modifier matches Ctrl on Windows and Linux", () => {
   assert.equal(matchesShortcut(shortcut("command-center.open"), event("k", {
     ctrlKey: true,
@@ -176,6 +195,41 @@ test("The same chord is allowed in different studio scopes", () => {
   ];
 
   assert.deepEqual(findShortcutConflicts(definitions), []);
+});
+
+test("Same-studio chords are isolated by editing context", () => {
+  const definitions = [
+    {
+      id: "arrangement-copy",
+      action: "Copy clip",
+      description: "",
+      scope: "music",
+      context: "arrangement",
+      category: "Test",
+      keys: ["c"],
+      modifiers: ["mod"],
+    },
+    {
+      id: "piano-copy",
+      action: "Copy notes",
+      description: "",
+      scope: "music",
+      context: "piano-roll",
+      category: "Test",
+      keys: ["c"],
+      modifiers: ["mod"],
+    },
+  ];
+
+  assert.deepEqual(findShortcutConflicts(definitions), []);
+
+  definitions.push({
+    ...definitions[1],
+    id: "another-piano-copy",
+  });
+  const conflicts = findShortcutConflicts(definitions);
+  assert.equal(conflicts.length, 1);
+  assert.equal(conflicts[0].shortcuts.length, 2);
 });
 
 test("Editable inputs and textareas are protected", () => {

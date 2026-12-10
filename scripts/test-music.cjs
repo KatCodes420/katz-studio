@@ -52,6 +52,7 @@ const {
   moveMusicNote,
   quantizeMusicNote,
   updateMusicNote,
+  placeMusicNoteGroup,
   copyMusicBarGroup,
   pasteMusicBarGroup,
   duplicateMusicBarGroup,
@@ -741,6 +742,99 @@ test("Stem mixer isolates one track and preserves its channel settings", () => {
   assert.equal(stem.snare.volume, 0.6);
   assert.equal(stem.snare.pan, -0.5);
   assert.equal(stem.snare.reverbSend, 0.7);
+});
+
+
+test("Piano Roll note-group placement preserves relative timing and note properties", () => {
+  const source = [
+    { pitch: 60, start: 0, length: 2, velocity: 91 },
+    { pitch: 64, start: 3, length: 1, velocity: 73 },
+  ];
+  const original = structuredClone(source);
+  const result = placeMusicNoteGroup([], source);
+
+  assert.ok(result);
+  assert.equal(result.offset, 4);
+  assert.deepEqual(result.created, [
+    { pitch: 60, start: 4 },
+    { pitch: 64, start: 7 },
+  ]);
+  assert.deepEqual(
+    result.notes.filter((note) => note.start >= 4),
+    [
+      { pitch: 60, start: 4, length: 2, velocity: 91 },
+      { pitch: 64, start: 7, length: 1, velocity: 73 },
+    ],
+  );
+  assert.deepEqual(source, original);
+});
+
+test("Piano Roll note-group placement skips occupied positions", () => {
+  const source = [
+    { pitch: 60, start: 0, length: 2, velocity: 88 },
+    { pitch: 64, start: 2, length: 2, velocity: 70 },
+  ];
+  const existing = [
+    { pitch: 60, start: 2, length: 2, velocity: 80 },
+    { pitch: 60, start: 4, length: 2, velocity: 80 },
+  ];
+
+  const result = placeMusicNoteGroup(existing, source);
+  assert.ok(result);
+  assert.equal(result.offset, 6);
+  assert.deepEqual(result.created, [
+    { pitch: 60, start: 6 },
+    { pitch: 64, start: 8 },
+  ]);
+});
+
+test("Piano Roll note-group placement rejects groups that cannot fit", () => {
+  const source = [
+    { pitch: 60, start: 0, length: 16, velocity: 100 },
+  ];
+  assert.equal(placeMusicNoteGroup([], source), null);
+});
+
+test("Piano Roll note-group placement rejects invalid and duplicate source notes", () => {
+  assert.equal(placeMusicNoteGroup([], []), null);
+  assert.equal(placeMusicNoteGroup([], [
+    { pitch: 60, start: 0, length: 2, velocity: 90 },
+    { pitch: 60, start: 0, length: 2, velocity: 90 },
+  ]), null);
+  assert.equal(placeMusicNoteGroup([], [
+    { pitch: 60, start: 15, length: 2, velocity: 90 },
+  ]), null);
+});
+
+test("Piano Roll placement preserves valid overlapping source notes", () => {
+  const source = [
+    { pitch: 60, start: 0, length: 2, velocity: 90 },
+    { pitch: 60, start: 1, length: 2, velocity: 80 },
+  ];
+  const result = placeMusicNoteGroup([], source);
+  assert.ok(result);
+  assert.equal(result.offset, 3);
+  assert.deepEqual(result.notes, [
+    { pitch: 60, start: 3, length: 2, velocity: 90 },
+    { pitch: 60, start: 4, length: 2, velocity: 80 },
+  ]);
+});
+
+test("Piano Roll note-group placement does not mutate existing notes", () => {
+  const existing = [
+    { pitch: 60, start: 0, length: 2, velocity: 90 },
+  ];
+  const source = [
+    { pitch: 64, start: 0, length: 1, velocity: 65 },
+  ];
+  const existingBefore = structuredClone(existing);
+  const sourceBefore = structuredClone(source);
+
+  const result = placeMusicNoteGroup(existing, source);
+  assert.ok(result);
+  assert.deepEqual(existing, existingBefore);
+  assert.deepEqual(source, sourceBefore);
+  assert.equal(result.notes.length, 2);
 });
 
 console.log(`\n${passed} music tests passed; ${failures.length} failed.`);

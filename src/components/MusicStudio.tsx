@@ -33,6 +33,7 @@ import {
   toggleMusicBar,
   toggleMusicNote,
   moveMusicNote,
+  placeMusicNoteGroup,
   quantizeMusicNote,
   toggleMusicStep,
   updateMusicNote,
@@ -1891,32 +1892,15 @@ export default function MusicStudio() {
       );
       if (source.length !== keys.size) return current;
 
-      const firstStart = Math.min(...source.map((note) => note.start));
-      const lastEnd = Math.max(...source.map((note) => note.start + note.length));
-      const span = lastEnd - firstStart;
+      const placement = placeMusicNoteGroup(bar.notes, source);
+      if (!placement) return current;
 
-      for (let offset = span; offset <= STEPS - lastEnd; offset += 1) {
-        const copies = source.map((note) => ({ ...note, start: note.start + offset }));
-        const collision = copies.some((copy) =>
-          bar.notes.some((existing) =>
-            existing.pitch === copy.pitch &&
-            copy.start < existing.start + existing.length &&
-            copy.start + copy.length > existing.start
-          )
-        );
-        if (collision) continue;
-
-        const notes = [...bar.notes, ...copies].sort(
-          (a, b) => a.start - b.start || a.pitch - b.pitch
-        );
-        created = copies.map(({ pitch, start }) => ({ pitch, start }));
-
-        const bars = [...current.bars];
-        bars[selectedBar] = { ...bar, notes };
-        return { ...current, bars, pattern: bars[0].pattern, notes: bars[0].notes };
-      }
-      return current;
+      created = placement.created;
+      const bars = [...current.bars];
+      bars[selectedBar] = { ...bar, notes: placement.notes };
+      return { ...current, bars, pattern: bars[0].pattern, notes: bars[0].notes };
     });
+
     return created;
   }, [selectedBar, commitProject]);
 
@@ -1929,33 +1913,13 @@ export default function MusicStudio() {
       const bar = current.bars[selectedBar];
       if (!bar || !sourceNotes.length) return current;
 
-      const firstStart = Math.min(...sourceNotes.map((note) => note.start));
-      const lastEnd = Math.max(...sourceNotes.map((note) => note.start + note.length));
-      const span = lastEnd - firstStart;
+      const placement = placeMusicNoteGroup(bar.notes, sourceNotes);
+      if (!placement) return current;
 
-      for (let offset = span; offset <= STEPS - lastEnd; offset += 1) {
-        const copies = sourceNotes.map((note) => ({
-          ...note,
-          start: note.start + offset,
-        }));
-        const collision = copies.some((copy) =>
-          bar.notes.some((existing) =>
-            existing.pitch === copy.pitch &&
-            copy.start < existing.start + existing.length &&
-            copy.start + copy.length > existing.start
-          )
-        );
-        if (collision) continue;
-
-        const notes = [...bar.notes, ...copies].sort(
-          (a, b) => a.start - b.start || a.pitch - b.pitch
-        );
-        created = copies.map(({ pitch, start }) => ({ pitch, start }));
-        const bars = [...current.bars];
-        bars[selectedBar] = { ...bar, notes };
-        return { ...current, bars, pattern: bars[0].pattern, notes: bars[0].notes };
-      }
-      return current;
+      created = placement.created;
+      const bars = [...current.bars];
+      bars[selectedBar] = { ...bar, notes: placement.notes };
+      return { ...current, bars, pattern: bars[0].pattern, notes: bars[0].notes };
     });
 
     return created;
