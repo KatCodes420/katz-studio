@@ -1,4 +1,6 @@
 import { create } from "zustand";
+import { normalizeSelection } from "../shared/selection";
+import { appendIndexedHistory, stepIndexedHistory } from "../shared/history";
 import {
   DEFAULT_FILL,
   DEFAULT_STROKE,
@@ -44,20 +46,20 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   setActiveTool: (tool) => set({ activeTool: tool }),
   setBrushType: (brush) => set({ brushType: brush }),
-  setSelectedIds: (ids) => set({ selectedIds: [...new Set(ids)] }),
+  setSelectedIds: (ids) => set({ selectedIds: normalizeSelection(ids) }),
   setFillColor: (color) => set({ fillColor: color }),
   setStrokeColor: (color) => set({ strokeColor: color }),
   setStrokeWidth: (width) => set({ strokeWidth: width }),
 
   commitShapes: (shapes) => set((state) => {
-    const next = [
-      ...state.history.slice(0, state.historyIndex + 1),
+    const next = appendIndexedHistory(
+      { entries: state.history, index: state.historyIndex },
       shapes,
-    ].slice(-101);
+    );
 
     return {
-      history: next,
-      historyIndex: next.length - 1,
+      history: next.entries,
+      historyIndex: next.index,
     };
   }),
 
@@ -85,16 +87,19 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     strokeWidth: DEFAULT_STROKE_WIDTH,
   }),
 
-  undo: () => set((state) => ({
-    historyIndex: Math.max(0, state.historyIndex - 1),
-    selectedIds: [],
-  })),
+  undo: () => set((state) => {
+    const result = stepIndexedHistory(
+      { entries: state.history, index: state.historyIndex },
+      -1,
+    );
+    return { historyIndex: result.history.index, selectedIds: [] };
+  }),
 
-  redo: () => set((state) => ({
-    historyIndex: Math.min(
-      state.history.length - 1,
-      state.historyIndex + 1
-    ),
-    selectedIds: [],
-  })),
+  redo: () => set((state) => {
+    const result = stepIndexedHistory(
+      { entries: state.history, index: state.historyIndex },
+      1,
+    );
+    return { historyIndex: result.history.index, selectedIds: [] };
+  }),
 }));

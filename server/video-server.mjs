@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import { zipSync } from "fflate";
 import { spawn, spawnSync } from "node:child_process";
 import { pipeline } from "node:stream/promises";
+import { backupValidAutosave, readAutosaveWithBackup } from "./projectStorage.mjs";
 
 const PORT = Number(process.env.KATZ_API_PORT || 4318);
 const FFMPEG = process.env.KATZ_FFMPEG_PATH || "ffmpeg";
@@ -15,18 +16,23 @@ const WEB_ROOT = process.env.KATZ_WEB_ROOT
   : null;
 const ROOT = path.join(os.homedir(), ".katz-studio", "video-studio");
 const MEDIA = path.join(ROOT, "media");
+const PROXIES = path.join(ROOT, "proxies");
 const EXPORTS = path.join(ROOT, "exports");
 const INDEX = path.join(ROOT, "media.json");
 const PROJECTS = path.join(ROOT, "projects");
 const PROJECT_BACKUPS = path.join(PROJECTS, "backups");
 const AUTOSAVE = path.join(PROJECTS, "autosave.json");
+const AUTOSAVE_BACKUP = path.join(PROJECTS, "autosave.previous.json");
 
 fs.mkdirSync(MEDIA, { recursive: true });
+fs.mkdirSync(PROXIES, { recursive: true });
 fs.mkdirSync(EXPORTS, { recursive: true });
 fs.mkdirSync(PROJECTS, { recursive: true });
 fs.mkdirSync(PROJECT_BACKUPS, { recursive: true });
 
 const jobs = new Map();
+const proxyJobs = new Map();
+const activeProxyJobs = new Map();
 const animationExportJobs = new Map();
 let assets = [];
 
@@ -242,27 +248,186 @@ function startExport(request) {
   }
 
   const clips = request.clips.map(clip => {
-    const asset = assets.find(item => item.id === clip.assetId);
+    const title = clip.title == null ? null : (() => {
+      const value = clip.title;
+      if (
+        !value ||
+        typeof value !== "object" ||
+        Array.isArray(value) ||
+        typeof value.text !== "string"
+      ) {
+        throw new Error("A title clip has invalid title settings.");
+      }
+
+      const normalizeColor = (candidate, fallback) =>
+        typeof candidate === "string" && /^#[0-9a-f]{6}$/i.test(candidate)
+          ? candidate.toLowerCase()
+          : fallback;
+
+      const fontFamilies = [
+        "DejaVu Sans",
+        "DejaVu Serif",
+        "DejaVu Sans Mono"
+      ];
+
+      return {
+        text: value.text.slice(0, 2000).replace(/\\0/g, ""),
+        fontFamily: fontFamilies.includes(value.fontFamily)
+          ? value.fontFamily
+          : "DejaVu Sans",
+        fontSize: Math.max(2, Math.min(35, safeNumber(value.fontSize, 8))),
+        color: normalizeColor(value.color, "#ffffff"),
+        align: ["left", "center", "right"].includes(value.align)
+          ? value.align
+          : "center",
+        verticalAlign: ["top", "center", "bottom"].includes(value.verticalAlign)
+          ? value.verticalAlign
+          : "center",
+        backgroundEnabled: value.backgroundEnabled === true,
+        backgroundColor: normalizeColor(value.backgroundColor, "#000000")
+      };
+    })();
+
+    const normalizeEffect = value => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        return undefined;
+      }
+      return {
+        brightness: Math.max(-100, Math.min(100, safeNumber(value.brightness, 0))),
+        contrast: Math.max(0, Math.min(200, safeNumber(value.contrast, 100))),
+        saturation: Math.max(0, Math.min(200, safeNumber(value.saturation, 100))),
+        blur: Math.max(0, Math.min(20, safeNumber(value.blur, 0))),
+        exposure: Math.max(-5, Math.min(5, safeNumber(value.exposure, 0))),
+        temperature: Math.max(-100, Math.min(100, safeNumber(value.temperature, 0))),
+        tint: Math.max(-100, Math.min(100, safeNumber(value.tint, 0)))
+      };
+    };
+
+    const effects = normalizeEffect(clip.effects);
+    const inheritedEffects = (
+      Array.isArray(clip.inheritedEffects) ? clip.inheritedEffects : []
+    ).slice(-4).map(normalizeEffect).filter(Boolean);
+
+    const normalizeEffectFrames = frames => (Array.isArray(frames) ? frames : [])
+      .slice(0, 2000)
+      .map(frame => ({
+        time: Math.max(0, Math.min(14400, safeNumber(frame?.time))),
+        brightness: Math.max(-100, Math.min(100, safeNumber(frame?.brightness, 0))),
+        contrast: Math.max(0, Math.min(200, safeNumber(frame?.contrast, 100))),
+        saturation: Math.max(0, Math.min(200, safeNumber(frame?.saturation, 100))),
+        blur: Math.max(0, Math.min(20, safeNumber(frame?.blur, 0))),
+        exposure: Math.max(-5, Math.min(5, safeNumber(frame?.exposure, 0))),
+        temperature: Math.max(-100, Math.min(100, safeNumber(frame?.temperature, 0))),
+        tint: Math.max(-100, Math.min(100, safeNumber(frame?.tint, 0))),
+        easing: ["linear", "ease-in", "ease-out", "ease-in-out"].includes(frame?.easing)
+          ? frame.easing
+          : "linear"
+      }))
+      .sort((a, b) => a.time - b.time);
+
+    const effectKeyframes = normalizeEffectFrames(clip.effectKeyframes);
+    const inheritedEffectAnimations = (
+      Array.isArray(clip.inheritedEffectAnimations)
+        ? clip.inheritedEffectAnimations
+        : []
+    ).slice(-4).map(layer => ({
+      offset: Math.max(-14400, Math.min(14400, safeNumber(layer?.offset))),
+      effects: normalizeEffect(layer?.effects) || {
+        brightness: 0, contrast: 100, saturation: 100, blur: 0,
+        exposure: 0, temperature: 0, tint: 0
+      },
+      keyframes: normalizeEffectFrames(layer?.keyframes)
+    }));
+
+    const asset = title
+      ? {
+          id: clip.id,
+          name: "Title clip",
+          kind: "title",
+          file: null,
+          hasAudio: false
+        }
+      : assets.find(item => item.id === clip.assetId);
+
     if (!asset) throw new Error("A timeline asset is missing.");
     const start = Math.max(0, safeNumber(clip.start));
     const duration = Math.max(0.05, safeNumber(clip.duration, 5));
     const sourceStart = Math.max(0, safeNumber(clip.sourceStart));
     if (start + duration > 14400) throw new Error("Maximum timeline duration is four hours.");
-    const keyframes = (Array.isArray(clip.keyframes) ? clip.keyframes : [])
+    const normalizeFrames = frames => (Array.isArray(frames) ? frames : [])
       .map(frame => ({
-        time: Math.max(0, Math.min(duration, safeNumber(frame?.time))),
+        time: Math.max(0, Math.min(14400, safeNumber(frame?.time))),
         x: Math.max(-100, Math.min(100, safeNumber(frame?.x))),
         y: Math.max(-100, Math.min(100, safeNumber(frame?.y))),
         scale: Math.max(0.1, Math.min(3, safeNumber(frame?.scale, 1))),
         opacity: Math.max(0, Math.min(1, safeNumber(frame?.opacity, 1))),
         volume: Math.max(0, Math.min(3, safeNumber(frame?.volume, 1))),
+        easing: ["linear", "ease-in", "ease-out", "ease-in-out"].includes(frame?.easing)
+          ? frame.easing
+          : "linear",
       }))
       .sort((a, b) => a.time - b.time);
 
+    const keyframes = normalizeFrames(clip.keyframes);
+    const inheritedAnimations = (
+      Array.isArray(clip.inheritedAnimations) ? clip.inheritedAnimations : []
+    ).map(layer => ({
+      offset: Math.max(0, Math.min(14400, safeNumber(layer?.offset))),
+      keyframes: normalizeFrames(layer?.keyframes)
+    }));
+    const inheritedCrossDissolves = (
+      Array.isArray(clip.inheritedCrossDissolves) ? clip.inheritedCrossDissolves : []
+    ).map(layer => ({
+      offset: Math.max(-14400, Math.min(14400, safeNumber(layer?.offset))),
+      duration: Math.max(0, Math.min(duration, safeNumber(layer?.duration)))
+    })).filter(layer => layer.duration > 0);
+    const allowedTransitionTypes = [
+      "cross-dissolve", "fade-through-black", "wipe"
+    ];
+    const inheritedClipTransitions = (
+      Array.isArray(clip.inheritedClipTransitions)
+        ? clip.inheritedClipTransitions
+        : []
+    ).map(layer => ({
+      offset: Math.max(-14400, Math.min(14400, safeNumber(layer?.offset))),
+      duration: Math.max(0, Math.min(duration, safeNumber(layer?.duration))),
+      type: allowedTransitionTypes.includes(layer?.type)
+        ? layer.type
+        : "cross-dissolve",
+      direction: ["left", "right", "up", "down"].includes(layer?.direction)
+        ? layer.direction
+        : "left",
+      edge: layer?.edge === "out" ? "out" : "in"
+    })).filter(layer => layer.duration > 0);
+
     return {
-      ...clip, asset, start, duration, sourceStart,
+      ...clip, asset, title, effects, inheritedEffects,
+      effectKeyframes, inheritedEffectAnimations, start, duration, sourceStart,
       volume: Math.max(0, Math.min(3, safeNumber(clip.volume, 1))),
+      fadeIn: Math.max(0, Math.min(duration, safeNumber(clip.fadeIn))),
+      fadeOut: Math.max(0, Math.min(duration, safeNumber(clip.fadeOut))),
+      crossDissolveIn: Math.max(0, Math.min(duration, safeNumber(clip.crossDissolveIn))),
+      transitionInType: allowedTransitionTypes.includes(clip.transitionInType)
+        ? clip.transitionInType
+        : "cross-dissolve",
+      transitionDirection: ["left", "right", "up", "down"].includes(clip.transitionDirection)
+        ? clip.transitionDirection
+        : "left",
+      transitionOutType: clip.transitionOutType === "fade-through-black"
+        ? "fade-through-black"
+        : undefined,
+      transitionOutDuration: Math.max(
+        0,
+        Math.min(duration, safeNumber(clip.transitionOutDuration))
+      ),
+      inheritedCrossDissolves,
+      inheritedClipTransitions,
       keyframes,
+      inheritedAnimations,
+      inheritedVolumeScale: Math.max(
+        0,
+        Math.min(81, safeNumber(clip.inheritedVolumeScale, 1))
+      ),
     };
   });
 
@@ -286,12 +451,100 @@ function startExport(request) {
       const span = Math.max(0.0001, b.time - a.time);
       const from = fmt(a[property]);
       const to = fmt(b[property]);
+      const ratio = `(${clock}-${fmt(a.time)})/${fmt(span)}`;
+      let easedRatio = ratio;
+
+      switch (a.easing) {
+        case "ease-in":
+          easedRatio = `pow(${ratio},3)`;
+          break;
+        case "ease-out":
+          easedRatio = `(1-pow(1-(${ratio}),3))`;
+          break;
+        case "ease-in-out":
+          easedRatio =
+            `if(lt(${ratio},0.5),4*pow(${ratio},3),` +
+            `1-pow(2-2*(${ratio}),3)/2)`;
+          break;
+        default:
+          break;
+      }
+
       const interpolated =
-        `(${from}+(${to}-${from})*(${clock}-${fmt(a.time)})/${fmt(span)})`;
+        `(${from}+(${to}-${from})*(${easedRatio}))`;
       expression = `if(lt(${clock},${fmt(b.time)}),${interpolated},${expression})`;
     }
 
     return `if(lt(${clock},${fmt(frames[0].time)}),${fmt(frames[0][property])},${expression})`;
+  }
+
+  function inheritedKeyframeExpression(
+    layer,
+    property,
+    fallback,
+    localClock = false,
+    timeVariable = "t",
+    clipStart = 0
+  ) {
+    return keyframeExpression({
+      start: clipStart - safeNumber(layer.offset),
+      keyframes: layer.keyframes || []
+    }, property, fallback, localClock, timeVariable);
+  }
+
+  function effectKeyframeExpression(frames, property, fallback, clock) {
+    if (!frames?.length) return fmt(fallback);
+    let expression = fmt(frames[frames.length - 1][property]);
+
+    for (let i = frames.length - 2; i >= 0; i--) {
+      const a = frames[i];
+      const b = frames[i + 1];
+      const span = Math.max(0.0001, b.time - a.time);
+      const ratio = "(" + clock + "-" + fmt(a.time) + ")/" + fmt(span);
+      let eased = ratio;
+
+      if (a.easing === "ease-in") eased = "pow(" + ratio + ",3)";
+      if (a.easing === "ease-out") eased = "(1-pow(1-(" + ratio + "),3))";
+      if (a.easing === "ease-in-out") {
+        eased = "if(lt(" + ratio + ",0.5),4*pow(" + ratio +
+          ",3),1-pow(2-2*(" + ratio + "),3)/2)";
+      }
+
+      const from = fmt(a[property]);
+      const to = fmt(b[property]);
+      const value = "(" + from + "+(" + to + "-" + from + ")*(" + eased + "))";
+      expression = "if(lt(" + clock + "," + fmt(b.time) + ")," +
+        value + "," + expression + ")";
+    }
+
+    return "if(lt(" + clock + "," + fmt(frames[0].time) + ")," +
+      fmt(frames[0][property]) + "," + expression + ")";
+  }
+
+  function effectValueAt(frames, property, fallback, time) {
+    if (!frames?.length) return fallback;
+    if (time <= frames[0].time) return frames[0][property];
+
+    for (let i = 0; i < frames.length - 1; i++) {
+      const a = frames[i];
+      const b = frames[i + 1];
+      if (time > b.time) continue;
+
+      const linear = Math.max(0, Math.min(
+        1, (time - a.time) / Math.max(0.0001, b.time - a.time)
+      ));
+      let ratio = linear;
+      if (a.easing === "ease-in") ratio = linear ** 3;
+      if (a.easing === "ease-out") ratio = 1 - (1 - linear) ** 3;
+      if (a.easing === "ease-in-out") {
+        ratio = linear < 0.5
+          ? 4 * linear ** 3
+          : 1 - ((-2 * linear + 2) ** 3) / 2;
+      }
+      return a[property] + (b[property] - a[property]) * ratio;
+    }
+
+    return frames[frames.length - 1][property];
   }
 
   const args = [
@@ -300,16 +553,93 @@ function startExport(request) {
     `color=c=black:s=${width}x${height}:r=${fpsArg}:d=${fmt(duration)}`
   ];
 
-  const inputs = [];
-  for (const clip of clips) {
-    const filename = path.join(MEDIA, clip.asset.file);
-    if (clip.asset.kind === "image") {
-      args.push("-loop", "1", "-framerate", fpsArg,
-        "-t", fmt(clip.duration), "-i", filename);
-    } else {
-      args.push("-i", filename);
+  let titleTempDir = null;
+  const titleFontCache = new Map();
+
+  const resolveTitleFont = family => {
+    if (titleFontCache.has(family)) return titleFontCache.get(family);
+
+    let resolved = "";
+    const match = spawnSync(
+      "fc-match",
+      ["-f", "%{file}", family],
+      { encoding: "utf8", timeout: 5000 }
+    );
+
+    if (!match.error && match.status === 0) {
+      const candidate = match.stdout.trim();
+      if (candidate && fs.existsSync(candidate)) resolved = candidate;
     }
-    inputs.push(clip);
+
+    const fallbackFiles = {
+      "DejaVu Sans": [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf"
+      ],
+      "DejaVu Serif": [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+        "C:/Windows/Fonts/times.ttf",
+        "/System/Library/Fonts/Supplemental/Times New Roman.ttf"
+      ],
+      "DejaVu Sans Mono": [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "C:/Windows/Fonts/consola.ttf",
+        "/System/Library/Fonts/Menlo.ttc"
+      ]
+    };
+
+    if (!resolved) {
+      resolved = (fallbackFiles[family] || []).find(file => fs.existsSync(file)) || "";
+    }
+
+    if (!resolved) {
+      throw new Error(`Could not locate a font file for "${family}".`);
+    }
+
+    titleFontCache.set(family, resolved);
+    return resolved;
+  };
+
+  const inputs = [];
+  try {
+    for (let index = 0; index < clips.length; index++) {
+      const clip = clips[index];
+
+      if (clip.asset.kind === "title") {
+        clip.titleFontFile = resolveTitleFont(clip.title.fontFamily);
+
+        if (!titleTempDir) {
+          titleTempDir = fs.mkdtempSync(
+            path.join(os.tmpdir(), "katz-video-titles-")
+          );
+        }
+
+        clip.titleTextFile = path.join(titleTempDir, `title-${index}.txt`);
+        fs.writeFileSync(clip.titleTextFile, clip.title.text, "utf8");
+
+        args.push(
+          "-f", "lavfi", "-i",
+          `color=c=black@0.0:s=${width}x${height}:r=${fpsArg}:d=${fmt(clip.duration)},format=rgba`
+        );
+      } else {
+        const filename = path.join(MEDIA, clip.asset.file);
+        if (clip.asset.kind === "image") {
+          args.push("-loop", "1", "-framerate", fpsArg,
+            "-t", fmt(clip.duration), "-i", filename);
+        } else {
+          args.push("-i", filename);
+        }
+      }
+
+      inputs.push(clip);
+    }
+  } catch (error) {
+    if (titleTempDir) {
+      fs.rmSync(titleTempDir, { recursive: true, force: true });
+      titleTempDir = null;
+    }
+    throw error;
   }
 
   const filters = [`[0:v]format=rgba[base0]`];
@@ -320,7 +650,11 @@ function startExport(request) {
     .map((clip, index) => ({ clip, inputIndex: index + 1 }))
     .filter(({ clip }) =>
       clip.role !== "audio" &&
-      (clip.asset.kind === "video" || clip.asset.kind === "image")
+      (
+        clip.asset.kind === "video" ||
+        clip.asset.kind === "image" ||
+        clip.asset.kind === "title"
+      )
     )
     .sort((a, b) =>
       safeNumber(a.clip.track) - safeNumber(b.clip.track) ||
@@ -333,23 +667,326 @@ function startExport(request) {
     const next = `base${visualCount + 1}`;
     const end = clip.start + clip.duration;
 
+    let titleDraw = "";
+    if (clip.asset.kind === "title") {
+      const title = clip.title;
+      const fontSize = Math.max(1, Math.round(height * title.fontSize / 100));
+      const x = title.align === "left"
+        ? "0.05*w"
+        : title.align === "right"
+          ? "w-text_w-0.05*w"
+          : "(w-text_w)/2";
+      const y = title.verticalAlign === "top"
+        ? "0.05*h"
+        : title.verticalAlign === "bottom"
+          ? "h-text_h-0.05*h"
+          : "(h-text_h)/2";
+
+      const escapeFilterValue = value => String(value)
+        .replaceAll("\\", "\\\\")
+        .replaceAll(":", "\\:")
+        .replaceAll("'", "\\'");
+
+      const titleOptions = [
+        `fontfile='${escapeFilterValue(clip.titleFontFile)}'`,
+        `textfile='${escapeFilterValue(clip.titleTextFile)}'`,
+        "expansion=none",
+        `fontsize=${fontSize}`,
+        `fontcolor=0x${title.color.slice(1)}`,
+        `x=${x}`,
+        `y=${y}`,
+        `box=${title.backgroundEnabled ? 1 : 0}`,
+        `boxcolor=0x${title.backgroundColor.slice(1)}@1`,
+        `boxborderw=${Math.max(2, Math.round(fontSize * 0.18))}`
+      ].join(":");
+
+      titleDraw = `drawtext=${titleOptions},`;
+    }
+
+    const effectFilters = [];
+    const effectLayers = [
+      ...(clip.inheritedEffects || []).map(effect => ({
+        effect,
+        keyframes: [],
+        offset: 0
+      })),
+      ...(clip.inheritedEffectAnimations || []).map(layer => ({
+        effect: layer.effects || {},
+        keyframes: layer.keyframes || [],
+        offset: safeNumber(layer.offset, 0)
+      })),
+      {
+        effect: clip.effects || {},
+        keyframes: clip.effectKeyframes || [],
+        offset: 0
+      }
+    ];
+
+    const animatedBlurLayerCount = effectLayers.filter(
+      layer => layer.keyframes.length
+    ).length;
+    const maxBlurCommandsPerLayer = Math.max(
+      2,
+      Math.floor(4000 / Math.max(1, animatedBlurLayerCount))
+    );
+
+    for (let index = 0; index < effectLayers.length; index += 1) {
+      const { effect, keyframes, offset } = effectLayers[index];
+      const brightness = safeNumber(effect.brightness, 0);
+      const contrast = safeNumber(effect.contrast, 100);
+      const saturation = safeNumber(effect.saturation, 100);
+      const blur = safeNumber(effect.blur, 0);
+      const exposure = safeNumber(effect.exposure, 0);
+      const temperature = safeNumber(effect.temperature, 0);
+      const tint = safeNumber(effect.tint, 0);
+
+      if (keyframes.length) {
+        const geqClock = `(T-${fmt(clip.start)}+${fmt(offset)})`;
+        const hueClock = `(t-${fmt(clip.start)}+${fmt(offset)})`;
+
+        const animatedBrightness = effectKeyframeExpression(
+          keyframes, "brightness", brightness, geqClock
+        );
+        const animatedContrast = effectKeyframeExpression(
+          keyframes, "contrast", contrast, geqClock
+        );
+        const animatedSaturation = effectKeyframeExpression(
+          keyframes, "saturation", saturation, hueClock
+        );
+        const animatedExposure = effectKeyframeExpression(
+          keyframes, "exposure", exposure, geqClock
+        );
+        const animatedTemperature = effectKeyframeExpression(
+          keyframes, "temperature", temperature, geqClock
+        );
+        const animatedTint = effectKeyframeExpression(
+          keyframes, "tint", tint, geqClock
+        );
+
+        const channel = component =>
+          `clip((${component}(X,Y)*(1+(${animatedBrightness})/100)-128)*(${animatedContrast}/100)+128,0,255)`;
+
+        effectFilters.push(
+          `geq=r='${channel("r")}':g='${channel("g")}':b='${channel("b")}':a='alpha(X,Y)'`
+        );
+        effectFilters.push(`hue=s='(${animatedSaturation})/100'`);
+
+        const animatedExposureGain = `pow(2,(${animatedExposure}))`;
+        const animatedTemperatureRatio = `(${animatedTemperature}/100)`;
+        const animatedTintRatio = `(${animatedTint}/100)`;
+        const animatedRedGain =
+          `${animatedExposureGain}*(1+(${animatedTemperatureRatio})*0.2+(${animatedTintRatio})*0.12)`;
+        const animatedGreenGain =
+          `${animatedExposureGain}*(1-(${animatedTintRatio})*0.24)`;
+        const animatedBlueGain =
+          `${animatedExposureGain}*(1-(${animatedTemperatureRatio})*0.2+(${animatedTintRatio})*0.12)`;
+
+        effectFilters.push(
+          `geq=r='clip(r(X,Y)*(${animatedRedGain}),0,255)'` +
+          `:g='clip(g(X,Y)*(${animatedGreenGain}),0,255)'` +
+          `:b='clip(b(X,Y)*(${animatedBlueGain}),0,255)'` +
+          `:a='alpha(X,Y)'`
+        );
+
+        const frameCount = Math.max(
+          1,
+          Math.ceil(clip.duration * fps)
+        );
+        const stride = Math.max(
+          1,
+          Math.ceil(frameCount / maxBlurCommandsPerLayer)
+        );
+        const blurId = `effect_blur_${index}`;
+        const blurCommands = [];
+
+        for (let frame = 0; frame <= frameCount; frame += stride) {
+          const frameTime = Math.min(clip.duration, frame / fps);
+          const globalTime = clip.start + frameTime;
+          const localTime = frameTime + offset;
+          const sigma = effectValueAt(
+            keyframes, "blur", blur, localTime
+          );
+
+          blurCommands.push(
+            `${fmt(globalTime)} gblur@${blurId} sigma ${fmt(sigma)}`
+          );
+        }
+
+        if (frameCount % stride !== 0) {
+          const localTime = clip.duration + offset;
+          const sigma = effectValueAt(
+            keyframes, "blur", blur, localTime
+          );
+          blurCommands.push(
+            `${fmt(clip.start + clip.duration)} gblur@${blurId} sigma ${fmt(sigma)}`
+          );
+        }
+
+        const initialBlur = effectValueAt(
+          keyframes, "blur", blur, offset
+        );
+
+        effectFilters.push(
+          `sendcmd=c='${blurCommands.join(";")}',gblur@${blurId}=sigma=${fmt(initialBlur)}:steps=1:planes=7`
+        );
+      } else {
+        if (brightness !== 0 || contrast !== 100) {
+          const gain = fmt(contrast / 100);
+          const offsetValue = fmt(128 + brightness * 2.55);
+          const channel = `clip((val-128)*${gain}+${offsetValue},0,255)`;
+
+          effectFilters.push(
+            `lutrgb=r='${channel}':g='${channel}':b='${channel}'`
+          );
+        }
+
+        if (saturation !== 100) {
+          effectFilters.push(`hue=s=${fmt(saturation / 100)}`);
+        }
+
+        if (exposure !== 0 || temperature !== 0 || tint !== 0) {
+          const exposureGain = Math.pow(2, exposure);
+          const temperatureRatio = temperature / 100;
+          const tintRatio = tint / 100;
+          const redGain = exposureGain *
+            (1 + temperatureRatio * 0.2 + tintRatio * 0.12);
+          const greenGain = exposureGain * (1 - tintRatio * 0.24);
+          const blueGain = exposureGain *
+            (1 - temperatureRatio * 0.2 + tintRatio * 0.12);
+
+          effectFilters.push(
+            `lutrgb=r='clip(val*${fmt(redGain)},0,255)'` +
+            `:g='clip(val*${fmt(greenGain)},0,255)'` +
+            `:b='clip(val*${fmt(blueGain)},0,255)'`
+          );
+        }
+
+        if (blur > 0) {
+          effectFilters.push(
+            `gblur=sigma=${fmt(blur)}:steps=1:planes=7`
+          );
+        }
+      }
+    }
+
+    const clipEffectsFilter = effectFilters.length
+      ? `format=rgba,${effectFilters.join(",")},`
+      : "format=rgba,";
+
     const trim = clip.asset.kind === "video"
       ? `trim=start=${fmt(clip.sourceStart)}:duration=${fmt(clip.duration)},`
       : `trim=duration=${fmt(clip.duration)},`;
 
-    const scaleExpr = keyframeExpression(clip, "scale", 1);
-    const xExpr = keyframeExpression(clip, "x", 0);
-    const yExpr = keyframeExpression(clip, "y", 0);
-    const opacityExpr = keyframeExpression(clip, "opacity", 1, false, "T");
+    const inheritedAnimations = clip.inheritedAnimations || [];
+
+    const scaleExpr = [
+      keyframeExpression(clip, "scale", 1),
+      ...inheritedAnimations.map(layer =>
+        inheritedKeyframeExpression(layer, "scale", 1, false, "t", clip.start)
+      )
+    ].map(expression => `(${expression})`).join("*");
+
+    const xExpr = [
+      keyframeExpression(clip, "x", 0),
+      ...inheritedAnimations.map(layer =>
+        inheritedKeyframeExpression(layer, "x", 0, false, "t", clip.start)
+      )
+    ].map(expression => `(${expression})`).join("+");
+
+    const yExpr = [
+      keyframeExpression(clip, "y", 0),
+      ...inheritedAnimations.map(layer =>
+        inheritedKeyframeExpression(layer, "y", 0, false, "t", clip.start)
+      )
+    ].map(expression => `(${expression})`).join("+");
+
+    const opacityExpr = [
+      keyframeExpression(clip, "opacity", 1, false, "T"),
+      ...inheritedAnimations.map(layer =>
+        inheritedKeyframeExpression(layer, "opacity", 1, false, "T", clip.start)
+      )
+    ].map(expression => `(${expression})`).join("*");
+
+    const fadeInExpr = clip.fadeIn > 0
+      ? `max(0,min(1,(T-${fmt(clip.start)})/${fmt(clip.fadeIn)}))`
+      : "1";
+    const fadeOutExpr = clip.fadeOut > 0
+      ? `max(0,min(1,(${fmt(end)}-T)/${fmt(clip.fadeOut)}))`
+      : "1";
+    const transitionDuration = clip.crossDissolveIn;
+    const transitionProgress = transitionDuration > 0
+      ? `max(0,min(1,(T-${fmt(clip.start)})/${fmt(transitionDuration)}))`
+      : "0";
+    const transitionInExpr = transitionDuration > 0
+      ? clip.transitionInType === "fade-through-black"
+        ? `max(0,min(1,2*(T-${fmt(clip.start)})/${fmt(transitionDuration)}-1))`
+        : clip.transitionInType === "wipe"
+          ? "1"
+          : transitionProgress
+      : "1";
+    const transitionOutExpr =
+      clip.transitionOutType === "fade-through-black" &&
+      clip.transitionOutDuration > 0
+        ? `max(0,min(1,2*(${fmt(end)}-T)/${fmt(clip.transitionOutDuration)}-1))`
+        : "1";
+
+    const inheritedTransitionOpacityExprs = (
+      clip.inheritedClipTransitions || []
+    ).map(layer => {
+      const progress =
+        `(T-${fmt(clip.start)}+${fmt(layer.offset)})/${fmt(layer.duration)}`;
+      if (layer.type === "fade-through-black") {
+        return layer.edge === "out"
+          ? `max(0,min(1,1-2*(${progress})))`
+          : `max(0,min(1,2*(${progress})-1))`;
+      }
+      if (layer.type === "cross-dissolve" && layer.edge === "in") {
+        return `max(0,min(1,${progress}))`;
+      }
+      return "1";
+    });
+
+    const transitionOpacityExpr = [
+      transitionInExpr,
+      transitionOutExpr,
+      ...(clip.inheritedCrossDissolves || []).map(layer =>
+        `max(0,min(1,(T-${fmt(clip.start)}+${fmt(layer.offset)})/${fmt(layer.duration)}))`
+      ),
+      ...inheritedTransitionOpacityExprs
+    ].map(expression => `(${expression})`).join("*");
+
+    const wipeExpressions = [];
+    const makeWipeExpression = (direction, progress) => {
+      if (direction === "right") return `if(gte(X/W,1-(${progress})),1,0)`;
+      if (direction === "up") return `if(lt(Y/H,${progress}),1,0)`;
+      if (direction === "down") return `if(gte(Y/H,1-(${progress})),1,0)`;
+      return `if(lt(X/W,${progress}),1,0)`;
+    };
+
+    if (transitionDuration > 0 && clip.transitionInType === "wipe") {
+      wipeExpressions.push(
+        makeWipeExpression(clip.transitionDirection, transitionProgress)
+      );
+    }
+    for (const layer of clip.inheritedClipTransitions || []) {
+      if (layer.type !== "wipe" || layer.edge !== "in") continue;
+      const progress =
+        `max(0,min(1,(T-${fmt(clip.start)}+${fmt(layer.offset)})/${fmt(layer.duration)}))`;
+      wipeExpressions.push(makeWipeExpression(layer.direction, progress));
+    }
+    const wipeExpr = wipeExpressions.length
+      ? wipeExpressions.map(expression => `(${expression})`).join("*")
+      : "1";
 
     filters.push(
-      `[${inputIndex}:v]${trim}` +
+      `[${inputIndex}:v]${titleDraw}${trim}` +
       `setpts=PTS-STARTPTS+${fmt(clip.start)}/TB,` +
       `scale=${width}:${height}:force_original_aspect_ratio=decrease,` +
-      `setsar=1,fps=${fpsArg},format=rgba,` +
+      `setsar=1,fps=${fpsArg},${clipEffectsFilter}` +
       `scale=w='max(2,trunc(iw*(${scaleExpr})/2)*2)':` +
       `h='max(2,trunc(ih*(${scaleExpr})/2)*2)':eval=frame,` +
-      `geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*(${opacityExpr})'[${v}]`
+      `geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':` +
+      `a='alpha(X,Y)*(${opacityExpr})*(${fadeInExpr})*(${fadeOutExpr})*(${transitionOpacityExpr})*(${wipeExpr})'[${v}]`
     );
 
     filters.push(
@@ -384,11 +1021,23 @@ function startExport(request) {
       sourceDuration > 0 &&
       Math.abs(clip.duration - sourceDuration) <= 0.15;
 
+    const inheritedVolumeUnchanged = (clip.inheritedAnimations || []).every(layer =>
+      (layer.keyframes || []).every(frame =>
+        Math.abs(safeNumber(frame.volume, 1) - 1) < 0.0001
+      )
+    );
+
+    const inheritedStaticVolumeUnchanged =
+      !clip.keyframes?.length ||
+      Math.abs(safeNumber(clip.inheritedVolumeScale, 1) - 1) < 0.0001;
+
     const volumeUnchanged =
       Math.abs(safeNumber(clip.volume, 1) - 1) < 0.0001 &&
       (clip.keyframes || []).every(frame =>
         Math.abs(safeNumber(frame.volume, 1) - 1) < 0.0001
-      );
+      ) &&
+      inheritedVolumeUnchanged &&
+      inheritedStaticVolumeUnchanged;
 
     if (isFullSource && volumeUnchanged) {
       const filename = path.join(MEDIA, clip.asset.file);
@@ -433,7 +1082,25 @@ function startExport(request) {
       const inputIndex = index + 1;
       const label = `audio${audioLabels.length}`;
       const delay = Math.round(clip.start * 1000);
-      const volumeExpr = keyframeExpression(clip, "volume", clip.volume, true);
+      const inheritedAnimations = clip.inheritedAnimations || [];
+      const inheritedStaticVolumeScale = clip.keyframes?.length
+        ? safeNumber(clip.inheritedVolumeScale, 1)
+        : 1;
+
+      const volumeExpr = [
+        `(${keyframeExpression(clip, "volume", clip.volume, true)})`,
+        fmt(inheritedStaticVolumeScale),
+        ...inheritedAnimations.map(layer =>
+          `(${inheritedKeyframeExpression(
+            layer,
+            "volume",
+            1,
+            true,
+            `(${fmt(layer.offset)}+t)`,
+            clip.start
+          )})`
+        )
+      ].join("*");
 
       filters.push(
         `[${inputIndex}:a]atrim=start=${fmt(clip.sourceStart)}:` +
@@ -513,10 +1180,28 @@ function startExport(request) {
     duration, output: `${id}.mp4`, encoder,
     hardware: useHardware, error: "",
     audioMode,
+    child: null,
+    cancelRequested: false,
   };
   jobs.set(id, job);
 
-  const child = spawn(FFMPEG, args);
+  const cleanupTitleTemp = () => {
+    if (!titleTempDir) return;
+    fs.rmSync(titleTempDir, { recursive: true, force: true });
+    titleTempDir = null;
+  };
+
+  let child;
+  try {
+    child = spawn(FFMPEG, args);
+  } catch (error) {
+    cleanupTitleTemp();
+    job.status = "failed";
+    job.error = error.message;
+    return job;
+  }
+
+  job.child = child;
   let stderr = "";
   let progressBuffer = "";
 
@@ -541,18 +1226,31 @@ function startExport(request) {
   });
 
   child.on("error", error => {
-    job.status = "failed";
-    job.error = error.message;
+    job.child = null;
+    if (job.cancelRequested) {
+      job.status = "cancelled";
+      job.error = "Export cancelled.";
+    } else {
+      job.status = "failed";
+      job.error = error.message;
+    }
+    cleanupTitleTemp();
   });
 
   child.on("close", code => {
-    if (code === 0 && fs.existsSync(output)) {
+    job.child = null;
+    if (job.cancelRequested) {
+      job.status = "cancelled";
+      job.error = "Export cancelled.";
+      fs.rmSync(output, { force: true });
+    } else if (code === 0 && fs.existsSync(output)) {
       job.status = "completed";
       job.progress = 100;
     } else {
       job.status = "failed";
       job.error = stderr.slice(-5000) || `FFmpeg exited with code ${code}`;
     }
+    cleanupTitleTemp();
   });
 
   return job;
@@ -799,6 +1497,22 @@ const WEB_MIME_TYPES = {
   ".txt": "text/plain; charset=utf-8"
 };
 
+const DESKTOP_CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "base-uri 'self'",
+  "object-src 'none'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "style-src 'self' 'unsafe-inline' https:",
+  "img-src 'self' data: blob: https:",
+  "font-src 'self' data: https:",
+  "media-src 'self' data: blob: https:",
+  "connect-src 'self' blob: https: wss: ws:",
+  "frame-src 'self' https:",
+  "worker-src 'self' blob:",
+].join("; ");
+
 function serveDesktopWeb(req, res, url) {
   if (
     !WEB_ROOT ||
@@ -850,13 +1564,20 @@ function serveDesktopWeb(req, res, url) {
   }
 
   const isIndex = path.basename(file) === "index.html";
-  res.writeHead(200, {
+  const responseHeaders = {
     "Content-Type": WEB_MIME_TYPES[path.extname(file).toLowerCase()] ||
       "application/octet-stream",
     "Content-Length": stat.size,
     "Cache-Control": isIndex ? "no-cache" : "public, max-age=31536000, immutable",
     "X-Content-Type-Options": "nosniff"
-  });
+  };
+
+  if (isIndex) {
+    responseHeaders["Content-Security-Policy"] =
+      DESKTOP_CONTENT_SECURITY_POLICY;
+  }
+
+  res.writeHead(200, responseHeaders);
 
   if (req.method === "HEAD") {
     res.end();
@@ -865,6 +1586,158 @@ function serveDesktopWeb(req, res, url) {
   }
 
   return true;
+}
+
+
+function startProxyJob(asset, sourceHash) {
+  const id = crypto.randomUUID();
+  const outputName = `${asset.id}-${id}.mp4`;
+  const temporary = path.join(PROXIES, `.${id}.tmp.mp4`);
+  const output = path.join(PROXIES, outputName);
+  const sourceFile = path.join(MEDIA, asset.file);
+  const job = {
+    id,
+    assetId: asset.id,
+    status: "running",
+    progress: 0,
+    error: "",
+    duration: safeNumber(asset.duration),
+    output: outputName
+  };
+
+  proxyJobs.set(id, job);
+  activeProxyJobs.set(asset.id, id);
+
+  const finishFailure = message => {
+    if (job.status !== "running") return;
+    job.status = "failed";
+    job.error = String(message || "Proxy generation failed.");
+    if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
+    if (activeProxyJobs.get(asset.id) === id) {
+      activeProxyJobs.delete(asset.id);
+    }
+  };
+
+  let child;
+  try {
+    child = spawn(FFMPEG, [
+      "-hide_banner", "-y",
+      "-i", sourceFile,
+      "-map", "0:v:0",
+      "-an", "-sn", "-dn",
+      "-vf",
+      "scale=w='min(960,iw)':h='min(540,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+      "-c:v", "libx264",
+      "-preset", "veryfast",
+      "-crf", "28",
+      "-pix_fmt", "yuv420p",
+      "-movflags", "+faststart",
+      "-progress", "pipe:1",
+      "-nostats",
+      temporary
+    ], { stdio: ["ignore", "pipe", "pipe"] });
+  } catch (error) {
+    finishFailure(error.message);
+    return job;
+  }
+
+  let stderr = "";
+  let progressBuffer = "";
+
+  child.stdout.on("data", chunk => {
+    progressBuffer += chunk.toString();
+    const lines = progressBuffer.split(/\r?\n/);
+    progressBuffer = lines.pop() || "";
+
+    for (const line of lines) {
+      if (!line.startsWith("out_time_ms=") || job.duration <= 0) continue;
+      const microseconds = Number(line.slice("out_time_ms=".length));
+      if (Number.isFinite(microseconds)) {
+        job.progress = Math.min(
+          99,
+          Math.round(microseconds / 1000000 / job.duration * 100)
+        );
+      }
+    }
+  });
+
+  child.stderr.on("data", chunk => {
+    stderr += chunk.toString();
+    if (stderr.length > 8000) stderr = stderr.slice(-8000);
+  });
+
+  child.on("error", error => finishFailure(error.message));
+
+  child.on("close", code => {
+    if (job.status !== "running") return;
+
+    try {
+      if (code !== 0 || !fs.existsSync(temporary)) {
+        finishFailure(stderr.slice(-4000) || `FFmpeg exited with code ${code}`);
+        return;
+      }
+
+      const info = probe(temporary);
+      if (!info.width || !info.height) {
+        finishFailure("FFmpeg produced an invalid proxy video.");
+        return;
+      }
+
+      const currentIndex = assets.findIndex(item => item.id === asset.id);
+      const current = assets[currentIndex];
+
+      if (
+        !current ||
+        current.file !== asset.file ||
+        (current.sha256 && current.sha256 !== sourceHash)
+      ) {
+        finishFailure("The source media changed during proxy generation.");
+        return;
+      }
+
+      fs.renameSync(temporary, output);
+
+      const previous = { ...current };
+      Object.assign(current, {
+        sha256: current.sha256 || sourceHash,
+        proxyFile: outputName,
+        proxySourceSha256: sourceHash,
+        proxySize: fs.statSync(output).size,
+        proxyWidth: info.width,
+        proxyHeight: info.height
+      });
+
+      try {
+        saveAssets();
+      } catch (error) {
+        assets[currentIndex] = previous;
+        if (fs.existsSync(output)) fs.unlinkSync(output);
+        finishFailure(error.message);
+        return;
+      }
+
+      if (
+        previous.proxyFile &&
+        previous.proxyFile !== outputName &&
+        path.basename(previous.proxyFile) === previous.proxyFile
+      ) {
+        const previousPath = path.join(PROXIES, previous.proxyFile);
+        if (fs.existsSync(previousPath)) fs.unlinkSync(previousPath);
+      }
+
+      job.status = "completed";
+      job.progress = 100;
+      job.proxyUrl = `/api/proxies/${asset.id}`;
+
+      if (activeProxyJobs.get(asset.id) === id) {
+        activeProxyJobs.delete(asset.id);
+      }
+    } catch (error) {
+      finishFailure(error.message);
+    }
+  });
+
+  return job;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -918,12 +1791,32 @@ const server = http.createServer(async (req, res) => {
 
       if (metadataChanged || fingerprintChanged) saveAssets();
 
-      const availableAssets = assets.map(asset => ({
-        ...asset,
-        available: Boolean(
-          asset.file && fs.existsSync(path.join(MEDIA, asset.file))
-        )
-      }));
+      const availableAssets = assets.map(asset => {
+        const proxyPath = typeof asset.proxyFile === "string" &&
+          path.basename(asset.proxyFile) === asset.proxyFile
+          ? path.join(PROXIES, asset.proxyFile)
+          : "";
+        const proxyReady = Boolean(
+          proxyPath &&
+          fs.existsSync(proxyPath) &&
+          asset.proxySourceSha256 &&
+          asset.proxySourceSha256 === asset.sha256
+        );
+        const activeJobId = activeProxyJobs.get(asset.id);
+        const activeJob = activeJobId ? proxyJobs.get(activeJobId) : null;
+
+        return {
+          ...asset,
+          available: Boolean(
+            asset.file && fs.existsSync(path.join(MEDIA, asset.file))
+          ),
+          proxyStatus: proxyReady
+            ? "ready"
+            : activeJob?.status === "running" ? "generating" : "none",
+          proxyProgress: proxyReady ? 100 : activeJob?.progress || 0,
+          proxyUrl: proxyReady ? `/api/proxies/${asset.id}` : null
+        };
+      });
 
       return send(res, 200, availableAssets);
     }
@@ -966,6 +1859,141 @@ const server = http.createServer(async (req, res) => {
       assets.push(asset);
       saveAssets();
       return send(res, 201, asset);
+    }
+
+    if (
+      req.method === "POST" &&
+      parts[0] === "api" &&
+      parts[1] === "media" &&
+      parts[2] &&
+      parts[3] === "proxy" &&
+      parts.length === 4
+    ) {
+      const asset = assets.find(item => item.id === parts[2]);
+      if (!asset) return send(res, 404, { error: "Media item not found." });
+      if (asset.kind !== "video") {
+        return send(res, 415, { error: "Only video assets can have proxies." });
+      }
+      if (
+        !asset.file ||
+        path.basename(asset.file) !== asset.file ||
+        !fs.existsSync(path.join(MEDIA, asset.file))
+      ) {
+        return send(res, 409, { error: "The original video is unavailable." });
+      }
+
+      const sourceFile = path.join(MEDIA, asset.file);
+      const sourceHash = asset.sha256 || await hashFile(sourceFile);
+
+      if (
+        asset.proxyFile &&
+        asset.proxySourceSha256 === sourceHash &&
+        path.basename(asset.proxyFile) === asset.proxyFile &&
+        fs.existsSync(path.join(PROXIES, asset.proxyFile))
+      ) {
+        return send(res, 200, {
+          id: asset.id,
+          status: "completed",
+          proxyUrl: `/api/proxies/${asset.id}`
+        });
+      }
+
+      const activeId = activeProxyJobs.get(asset.id);
+      const activeJob = activeId ? proxyJobs.get(activeId) : null;
+      if (activeJob?.status === "running") {
+        return send(res, 202, {
+          id: activeJob.id,
+          assetId: asset.id,
+          status: activeJob.status,
+          progress: activeJob.progress
+        });
+      }
+
+      const job = startProxyJob(asset, sourceHash);
+      return send(res, 202, {
+        id: job.id,
+        assetId: asset.id,
+        status: job.status,
+        progress: job.progress
+      });
+    }
+
+    if (
+      req.method === "GET" &&
+      parts[0] === "api" &&
+      parts[1] === "proxy-jobs" &&
+      parts[2] &&
+      parts.length === 3
+    ) {
+      const job = proxyJobs.get(parts[2]);
+      if (!job) return send(res, 404, { error: "Proxy job not found." });
+      return send(res, 200, {
+        id: job.id,
+        assetId: job.assetId,
+        status: job.status,
+        progress: job.progress,
+        error: job.error,
+        proxyUrl: job.status === "completed" ? job.proxyUrl : null
+      });
+    }
+
+    if (
+      req.method === "GET" &&
+      parts[0] === "api" &&
+      parts[1] === "proxies" &&
+      parts[2] &&
+      parts.length === 3
+    ) {
+      const asset = assets.find(item => item.id === parts[2]);
+      if (
+        !asset ||
+        !asset.proxyFile ||
+        path.basename(asset.proxyFile) !== asset.proxyFile ||
+        asset.proxySourceSha256 !== asset.sha256
+      ) {
+        return send(res, 404, { error: "Proxy not found." });
+      }
+
+      const file = path.join(PROXIES, asset.proxyFile);
+      if (!fs.existsSync(file)) {
+        return send(res, 404, { error: "Proxy file is unavailable." });
+      }
+
+      const stat = fs.statSync(file);
+      const range = req.headers.range;
+      const headers = {
+        "Content-Type": "video/mp4",
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=3600",
+        "X-Content-Type-Options": "nosniff"
+      };
+
+      if (range) {
+        const match = range.match(/bytes=(\d*)-(\d*)/);
+        if (!match) {
+          res.writeHead(416);
+          return res.end();
+        }
+
+        const start = Number(match[1] || 0);
+        const end = Math.min(
+          Number(match[2] || stat.size - 1),
+          stat.size - 1
+        );
+        if (start > end || start >= stat.size) {
+          res.writeHead(416);
+          return res.end();
+        }
+
+        headers["Content-Range"] = `bytes ${start}-${end}/${stat.size}`;
+        headers["Content-Length"] = end - start + 1;
+        res.writeHead(206, headers);
+        return fs.createReadStream(file, { start, end }).pipe(res);
+      }
+
+      headers["Content-Length"] = stat.size;
+      res.writeHead(200, headers);
+      return fs.createReadStream(file).pipe(res);
     }
 
     if (
@@ -1124,6 +2152,14 @@ const server = http.createServer(async (req, res) => {
         fs.renameSync(temporary, destination);
 
         const previousFile = existing?.file;
+        const previousProxyFile = existing?.proxyFile;
+        const preserveProxy = Boolean(
+          existing?.proxyFile &&
+          path.basename(existing.proxyFile) === existing.proxyFile &&
+          existing.proxySourceSha256 === sha256 &&
+          fs.existsSync(path.join(PROXIES, existing.proxyFile))
+        );
+
         const nextAsset = {
           ...(existing || {}),
           id,
@@ -1140,7 +2176,12 @@ const server = http.createServer(async (req, res) => {
           height: info.height || 0,
           hasAudio: Boolean(info.hasAudio),
           url: `/api/media/${id}`,
-          available: true
+          available: true,
+          proxyFile: preserveProxy ? existing.proxyFile : undefined,
+          proxySourceSha256: preserveProxy ? existing.proxySourceSha256 : undefined,
+          proxySize: preserveProxy ? existing.proxySize : undefined,
+          proxyWidth: preserveProxy ? existing.proxyWidth : undefined,
+          proxyHeight: preserveProxy ? existing.proxyHeight : undefined
         };
 
         if (existingIndex >= 0) {
@@ -1158,6 +2199,15 @@ const server = http.createServer(async (req, res) => {
             assets = assets.filter(item => item.id !== id);
           }
           throw error;
+        }
+
+        if (
+          !preserveProxy &&
+          typeof previousProxyFile === "string" &&
+          path.basename(previousProxyFile) === previousProxyFile
+        ) {
+          const oldProxyPath = path.join(PROXIES, previousProxyFile);
+          if (fs.existsSync(oldProxyPath)) fs.unlinkSync(oldProxyPath);
         }
 
         if (
@@ -1204,18 +2254,33 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/api/projects/autosave") {
-      if (!fs.existsSync(AUTOSAVE)) {
-        return send(res, 404, { error: "No autosave is available." });
+      const result = readAutosaveWithBackup(
+        AUTOSAVE,
+        AUTOSAVE_BACKUP,
+        validateProjectDocument,
+      );
+
+      if (!result) {
+        return send(res, 404, { error: "No valid autosave or recovery copy is available." });
       }
 
-      const document = JSON.parse(fs.readFileSync(AUTOSAVE, "utf8"));
-      validateProjectDocument(document);
-      return send(res, 200, document);
+      if (result.recovered) {
+        console.warn("Recovered Video autosave from the previous valid copy.");
+      }
+
+      return send(res, 200, result.document);
     }
 
     if (req.method === "PUT" && url.pathname === "/api/projects/autosave") {
       const document = await parseBody(req);
       validateProjectDocument(document);
+
+      backupValidAutosave(
+        AUTOSAVE,
+        AUTOSAVE_BACKUP,
+        validateProjectDocument,
+      );
+
       const saved = writeProjectFile(AUTOSAVE, document, false);
       return send(res, 200, { ok: true, updatedAt: saved.updatedAt });
     }
@@ -1382,6 +2447,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       const sourceFile = path.join(MEDIA, asset.file);
+      const proxyFile = asset.proxyFile;
       const tombstone = path.join(
         MEDIA,
         `.katz-studio-delete-${crypto.randomUUID()}`
@@ -1414,6 +2480,20 @@ const server = http.createServer(async (req, res) => {
           fs.unlinkSync(tombstone);
         } catch (error) {
           console.error("Could not remove temporary media file:", error);
+        }
+      }
+
+      if (
+        typeof proxyFile === "string" &&
+        path.basename(proxyFile) === proxyFile
+      ) {
+        const proxyPath = path.join(PROXIES, proxyFile);
+        if (fs.existsSync(proxyPath)) {
+          try {
+            fs.unlinkSync(proxyPath);
+          } catch (error) {
+            console.error("Could not remove media proxy:", error);
+          }
         }
       }
 
@@ -1702,6 +2782,29 @@ const server = http.createServer(async (req, res) => {
         encoder: job.encoder, hardware: job.hardware,
         audioMode: job.audioMode,
       });
+    }
+
+    if (
+      req.method === "POST" &&
+      parts[0] === "api" &&
+      parts[1] === "jobs" &&
+      parts[2] &&
+      parts[3] === "cancel"
+    ) {
+      const job = jobs.get(parts[2]);
+      if (!job) return send(res, 404, { error: "Export job not found." });
+      if (["completed", "failed", "cancelled"].includes(job.status)) {
+        return send(res, 200, { id: job.id, status: job.status });
+      }
+      if (job.status !== "cancelling") {
+        if (!job.child) {
+          return send(res, 409, { error: "Export job cannot be cancelled in its current state." });
+        }
+        job.cancelRequested = true;
+        job.status = "cancelling";
+        job.child.kill("SIGTERM");
+      }
+      return send(res, 202, { id: job.id, status: job.status });
     }
 
     if (req.method === "GET" && parts[0] === "api" && parts[1] === "jobs" && parts[2]) {

@@ -1,9 +1,6 @@
-name: Desktop Releases
+name: Desktop Build Artifacts
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
 
 permissions:
@@ -35,24 +32,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out source
-        uses: actions/checkout@v6.0.3
+        uses: actions/checkout@v7.0.1
 
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
           cache: npm
-
-      - name: Verify release tag matches package version
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: bash
-        run: |
-          version="$(node -p "require('./package.json').version")"
-          expected="v${version}"
-          if [[ "$GITHUB_REF_NAME" != "$expected" ]]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match package version $expected"
-            exit 1
-          fi
 
       - name: Use npm with package allowScripts support
         run: npm install --global npm@12.2.3
@@ -116,7 +102,7 @@ jobs:
         run: npm run ${{ matrix.script }} -- --${{ matrix.electron_arch }}
 
       - name: Upload installers
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: katz-studio-${{ matrix.id }}
           path: |
@@ -126,33 +112,3 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
-
-  release:
-    name: Create draft GitHub Release
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: build
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - name: Check out release notes
-        uses: actions/checkout@v6.0.3
-
-      - name: Download platform installers
-        uses: actions/download-artifact@v8
-        with:
-          path: release-assets
-          merge-multiple: true
-
-      - name: Create draft release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: KatZ Studio ${{ github.ref_name }}
-          generate_release_notes: true
-          draft: true
-          files: release-assets/*
-          fail_on_unmatched_files: true
-          body_path: RELEASE_NOTES_0.4.0.md
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

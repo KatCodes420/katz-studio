@@ -1,9 +1,28 @@
+import { STUDIO_ASSET_USE_EVENT, type StudioAssetUseRequest } from "../studioAssetEvents";
+import { STUDIO_COMMAND_EVENT, type StudioCommandRequest } from "../shortcuts/registry";
+import { toggleSelection, toggleSelectionGroup } from "../shared/selection";
+import { cloneClipboardData } from "../shared/clipboard";
+import {
+  cloneNestedSequences,
+  createNestedSequenceFromClips,
+  flattenNestedTimelineClips
+} from "../video/nesting";
+import { applyClipTransitionDrag, applyClipTransitionIn, getCrossDissolveInMaxDuration, type ClipTransitionType, type WipeDirection } from "../video/transitions";
+import { recordHistorySnapshot, undoHistorySnapshot, redoHistorySnapshot } from "../shared/history";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createRenderSnapshot } from "../video/renderQueue";
+import {
+  clampVideoTimelineHeight,
+  readVideoWorkspacePreferences,
+  saveVideoWorkspacePreferences
+} from "../video/workspacePreferences";
+import { combineColorCorrectionGains, colorCorrectionMatrixValues } from "../video/color";
+import { VideoScopes } from "./VideoScopes";
 import type { DragEvent, PointerEvent as ReactPointerEvent } from "react";
 import {
   Video, Music, Image as ImageIcon, Upload, Download,
   Trash2, Play, Pause, Scissors, Copy, FolderOpen,
-  Volume2, Film, Loader2, Plus, RefreshCw, Save, Lock, Unlock, Flag
+  Volume2, Film, Loader2, Plus, RefreshCw, Save, Lock, Unlock, Flag, Type, ZoomIn, ZoomOut, Maximize2, Minimize2
 } from "lucide-react";
 import "./VideoStudio.css";
 
@@ -35,6 +54,9 @@ type Asset = {
   formatBitrate?: number;
   available?: boolean;
   sha256?: string;
+  proxyStatus?: "none" | "generating" | "ready";
+  proxyUrl?: string | null;
+  proxyProgress?: number;
 };
 
 type ProjectAssetReference = Pick<
@@ -49,6 +71,10 @@ type AnimationValues = {
   scale: number;
   opacity: number;
   volume: number;
+};
+
+type PreviewAnimationValues = AnimationValues & {
+  clipPath?: string;
 };
 
 type AnimationProperty = keyof AnimationValues;
@@ -68,17 +94,195 @@ type Keyframe = AnimationValues & {
   time: number;
 };
 
+type TitleClipSettings = {
+  text: string;
+  fontFamily: "DejaVu Sans" | "DejaVu Serif" | "DejaVu Sans Mono";
+  fontSize: number;
+  color: string;
+  align: "left" | "center" | "right";
+  verticalAlign: "top" | "center" | "bottom";
+  backgroundEnabled: boolean;
+  backgroundColor: string;
+};
+
+type ClipEffectSettings = {
+  brightness: number;
+  contrast: number;
+  saturation: number;
+  blur: number;
+  exposure: number;
+  temperature: number;
+  tint: number;
+};
+
+const DEFAULT_CLIP_EFFECTS: ClipEffectSettings = {
+  brightness: 0,
+  contrast: 100,
+  saturation: 100,
+  blur: 0,
+  exposure: 0,
+  temperature: 0,
+  tint: 0
+};
+
+type EffectKeyframe = ClipEffectSettings & {
+  id: string;
+  time: number;
+  easing?: KeyframeEasing;
+};
+
+type InheritedEffectAnimation = {
+  offset: number;
+  effects: ClipEffectSettings;
+  keyframes: EffectKeyframe[];
+};
+
 type Clip = {
   id: string;
   assetId: string;
+  title?: TitleClipSettings;
+  effects?: ClipEffectSettings;
+  inheritedEffects?: ClipEffectSettings[];
+  effectKeyframes?: EffectKeyframe[];
+  inheritedEffectAnimations?: InheritedEffectAnimation[];
   start: number;
   duration: number;
   sourceStart: number;
   track: number;
+  groupId?: string;
+  nestedSequenceId?: string;
   role?: "visual" | "audio";
   volume: number;
   includeAudio: boolean;
+  fadeIn?: number;
+  fadeOut?: number;
+  crossDissolveIn?: number;
+  crossDissolveSourceAdvance?: number;
+  transitionInType?: ClipTransitionType;
+  transitionDirection?: WipeDirection;
+  transitionOutType?: ClipTransitionType;
+  transitionOutDuration?: number;
+  transitionOutClipId?: string;
+  inheritedCrossDissolves?: Array<{ offset: number; duration: number }>;
+  inheritedClipTransitions?: Array<{
+    offset: number;
+    duration: number;
+    type: ClipTransitionType;
+    direction?: WipeDirection;
+    edge: "in" | "out";
+  }>;
   keyframes?: Keyframe[];
+  inheritedAnimations?: Array<{
+    offset: number;
+    keyframes: Keyframe[];
+  }>;
+  inheritedVolumeScale?: number;
+};
+function clampClipEffects(effect: ClipEffectSettings): ClipEffectSettings {
+  return {
+    brightness: Math.max(-100, Math.min(100, effect.brightness ?? 0)),
+    contrast: Math.max(0, Math.min(200, effect.contrast ?? 100)),
+    saturation: Math.max(0, Math.min(200, effect.saturation ?? 100)),
+    blur: Math.max(0, Math.min(20, effect.blur ?? 0)),
+    exposure: Math.max(-5, Math.min(5, effect.exposure ?? 0)),
+    temperature: Math.max(-100, Math.min(100, effect.temperature ?? 0)),
+    tint: Math.max(-100, Math.min(100, effect.tint ?? 0))
+  };
+}
+
+function evaluateEffectKeyframes(
+  base: ClipEffectSettings,
+  keyframes: EffectKeyframe[] | undefined,
+  localTime: number
+): ClipEffectSettings {
+  const frames = [...(keyframes ?? [])].sort((a, b) => a.time - b.time);
+  const initial = clampClipEffects({ ...DEFAULT_CLIP_EFFECTS, ...base });
+  if (!frames.length) return initial;
+
+  const values = (frame: EffectKeyframe) =>
+    clampClipEffects({ ...DEFAULT_CLIP_EFFECTS, ...frame });
+
+  const time = Math.max(0, localTime);
+  if (time <= frames[0].time) return values(frames[0]);
+
+  for (let i = 0; i < frames.length - 1; i++) {
+    const a = frames[i];
+    const b = frames[i + 1];
+    if (time > b.time) continue;
+
+    const linear = Math.max(
+      0,
+      Math.min(1, (time - a.time) / Math.max(0.0001, b.time - a.time))
+    );
+    const ratio = applyKeyframeEasing(linear, a.easing);
+    const from = values(a);
+    const to = values(b);
+
+    return clampClipEffects({
+      brightness: from.brightness + (to.brightness - from.brightness) * ratio,
+      contrast: from.contrast + (to.contrast - from.contrast) * ratio,
+      saturation: from.saturation + (to.saturation - from.saturation) * ratio,
+      blur: from.blur + (to.blur - from.blur) * ratio,
+      exposure: from.exposure + (to.exposure - from.exposure) * ratio,
+      temperature: from.temperature + (to.temperature - from.temperature) * ratio,
+      tint: from.tint + (to.tint - from.tint) * ratio
+    });
+  }
+
+  return values(frames[frames.length - 1]);
+}
+
+function clipEffectLayers(
+  clip: Pick<Clip, "effects" | "inheritedEffects" | "effectKeyframes" | "inheritedEffectAnimations">,
+  localTime = 0
+): ClipEffectSettings[] {
+  const ownBase = { ...DEFAULT_CLIP_EFFECTS, ...clip.effects };
+  return [
+    ...(clip.inheritedEffects ?? []).map(effect =>
+      clampClipEffects({ ...DEFAULT_CLIP_EFFECTS, ...effect })
+    ),
+    ...(clip.inheritedEffectAnimations ?? []).map(layer =>
+      evaluateEffectKeyframes(layer.effects, layer.keyframes, localTime + layer.offset)
+    ),
+    evaluateEffectKeyframes(ownBase, clip.effectKeyframes, localTime)
+  ];
+}
+
+function clipEffectsCss(
+  clip: Pick<Clip, "effects" | "inheritedEffects" | "effectKeyframes" | "inheritedEffectAnimations">,
+  localTime = 0
+): string {
+  const filters = clipEffectLayers(clip, localTime).flatMap(effect => {
+    const layerFilters: string[] = [];
+    if (effect.brightness !== 0) layerFilters.push("brightness(" + (1 + effect.brightness / 100) + ")");
+    if (effect.contrast !== 100) layerFilters.push("contrast(" + (effect.contrast / 100) + ")");
+    if (effect.saturation !== 100) layerFilters.push("saturate(" + (effect.saturation / 100) + ")");
+    if (effect.blur > 0) layerFilters.push("blur(" + effect.blur + "px)");
+    return layerFilters;
+  });
+  return filters.join(" ");
+}
+
+function clipColorMatrix(
+  clip: Pick<Clip, "effects" | "inheritedEffects" | "effectKeyframes" | "inheritedEffectAnimations">,
+  localTime = 0
+): string {
+  return colorCorrectionMatrixValues(
+    combineColorCorrectionGains(clipEffectLayers(clip, localTime))
+  );
+}
+
+function colorFilterId(clipId: string): string {
+  return "vs-color-" + clipId.replace(/[^a-zA-Z0-9_-]/g, "");
+}
+
+
+type NestedSequence = {
+  id: string;
+  name: string;
+  duration: number;
+  clips: Clip[];
+  tracks: TimelineTrack[];
 };
 
 type ExportSettings = {
@@ -134,6 +338,126 @@ function findAdjacentTimelineMarker(
 
 function trackIsLocked(trackId: number, tracks: TimelineTrack[]): boolean {
   return tracks.some(track => track.id === trackId && track.locked === true);
+}
+
+function moveClipGroup(clips: Clip[], ids: string[], delta: number): Clip[] {
+  if (!Number.isFinite(delta) || ids.length === 0) return clips;
+  const selected = new Set(ids);
+  const items = clips.filter(clip => selected.has(clip.id));
+  if (items.length === 0) return clips;
+  const earliest = Math.min(...items.map(clip => clip.start));
+  const boundedDelta = Math.max(-earliest, delta);
+  if (Math.abs(boundedDelta) <= 0.000001) return clips;
+  return clips.map(clip =>
+    selected.has(clip.id)
+      ? { ...clip, start: clip.start + boundedDelta }
+      : clip
+  );
+}
+
+function expandClipGroupSelection(clips: Clip[], ids: string[]): string[] {
+  const requested = new Set(ids);
+  const groups = new Set(
+    clips
+      .filter(clip => requested.has(clip.id) && clip.groupId)
+      .map(clip => clip.groupId as string)
+  );
+
+  return clips
+    .filter(clip => requested.has(clip.id) || (!!clip.groupId && groups.has(clip.groupId)))
+    .map(clip => clip.id);
+}
+
+function getClipGroupIds(clips: Clip[], clipId: string): string[] {
+  const clip = clips.find(item => item.id === clipId);
+  if (!clip) return [];
+  if (!clip.groupId) return [clip.id];
+
+  return clips
+    .filter(item => item.groupId === clip.groupId)
+    .map(item => item.id);
+}
+
+function groupTimelineClips(clips: Clip[], ids: string[], groupId: string): Clip[] {
+  const selected = new Set(ids);
+  if (selected.size < 2 || !groupId) return clips;
+
+  return clips.map(clip =>
+    selected.has(clip.id) ? { ...clip, groupId } : clip
+  );
+}
+
+function ungroupTimelineClips(clips: Clip[], ids: string[]): Clip[] {
+  const selected = new Set(ids);
+  const groupIds = new Set(
+    clips
+      .filter(clip => selected.has(clip.id) && clip.groupId)
+      .map(clip => clip.groupId as string)
+  );
+  if (groupIds.size === 0) return clips;
+
+  return clips.map(clip => {
+    if (!clip.groupId || !groupIds.has(clip.groupId)) return clip;
+    const ungrouped = { ...clip };
+    delete ungrouped.groupId;
+    return ungrouped;
+  });
+}
+
+function remapPastedClipGroupId(
+  groupId: string | undefined,
+  groupIds: Map<string, string>,
+  createId: () => string
+): string | undefined {
+  if (!groupId) return undefined;
+
+  const existing = groupIds.get(groupId);
+  if (existing) return existing;
+
+  const next = createId();
+  groupIds.set(groupId, next);
+  return next;
+}
+
+function cloneProjectClips(clips: Clip[]): Clip[] {
+  return clips.map(clip => ({
+    ...clip,
+    title: clip.title ? { ...clip.title } : undefined,
+    effects: clip.effects ? { ...clip.effects } : undefined,
+    inheritedEffects: clip.inheritedEffects?.map(effect => ({ ...effect })),
+    effectKeyframes: clip.effectKeyframes?.map(frame => ({ ...frame })),
+    inheritedEffectAnimations: clip.inheritedEffectAnimations?.map(layer => ({
+      ...layer,
+      effects: { ...layer.effects },
+      keyframes: layer.keyframes.map(frame => ({ ...frame }))
+    })),
+    keyframes: clip.keyframes?.map(frame => ({ ...frame })),
+    inheritedCrossDissolves: clip.inheritedCrossDissolves?.map(layer => ({ ...layer })),
+    inheritedClipTransitions: clip.inheritedClipTransitions?.map(layer => ({ ...layer }))
+  }));
+}
+
+function toggleTimelineClipSelection(
+  selectedIds: string[],
+  clipId: string,
+  clips: Clip[] = []
+): { selectedClipIds: string[]; primaryId: string } {
+  const clicked = clips.find(clip => clip.id === clipId);
+  const groupIds = clicked?.groupId
+    ? clips.filter(clip => clip.groupId === clicked.groupId).map(clip => clip.id)
+    : [clipId];
+
+  const isGroupSelected = groupIds.some(id => selectedIds.includes(id));
+  const next = isGroupSelected
+    ? selectedIds.filter(id => !groupIds.includes(id))
+    : [...selectedIds.filter(id => !groupIds.includes(id)), ...groupIds];
+
+  return {
+    selectedClipIds: next,
+    primaryId: next.includes(clipId)
+      ? clipId
+      : next[next.length - 1] ?? ""
+  };
 }
 
 function findAdjacentClipPairs(
@@ -419,6 +743,7 @@ type ProjectDocument = {
   assetIds: string[];
   assetRefs?: ProjectAssetReference[];
   clips: Clip[];
+  nestedSequences?: NestedSequence[];
   tracks: TimelineTrack[];
   markers?: TimelineMarker[];
   activeTrackId: number;
@@ -445,6 +770,45 @@ type ProjectVersion = {
 
 type Preset = "tiktok" | "shorts" | "youtube" | "youtube4k" | "youtube8k" | "original" | "custom";
 
+type CustomExportPreset = {
+  id: string;
+  name: string;
+  settings: ExportSettings;
+};
+
+type RenderQueueStatus =
+  | "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled";
+
+type RenderQueueItem = {
+  id: string;
+  name: string;
+  settings: ExportSettings;
+  clips: Record<string, unknown>[];
+  status: RenderQueueStatus;
+  progress: number;
+  jobId?: string;
+  download?: string;
+  error?: string;
+  cancelRequested?: boolean;
+};
+
+const CUSTOM_EXPORT_PRESETS_KEY = "katz-studio.video.custom-export-presets.v1";
+
+function isCustomExportPreset(value: unknown): value is CustomExportPreset {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Partial<CustomExportPreset>;
+  const settings = candidate.settings as Partial<ExportSettings> | undefined;
+  return typeof candidate.id === "string" &&
+    typeof candidate.name === "string" &&
+    !!settings &&
+    Number.isFinite(settings.width) &&
+    Number.isFinite(settings.height) &&
+    Number.isFinite(settings.fps) &&
+    (settings.codec === "h264" || settings.codec === "hevc") &&
+    Number.isFinite(settings.bitrate) &&
+    typeof settings.hardware === "boolean";
+}
+
 const PRESETS: Record<Exclude<Preset, "custom" | "original">, ExportSettings> = {
   tiktok:   { width: 1080, height: 1920, fps: 30, codec: "h264", bitrate: 16, hardware: true },
   shorts:   { width: 1080, height: 1920, fps: 30, codec: "h264", bitrate: 16, hardware: true },
@@ -454,7 +818,11 @@ const PRESETS: Record<Exclude<Preset, "custom" | "original">, ExportSettings> = 
 };
 
 const uid = () => crypto.randomUUID();
-const assetUrl = (asset: Asset) => `${API}${asset.url}`;
+const assetUrl = (asset: Asset, preferProxy = false) =>
+  `${API}${preferProxy && asset.kind === "video" &&
+    asset.proxyStatus === "ready" && asset.proxyUrl
+      ? asset.proxyUrl
+      : asset.url}`;
 
 function timeLabel(value: number) {
   const total = Math.max(0, value);
@@ -494,45 +862,175 @@ function applyKeyframeEasing(
   }
 }
 
-function evaluateClipAnimation(clip: Clip, localTime: number): AnimationValues {
-  const frames = [...(clip.keyframes || [])].sort((a, b) => a.time - b.time);
+function evaluateClipAnimation(clip: Clip, localTime: number): PreviewAnimationValues {
+  const evaluateKeyframes = (
+    keyframes: Keyframe[] | undefined,
+    fallbackVolume: number,
+    timeValue: number
+  ): AnimationValues => {
+    const frames = [...(keyframes || [])].sort((a, b) => a.time - b.time);
 
-  if (!frames.length) {
-    return { ...DEFAULT_ANIMATION, volume: clip.volume };
+    if (!frames.length) {
+      return { ...DEFAULT_ANIMATION, volume: fallbackVolume };
+    }
+
+    const values = (frame: Keyframe): AnimationValues => ({
+      x: frame.x,
+      y: frame.y,
+      scale: frame.scale,
+      opacity: frame.opacity,
+      volume: frame.volume
+    });
+
+    const time = Math.max(0, timeValue);
+    if (time <= frames[0].time) return values(frames[0]);
+
+    for (let i = 0; i < frames.length - 1; i++) {
+      const a = frames[i];
+      const b = frames[i + 1];
+
+      if (time <= b.time) {
+        const linearRatio = Math.max(
+          0,
+          Math.min(1, (time - a.time) / Math.max(0.0001, b.time - a.time))
+        );
+        const ratio = applyKeyframeEasing(linearRatio, a.easing);
+        return {
+          x: a.x + (b.x - a.x) * ratio,
+          y: a.y + (b.y - a.y) * ratio,
+          scale: a.scale + (b.scale - a.scale) * ratio,
+          opacity: a.opacity + (b.opacity - a.opacity) * ratio,
+          volume: a.volume + (b.volume - a.volume) * ratio
+        };
+      }
+    }
+
+    return values(frames[frames.length - 1]);
+  };
+
+  const result: PreviewAnimationValues = evaluateKeyframes(
+    clip.keyframes,
+    clip.volume,
+    localTime
+  );
+
+  // A child's own animated volume replaces its base clip volume. Restore
+  // the static volume contributed by its enclosing nested containers.
+  if (clip.keyframes?.length) {
+    result.volume *= clip.inheritedVolumeScale ?? 1;
   }
 
-  const values = (frame: Keyframe): AnimationValues => ({
-    x: frame.x,
-    y: frame.y,
-    scale: frame.scale,
-    opacity: frame.opacity,
-    volume: frame.volume
-  });
+  // Parent animation clocks are relative to each parent, not the child.
+  for (const layer of clip.inheritedAnimations ?? []) {
+    const inherited = evaluateKeyframes(
+      layer.keyframes,
+      1,
+      localTime + layer.offset
+    );
 
-  const time = Math.max(0, localTime);
-  if (time <= frames[0].time) return values(frames[0]);
+    result.x += inherited.x;
+    result.y += inherited.y;
+    result.scale *= inherited.scale;
+    result.opacity *= inherited.opacity;
+    result.volume *= inherited.volume;
+  }
 
-  for (let i = 0; i < frames.length - 1; i++) {
-    const a = frames[i];
-    const b = frames[i + 1];
+  const fadeIn = Math.max(0, Math.min(clip.duration, clip.fadeIn ?? 0));
+  const fadeOut = Math.max(0, Math.min(clip.duration, clip.fadeOut ?? 0));
 
-    if (time <= b.time) {
-      const linearRatio = Math.max(
-        0,
-        Math.min(1, (time - a.time) / Math.max(0.0001, b.time - a.time))
-      );
-      const ratio = applyKeyframeEasing(linearRatio, a.easing);
-      return {
-        x: a.x + (b.x - a.x) * ratio,
-        y: a.y + (b.y - a.y) * ratio,
-        scale: a.scale + (b.scale - a.scale) * ratio,
-        opacity: a.opacity + (b.opacity - a.opacity) * ratio,
-        volume: a.volume + (b.volume - a.volume) * ratio
-      };
+  if (fadeIn > 0) {
+    result.opacity *= Math.max(0, Math.min(1, localTime / fadeIn));
+  }
+  if (fadeOut > 0) {
+    result.opacity *= Math.max(
+      0,
+      Math.min(1, (clip.duration - localTime) / fadeOut)
+    );
+  }
+
+  const clamp01 = (value: number) => Math.max(0, Math.min(1, value));
+  const crossDissolveIn = Math.max(
+    0,
+    Math.min(clip.duration, clip.crossDissolveIn ?? 0)
+  );
+  const transitionInType = clip.transitionInType ?? "cross-dissolve";
+  const wipeInsets = { top: 0, right: 0, bottom: 0, left: 0 };
+  let hasWipe = false;
+
+  const addWipe = (direction: WipeDirection | undefined, progressValue: number) => {
+    const hidden = 100 * (1 - clamp01(progressValue));
+    hasWipe = true;
+    switch (direction ?? "left") {
+      case "left":
+        wipeInsets.right = Math.max(wipeInsets.right, hidden);
+        break;
+      case "right":
+        wipeInsets.left = Math.max(wipeInsets.left, hidden);
+        break;
+      case "up":
+        wipeInsets.bottom = Math.max(wipeInsets.bottom, hidden);
+        break;
+      case "down":
+        wipeInsets.top = Math.max(wipeInsets.top, hidden);
+        break;
+    }
+  };
+
+  if (crossDissolveIn > 0) {
+    const progress = clamp01(localTime / crossDissolveIn);
+    if (transitionInType === "fade-through-black") {
+      result.opacity *= clamp01(progress * 2 - 1);
+    } else if (transitionInType === "wipe") {
+      addWipe(clip.transitionDirection, progress);
+    } else {
+      result.opacity *= progress;
     }
   }
 
-  return values(frames[frames.length - 1]);
+  const transitionOutDuration = Math.max(
+    0,
+    Math.min(clip.duration, clip.transitionOutDuration ?? 0)
+  );
+  if (
+    transitionOutDuration > 0 &&
+    clip.transitionOutType === "fade-through-black"
+  ) {
+    result.opacity *= clamp01(
+      2 * (clip.duration - localTime) / transitionOutDuration - 1
+    );
+  }
+
+  for (const layer of clip.inheritedCrossDissolves ?? []) {
+    if (layer.duration <= 0) continue;
+    result.opacity *= clamp01(
+      (localTime + layer.offset) / layer.duration
+    );
+  }
+
+  for (const layer of clip.inheritedClipTransitions ?? []) {
+    if (layer.duration <= 0) continue;
+    const progress = clamp01(
+      (localTime + layer.offset) / layer.duration
+    );
+
+    if (layer.type === "fade-through-black") {
+      result.opacity *= layer.edge === "out"
+        ? clamp01(1 - progress * 2)
+        : clamp01(progress * 2 - 1);
+    } else if (layer.type === "cross-dissolve" && layer.edge === "in") {
+      result.opacity *= progress;
+    } else if (layer.type === "wipe" && layer.edge === "in") {
+      addWipe(layer.direction, progress);
+    }
+  }
+
+  if (hasWipe) {
+    result.clipPath =
+      `inset(${wipeInsets.top}% ${wipeInsets.right}% ` +
+      `${wipeInsets.bottom}% ${wipeInsets.left}%)`;
+  }
+
+  return result;
 }
 
 function MediaIcon({ kind }: { kind: MediaKind }) {
@@ -561,6 +1059,28 @@ function resolveTimelinePlaybackTime(
     : 0;
 
   return Math.max(0, Math.min(safeDuration, candidate));
+}
+
+function findActivePreviewVisualClips(
+  clips: Clip[],
+  assetsById: Map<string, Asset>,
+  playhead: number
+): Clip[] {
+  return clips
+    .filter(clip =>
+      playhead >= clip.start &&
+      playhead < clip.start + clip.duration
+    )
+    .filter(clip => {
+      if (clip.role === "audio") return false;
+      if (clip.title) return true;
+      const asset = assetsById.get(clip.assetId);
+      return !!asset && (asset.kind === "video" || asset.kind === "image");
+    })
+    .sort((a, b) =>
+      a.track - b.track ||
+      a.start - b.start
+    );
 }
 
 function findActivePreviewClips(
@@ -647,6 +1167,8 @@ export default function VideoStudio() {
     [selectedMediaIdsState, existingAssetIds]
   );
   const [clips, setClips] = useState<Clip[]>([]);
+  const [nestedSequences, setNestedSequences] = useState<NestedSequence[]>([]);
+  const [editingNestedSequenceId, setEditingNestedSequenceId] = useState<string | null>(null);
   const [tracks, setTracks] = useState<TimelineTrack[]>([
     { id: 0, name: "Visual 1", kind: "visual" },
     { id: 1, name: "Audio 1", kind: "audio" }
@@ -654,6 +1176,7 @@ export default function VideoStudio() {
   const [activeTrackId, setActiveTrackId] = useState(0);
   const [selectedAssetId, setSelectedAssetId] = useState("");
   const [selectedClipId, setSelectedClipId] = useState("");
+  const [selectedClipIds, setSelectedClipIds] = useState<string[]>([]);
   const [hasCopiedClip, setHasCopiedClip] = useState(false);
   const [playhead, setPlayhead] = useState(0);
   const [markers, setMarkers] = useState<TimelineMarker[]>([]);
@@ -666,13 +1189,58 @@ export default function VideoStudio() {
   const [rippleEnabled, setRippleEnabled] = useState(false);
   const [rippleScope, setRippleScope] = useState<RippleScope>("track");
   const [previewVolume, setPreviewVolume] = useState(1);
+  const [workspacePreferences] = useState(readVideoWorkspacePreferences);
+  const [previewZoom, setPreviewZoom] = useState(workspacePreferences.previewZoom);
+  const [previewMaximized, setPreviewMaximized] = useState(false);
 
-  const [timelineHeight, setTimelineHeight] = useState(280);
+  useEffect(() => {
+    if (!previewMaximized) return;
+
+    const handlePreviewEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setPreviewMaximized(false);
+    };
+
+    window.addEventListener("keydown", handlePreviewEscape);
+    return () => window.removeEventListener("keydown", handlePreviewEscape);
+  }, [previewMaximized]);
+
+  const [timelineHeight, setTimelineHeight] = useState(workspacePreferences.timelineHeight);
+  const editAreaRef = useRef<HTMLElement | null>(null);
   const timelineResizeRef = useRef<{
     pointerId: number;
     startY: number;
     startHeight: number;
   } | null>(null);
+
+  useEffect(() => {
+    const editArea = editAreaRef.current;
+    if (!editArea) return;
+
+    const clampTimelineHeight = () => {
+      const availableHeight = editArea.clientHeight;
+      if (availableHeight <= 0) return;
+
+      setTimelineHeight(current =>
+        clampVideoTimelineHeight(current, availableHeight)
+      );
+    };
+
+    clampTimelineHeight();
+
+    if (typeof ResizeObserver === "undefined") return;
+
+    const observer = new ResizeObserver(clampTimelineHeight);
+    observer.observe(editArea);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const timeout = window.setTimeout(() => {
+      saveVideoWorkspacePreferences({ previewZoom, timelineHeight });
+    }, 180);
+
+    return () => window.clearTimeout(timeout);
+  }, [previewZoom, timelineHeight]);
 
   const beginTimelineResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
@@ -726,6 +1294,20 @@ export default function VideoStudio() {
   const [exportMessage, setExportMessage] = useState("");
   const [preset, setPreset] = useState<Preset>("youtube");
   const [settings, setSettings] = useState<ExportSettings>(PRESETS.youtube);
+  const [savedExportPresets, setSavedExportPresets] = useState<CustomExportPreset[]>(() => {
+    try {
+      const stored = JSON.parse(
+        window.localStorage.getItem(CUSTOM_EXPORT_PRESETS_KEY) || "[]"
+      );
+      return Array.isArray(stored) ? stored.filter(isCustomExportPreset) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [selectedSavedPresetId, setSelectedSavedPresetId] = useState("");
+  const [renderQueue, setRenderQueue] = useState<RenderQueueItem[]>([]);
+  const renderQueueRef = useRef<RenderQueueItem[]>([]);
+  const renderQueueRunningRef = useRef(false);
 
   const [projectId, setProjectId] = useState<string>(() => crypto.randomUUID());
   const [projectName, setProjectName] = useState("Untitled project");
@@ -735,11 +1317,19 @@ export default function VideoStudio() {
   const [showProjectHistory, setShowProjectHistory] = useState(false);
   const [projectAssetRefs, setProjectAssetRefs] = useState<ProjectAssetReference[]>([]);
   const [relinkTargetId, setRelinkTargetId] = useState("");
+  const [proxyGeneratingIds, setProxyGeneratingIds] = useState<string[]>([]);
   const [projectReady, setProjectReady] = useState(false);
   const [projectSaveState, setProjectSaveState] = useState("Loading local projects…");
 
   const fileInput = useRef<HTMLInputElement>(null);
   const relinkFileInput = useRef<HTMLInputElement>(null);
+  const makeProjectDocumentRef = useRef(makeProjectDocument);
+  const applyProjectDocumentRef = useRef(applyProjectDocument);
+
+  useEffect(() => {
+    makeProjectDocumentRef.current = makeProjectDocument;
+    applyProjectDocumentRef.current = applyProjectDocument;
+  });
   const playheadRef = useRef(0);
   const clipRenderFrameRef = useRef<number | null>(null);
 
@@ -758,10 +1348,23 @@ export default function VideoStudio() {
     past: [],
     future: []
   });
+  const nestedEditorSnapshotRef = useRef<{
+    clips: Clip[];
+    tracks: TimelineTrack[];
+    activeTrackId: number;
+    selectedClipId: string;
+    selectedClipIds: string[];
+    selectedAssetId: string;
+    playhead: number;
+    markers: TimelineMarker[];
+    selectedMarkerId: string;
+    history: { past: Clip[][]; future: Clip[][] };
+  } | null>(null);
   const gestureRef = useRef<{
     pointerId: number;
     clipId: string;
-    mode: "move" | "trim-start" | "trim-end" | "volume" | "roll" | "slip" | "slide";
+    selectedClipIds?: string[];
+    mode: "move" | "trim-start" | "trim-end" | "volume" | "roll" | "slip" | "slide" | "transition";
     rollRightClipId?: string;
     slideLeftClipId?: string;
     slideRightClipId?: string;
@@ -776,17 +1379,42 @@ export default function VideoStudio() {
   } | null>(null);
   const suppressClipClickRef = useRef(false);
   const playheadScrubRef = useRef(false);
+  const videoPreviewElementsRef = useRef(
+    new Map<string, HTMLVideoElement>()
+  );
+  const videoPreviewRefCallbacks = useRef(
+    new Map<string, (element: HTMLVideoElement | null) => void>()
+  );
   const videoPreviewRef = useRef<HTMLVideoElement | null>(null);
+  const previewStageRef = useRef<HTMLDivElement | null>(null);
   const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
-  const clipClipboardRef = useRef<Clip | null>(null);
+
+  function getVideoPreviewRef(clipId: string) {
+    let callback = videoPreviewRefCallbacks.current.get(clipId);
+    if (!callback) {
+      callback = element => {
+        if (element) {
+          videoPreviewElementsRef.current.set(clipId, element);
+        } else {
+          videoPreviewElementsRef.current.delete(clipId);
+        }
+      };
+      videoPreviewRefCallbacks.current.set(clipId, callback);
+    }
+    return callback;
+  }
+  const clipClipboardRef = useRef<Clip[] | null>(null);
   const clipClipboardPasteCursorRef = useRef<number | null>(null);
   const timelineKeyboardActionsRef = useRef<{
     undo: () => void;
     redo: () => void;
     split: () => void;
+    group: () => boolean;
+    ungroup: () => boolean;
     copy: () => boolean;
+    cut: () => boolean;
     paste: () => boolean;
-    delete: () => void;
+    delete: () => boolean;
     togglePlayback: () => void;
     toggleSnap: () => void;
     toggleRipple: () => void;
@@ -796,9 +1424,12 @@ export default function VideoStudio() {
     undo: () => {},
     redo: () => {},
     split: () => {},
+    group: () => false,
+    ungroup: () => false,
     copy: () => false,
+    cut: () => false,
     paste: () => false,
-    delete: () => {},
+    delete: () => false,
     togglePlayback: () => {},
     toggleSnap: () => {},
     toggleRipple: () => {},
@@ -810,9 +1441,33 @@ export default function VideoStudio() {
   const selectedClipLocked = selectedClip
     ? trackIsLocked(selectedClip.track, tracks)
     : false;
+  const selectedTimelineClipIds = new Set(
+    [...selectedClipIds, selectedClipId].filter(Boolean)
+  );
+  const selectedTimelineClips = clips.filter(clip =>
+    selectedTimelineClipIds.has(clip.id)
+  );
+  const selectedTimelineClipsLocked = selectedTimelineClips.some(clip =>
+    trackIsLocked(clip.track, tracks)
+  );
+  const selectedTimelineHasGroup = selectedTimelineClips.some(clip =>
+    !!clip.groupId
+  );
   const selectedAsset = assets.find(asset => asset.id === selectedAssetId);
   const selectedClipAsset = selectedClip
-    ? assets.find(asset => asset.id === selectedClip.assetId)
+    ? assets.find(asset => asset.id === selectedClip.assetId) ??
+      (selectedClip.title ? {
+        id: selectedClip.id,
+        name: selectedClip.title.text.trim().split("\n")[0] || "Title clip",
+        mime: "text/plain",
+        kind: "image" as const,
+        size: 0,
+        duration: selectedClip.duration,
+        width: 0,
+        height: 0,
+        hasAudio: false,
+        url: ""
+      } : undefined)
     : undefined;
 
   const filteredAssets = useMemo(() => {
@@ -884,13 +1539,15 @@ export default function VideoStudio() {
   const timelineActionRefs = useRef({
     beginClipGesture,
     beginRollGesture,
-    toggleTrackLock
+    toggleTrackLock,
+    setClipCrossDissolve
   });
 
   timelineActionRefs.current = {
     beginClipGesture,
     beginRollGesture,
-    toggleTrackLock
+    toggleTrackLock,
+    setClipCrossDissolve
   };
 
   const timelineRows = useMemo(
@@ -931,31 +1588,70 @@ export default function VideoStudio() {
 
                     <div className={`vs-track-lane ${track.locked ? "locked" : ""}`}>
                       {(clipsByTrack.get(track.id) ?? []).map(clip => {
-                        const asset = assetsById.get(clip.assetId);
-                        if (!asset) return null;
+                        const nestedSequence = clip.nestedSequenceId
+                          ? nestedSequences.find(sequence => sequence.id === clip.nestedSequenceId)
+                          : undefined;
+                        const asset = clip.assetId
+                          ? assetsById.get(clip.assetId)
+                          : undefined;
+                        if (!asset && !nestedSequence && !clip.title) return null;
+
+                        const clipKind: MediaKind =
+                          asset?.kind ?? (clip.title ? "image" : clip.role === "audio" ? "audio" : "video");
+                        const isAudioClip = clipKind === "audio" || clip.role === "audio";
+                        const clipName = nestedSequence
+                          ? `Sequence: ${nestedSequence.name}`
+                          : clip.title
+                            ? clip.title.text.trim().replace(/\s+/g, " ").slice(0, 34) || "Title"
+                            : asset!.name;
+
                         return (
                           <button
                             key={clip.id}
-                            className={`vs-clip ${asset.kind} ${(asset.kind === "audio" || clip.role === "audio") ? "audio" : ""} ${selectedClipId === clip.id ? "selected" : ""}`}
+                            className={`vs-clip ${clipKind} ${clip.title ? "title" : ""} ${isAudioClip ? "audio" : ""} ${clip.nestedSequenceId ? "vs-nested-clip" : ""} ${selectedClipIds.includes(clip.id) ? "selected" : ""}`}
                             style={{
                               left: clip.start * 48,
                               width: Math.max(30, clip.duration * 48)
                             }}
                             onPointerDown={(event) => timelineActionRefs.current.beginClipGesture(event, clip)}
-                            onClick={() => {
+                            onClick={(event) => {
                               if (suppressClipClickRef.current) {
                                 suppressClipClickRef.current = false;
                                 return;
                               }
+                              if (event.ctrlKey || event.metaKey) {
+                                const selection = toggleTimelineClipSelection(
+                                  selectedClipIds,
+                                  clip.id,
+                                  clipsRef.current
+                                );
+                                const primary = selection.primaryId;
+                                const focused = clipsRef.current.find(item => item.id === primary);
+                                setSelectedClipIds(selection.selectedClipIds);
+                                setSelectedClipId(primary);
+                                if (focused) {
+                                  setSelectedAssetId(focused.assetId);
+                                  setActiveTrackId(focused.track);
+                                  setPlayhead(focused.start);
+                                } else {
+                                  setSelectedAssetId("");
+                                }
+                                return;
+                              }
+                              if (!selectedClipIds.includes(clip.id)) {
+                                setSelectedClipIds(
+                                  getClipGroupIds(clipsRef.current, clip.id)
+                                );
+                              }
                               setSelectedClipId(clip.id);
-                              setSelectedAssetId(asset.id);
+                              setSelectedAssetId(asset?.id ?? "");
                               setActiveTrackId(track.id);
                               setPlayhead(clip.start);
                             }}
-                            title={(asset.kind === "audio" || clip.role === "audio") ? `${asset.name} · ${Math.round(clip.volume * 100)}% volume · Drag the horizontal line up/down` : `${asset.name} · ${timeLabel(clip.duration)}`}
+                            title={nestedSequence ? `${clipName} · Open to edit its internal timeline` : isAudioClip ? `${clipName} · ${Math.round(clip.volume * 100)}% volume` : `${clipName} · ${timeLabel(clip.duration)}` }
                           >
                             <span className="vs-clip-trim-edge left" data-trim-edge="start" aria-hidden="true" />
-                            {(asset.kind === "audio" || clip.role === "audio") && (
+                            {isAudioClip && !nestedSequence && (
                               <span
                                 className="vs-audio-volume-line"
                                 data-volume-line="true"
@@ -966,8 +1662,69 @@ export default function VideoStudio() {
                                 aria-label={`Audio volume ${Math.round(clip.volume * 100)} percent. Drag vertically to change volume.`}
                               />
                             )}
-                            <MediaIcon kind={asset.kind}/>
-                            <span>{asset.name}</span>
+                            {clip.crossDissolveIn && clip.crossDissolveIn > 0 && (
+                              <>
+                                <span
+                                  className={`vs-clip-transition ${clip.transitionInType ?? "cross-dissolve"}`}
+                                  style={{ width: clip.crossDissolveIn * 48 }}
+                                  aria-hidden="true"
+                                />
+                                <span
+                                  className="vs-clip-transition-handle"
+                                  data-transition-handle="true"
+                                  style={{ left: clip.crossDissolveIn * 48 }}
+                                  role="slider"
+                                  tabIndex={track.locked ? -1 : 0}
+                                  aria-label={`Cross-dissolve duration for ${clipName}`}
+                                  aria-valuemin={0}
+                                  aria-valuemax={Math.max(
+                                    clip.crossDissolveIn,
+                                    getCrossDissolveInMaxDuration(
+                                      clipsRef.current,
+                                      clip.id,
+                                      0.1,
+                                      (!!clip.title || assetsById.get(clip.assetId)?.kind === "image")
+                                    )
+                                  )}
+                                  aria-valuenow={clip.crossDissolveIn}
+                                  aria-valuetext={`${clip.crossDissolveIn.toFixed(2)} seconds`}
+                                  aria-disabled={track.locked}
+                                  title={`Drag to resize ${clip.transitionInType ?? "cross-dissolve"} · ${clip.crossDissolveIn.toFixed(2)} seconds`}
+                                  onKeyDown={event => {
+                                    if (
+                                      track.locked ||
+                                      (event.key !== "ArrowLeft" &&
+                                        event.key !== "ArrowRight")
+                                    ) return;
+
+                                    event.preventDefault();
+                                    event.stopPropagation();
+
+                                    const currentDuration = clip.crossDissolveIn ?? 0;
+                                    const frameStep = event.shiftKey
+                                      ? 0.1
+                                      : 1 / Math.max(1, Number(settings.fps) || 30);
+                                    const maximum = Math.max(
+                                      currentDuration,
+                                      getCrossDissolveInMaxDuration(
+                                        clipsRef.current,
+                                        clip.id,
+                                        0.1,
+                                        (!!clip.title || assetsById.get(clip.assetId)?.kind === "image")
+                                      )
+                                    );
+                                    const nextDuration =
+                                      event.key === "ArrowRight"
+                                        ? Math.min(maximum, currentDuration + frameStep)
+                                        : Math.max(0, currentDuration - frameStep);
+
+                                    timelineActionRefs.current.setClipCrossDissolve(clip.id, nextDuration);
+                                  }}
+                                />
+                              </>
+                            )}
+                            {clip.title ? <Type size={16}/> : <MediaIcon kind={clipKind}/>}
+                            <span>{clipName}</span>
                             {(clip.keyframes || []).map(frame => (
                               <span
                                 key={frame.id}
@@ -1001,10 +1758,13 @@ export default function VideoStudio() {
                     </div>
                   </div>
                 )),
-    [tracks, clipsByTrack, assetsById, selectedClipId, activeTrackId]
+    [tracks, clipsByTrack, assetsById, nestedSequences, selectedClipIds, activeTrackId, settings.fps]
   );
 
-  const missingProjectAssets = useMemo(() => [...new Set(clips.map(clip => clip.assetId))]
+  const missingProjectAssets = useMemo(() => [...new Set([
+    ...clips,
+    ...nestedSequences.flatMap(sequence => sequence.clips)
+  ].map(clip => clip.assetId).filter(Boolean))]
     .map(id => {
       const asset = assetsById.get(id);
       const reference = projectAssetRefs.find(item => item.id === id);
@@ -1016,7 +1776,7 @@ export default function VideoStudio() {
         available: Boolean(asset && asset.available !== false)
       };
     })
-    .filter(item => !item.available), [clips, assetsById, projectAssetRefs]);
+    .filter(item => !item.available), [clips, nestedSequences, assetsById, projectAssetRefs]);
 
   const sourceVideoForTemplate =
     selectedAsset?.kind === "video" ? selectedAsset :
@@ -1043,21 +1803,66 @@ export default function VideoStudio() {
     [totalDuration, tickStep]
   );
 
-  const { visual: activeVisual, audio: activeAudio } = useMemo(
-    () => findActivePreviewClips(clips, assetsById, playhead),
-    [assetsById, clips, playhead]
+  const previewTimelineClips = useMemo(
+    () => flattenNestedTimelineClips(clips, tracks, nestedSequences),
+    [clips, tracks, nestedSequences]
   );
 
-  const activeVisualAsset = activeVisual
-    ? assetsById.get(activeVisual.assetId)
-    : undefined;
+  const activeVisualClips = useMemo(
+    () => findActivePreviewVisualClips(
+      previewTimelineClips,
+      assetsById,
+      playhead
+    ),
+    [assetsById, previewTimelineClips, playhead]
+  );
+
+  // Higher track numbers render above lower track numbers.
+  const activeVisual = activeVisualClips.at(-1);
+
+  // Use the topmost active video as the master playback clock.
+  const activeVideoForClock = useMemo(
+    () => [...activeVisualClips].reverse().find(
+      clip => assetsById.get(clip.assetId)?.kind === "video"
+    ),
+    [activeVisualClips, assetsById]
+  );
+
+  const activeAudio = useMemo(
+    () => findActivePreviewClips(
+      previewTimelineClips,
+      assetsById,
+      playhead
+    ).audio,
+    [assetsById, previewTimelineClips, playhead]
+  );
 
   const activeAudioAsset = activeAudio
     ? assetsById.get(activeAudio.assetId)
     : undefined;
 
-  const previewClip = activeVisual ||
-    (selectedClip && selectedClipAsset?.kind !== "audio" ? selectedClip : undefined);
+  const activeNestedPreviewClip = clips
+    .filter(clip =>
+      !!clip.nestedSequenceId &&
+      playhead >= clip.start &&
+      playhead < clip.start + clip.duration
+    )
+    .sort((a, b) => a.start - b.start)
+    .at(-1);
+
+  const activeNestedPreviewSequence = activeNestedPreviewClip
+    ? nestedSequences.find(sequence =>
+        sequence.id === activeNestedPreviewClip.nestedSequenceId
+      )
+    : undefined;
+
+  const previewClip = activeVisual || (
+    selectedClip &&
+    !selectedClip.nestedSequenceId &&
+    selectedClipAsset?.kind !== "audio"
+      ? selectedClip
+      : undefined
+  );
   const previewAsset = previewClip
     ? assetsById.get(previewClip.assetId)
     : activeAudioAsset || selectedAsset || selectedClipAsset;
@@ -1065,6 +1870,9 @@ export default function VideoStudio() {
   const previewAnimation = previewClip
     ? evaluateClipAnimation(previewClip, playhead - previewClip.start)
     : DEFAULT_ANIMATION;
+  const previewColorFilterClips = activeVisualClips.length > 0
+    ? activeVisualClips
+    : previewClip ? [previewClip] : [];
 
   const selectedClipLocalTime = selectedClip
     ? Math.max(0, Math.min(selectedClip.duration, playhead - selectedClip.start))
@@ -1075,6 +1883,18 @@ export default function VideoStudio() {
     : DEFAULT_ANIMATION;
 
   const selectedKeyframe = selectedClip?.keyframes?.find(
+    frame => Math.abs(frame.time - selectedClipLocalTime) < 0.04
+  );
+
+  const selectedEffectValues = selectedClip
+    ? evaluateEffectKeyframes(
+        { ...DEFAULT_CLIP_EFFECTS, ...selectedClip.effects },
+        selectedClip.effectKeyframes,
+        selectedClipLocalTime
+      )
+    : DEFAULT_CLIP_EFFECTS;
+
+  const selectedEffectKeyframe = selectedClip?.effectKeyframes?.find(
     frame => Math.abs(frame.time - selectedClipLocalTime) < 0.04
   );
 
@@ -1102,7 +1922,7 @@ export default function VideoStudio() {
           const recovery = await response.json();
 
           if (recovery.schemaVersion === 1) {
-            applyProjectDocument(recovery as ProjectDocument);
+            applyProjectDocumentRef.current(recovery as ProjectDocument);
             if (alive) {
               setProjectSaveState("Recovered last autosave");
               setStatus("Recovered your last locally autosaved project.");
@@ -1136,7 +1956,7 @@ export default function VideoStudio() {
   useEffect(() => {
     if (!projectReady || playing) return;
 
-    const document = makeProjectDocument(projectId, projectName);
+    const document = makeProjectDocumentRef.current(projectId, projectName);
 
     const timer = window.setTimeout(async () => {
       try {
@@ -1161,6 +1981,8 @@ export default function VideoStudio() {
     projectCreatedAt,
     projectAssetRefs,
     clips,
+    nestedSequences,
+    editingNestedSequenceId,
     tracks,
     markers,
     activeTrackId,
@@ -1176,7 +1998,10 @@ export default function VideoStudio() {
     undo: undoClips,
     redo: redoClips,
     split: splitSelectedClip,
+    group: groupSelectedClips,
+    ungroup: ungroupSelectedClips,
     copy: copySelectedClip,
+    cut: cutSelectedClip,
     paste: pasteCopiedClip,
     delete: deleteSelectedClip,
     togglePlayback: () => setPlaying(current => !current),
@@ -1209,7 +2034,7 @@ export default function VideoStudio() {
 
         // Do not hijack copy when the user has selected ordinary page text.
         if (
-          (key === "c" || key === "v") &&
+          (key === "c" || key === "x" || key === "v") &&
           !event.shiftKey &&
           window.getSelection()?.toString()
         ) return;
@@ -1225,6 +2050,8 @@ export default function VideoStudio() {
           actions.redo();
         } else if (key === "c" && !event.shiftKey) {
           if (actions.copy()) event.preventDefault();
+        } else if (key === "x" && !event.shiftKey) {
+          if (actions.cut()) event.preventDefault();
         } else if (key === "v" && !event.shiftKey) {
           if (actions.paste()) event.preventDefault();
         }
@@ -1281,6 +2108,36 @@ export default function VideoStudio() {
 
     window.addEventListener("keydown", handleTimelineKeys);
     return () => window.removeEventListener("keydown", handleTimelineKeys);
+  }, []);
+
+  useEffect(() => {
+    const handleStudioCommand = (event: Event) => {
+      const request = (event as CustomEvent<StudioCommandRequest>).detail;
+      if (!request) return;
+
+      const actions = timelineKeyboardActionsRef.current;
+      switch (request.id) {
+        case "video.undo": actions.undo(); break;
+        case "video.redo":
+        case "video.redo-y": actions.redo(); break;
+        case "video.copy": actions.copy(); break;
+        case "video.cut": actions.cut(); break;
+        case "video.paste": actions.paste(); break;
+        case "video.playback": actions.togglePlayback(); break;
+        case "video.split": actions.split(); break;
+        case "video.group": actions.group(); break;
+        case "video.ungroup": actions.ungroup(); break;
+        case "video.snap": actions.toggleSnap(); break;
+        case "video.ripple": actions.toggleRipple(); break;
+        case "video.delete": actions.delete(); break;
+        case "video.ripple-delete": actions.rippleDelete(); break;
+        case "video.previous-frame": actions.stepFrames(-1, 1); break;
+        case "video.next-frame": actions.stepFrames(1, 1); break;
+      }
+    };
+
+    window.addEventListener(STUDIO_COMMAND_EVENT, handleStudioCommand);
+    return () => window.removeEventListener(STUDIO_COMMAND_EVENT, handleStudioCommand);
   }, []);
 
   useEffect(() => {
@@ -1348,17 +2205,21 @@ export default function VideoStudio() {
     const fallbackStartedAt = performance.now();
 
     const tick = (now: number) => {
-      const video = videoPreviewRef.current;
+      const clockVideo = activeVideoForClock
+        ? videoPreviewElementsRef.current.get(activeVideoForClock.id)
+        : undefined;
 
       const videoTime =
-        activeVisual &&
-        activeVisualAsset?.kind === "video" &&
-        video &&
-        !video.paused &&
-        !video.ended &&
-        video.readyState >= 2
-          ? activeVisual.start +
-            Math.max(0, video.currentTime - activeVisual.sourceStart)
+        activeVideoForClock &&
+        clockVideo &&
+        !clockVideo.paused &&
+        !clockVideo.ended &&
+        clockVideo.readyState >= 2
+          ? activeVideoForClock.start +
+            Math.max(
+              0,
+              clockVideo.currentTime - activeVideoForClock.sourceStart
+            )
           : null;
 
       const audio = audioPreviewRef.current;
@@ -1411,51 +2272,48 @@ export default function VideoStudio() {
   }, [
     playing,
     totalDuration,
-    activeVisual?.id,
-    activeVisual?.start,
-    activeVisual?.sourceStart,
-    activeVisualAsset?.id,
-    activeVisualAsset?.kind,
+    activeVideoForClock?.id,
+    activeVideoForClock?.start,
+    activeVideoForClock?.sourceStart,
     activeAudio?.id,
     activeAudio?.start,
-    activeAudio?.sourceStart
+    activeAudio?.sourceStart,
+    activeVideoForClock,
+    activeAudio
   ]);
 
   useEffect(() => {
-    const video = videoPreviewRef.current;
-    if (!video) return;
+    const activeVideos = activeVisualClips.filter(
+      clip => assetsById.get(clip.assetId)?.kind === "video"
+    );
+    const activeIds = new Set(activeVideos.map(clip => clip.id));
 
-    if (!activeVisual || activeVisualAsset?.kind !== "video") {
-      video.pause();
-      return;
+    for (const [id, video] of videoPreviewElementsRef.current) {
+      if (!activeIds.has(id)) video.pause();
     }
 
-    const target = activeVisual.sourceStart +
-      Math.max(0, playhead - activeVisual.start);
+    for (const clip of activeVideos) {
+      const video = videoPreviewElementsRef.current.get(clip.id);
+      if (!video) continue;
 
-    const seekTolerance = playing ? 0.12 : 0.001;
-    if (Math.abs(video.currentTime - target) > seekTolerance) {
-      video.currentTime = target;
+      const target = clip.sourceStart +
+        Math.max(0, playhead - clip.start);
+
+      const seekTolerance = playing ? 0.12 : 0.001;
+      if (Math.abs(video.currentTime - target) > seekTolerance) {
+        video.currentTime = target;
+      }
+
+      if (playing && video.paused) {
+        void video.play().catch(() => {
+          setPlaying(false);
+          setStatus("Video playback failed. Check the media codec.");
+        });
+      } else if (!playing && !video.paused) {
+        video.pause();
+      }
     }
-
-    if (playing && video.paused) {
-      void video.play().catch(() => {
-        setPlaying(false);
-        setStatus("Video playback failed. Check the media codec.");
-      });
-    } else if (!playing && !video.paused) {
-      video.pause();
-    }
-  }, [
-    activeVisual?.id,
-    activeVisual?.start,
-    activeVisual?.sourceStart,
-    activeVisualAsset?.id,
-    activeVisualAsset?.kind,
-    playhead,
-    playing
-  ]);
-
+  }, [activeVisualClips, assetsById, playhead, playing]);
   useEffect(() => {
     const audio = audioPreviewRef.current;
     if (!audio) return;
@@ -1475,7 +2333,8 @@ export default function VideoStudio() {
     activeAudio?.volume,
     playhead,
     previewVolume,
-    previewAsset?.id
+    previewAsset?.id,
+    activeAudio
   ]);
 
   useEffect(() => {
@@ -1509,7 +2368,8 @@ export default function VideoStudio() {
     activeAudio?.sourceStart,
     activeAudioAsset?.id,
     playhead,
-    playing
+    playing,
+    activeAudio
   ]);
 
   async function importFiles(fileList: FileList | File[]) {
@@ -1567,28 +2427,19 @@ export default function VideoStudio() {
   }
 
   function toggleMediaSelection(id: string) {
-    setSelectedMediaIds(current => {
-      const validCurrent = current.filter(item => existingAssetIds.has(item));
-      return validCurrent.includes(id)
-        ? validCurrent.filter(item => item !== id)
-        : [...validCurrent, id];
-    });
+    setSelectedMediaIds(current =>
+      toggleSelection(current, id, existingAssetIds)
+    );
   }
 
   function toggleVisibleMediaSelection() {
     const visibleIds = filteredAssets.map(asset => asset.id);
     if (!visibleIds.length) return;
 
-    const visibleSet = new Set(visibleIds);
-    setSelectedMediaIds(current => {
-      const validCurrent = current.filter(id => existingAssetIds.has(id));
-      const allSelected = visibleIds.every(id => validCurrent.includes(id));
-      return allSelected
-        ? validCurrent.filter(id => !visibleSet.has(id))
-        : Array.from(new Set([...validCurrent, ...visibleIds]));
-    });
+    setSelectedMediaIds(current =>
+      toggleSelectionGroup(current, visibleIds, existingAssetIds)
+    );
   }
-
   async function removeSelectedMedia() {
     const targets = assets.filter(asset => selectedMediaIds.includes(asset.id));
     if (!targets.length || busy) return;
@@ -1767,6 +2618,116 @@ export default function VideoStudio() {
     }
   }
 
+  async function generateProxy(asset: Asset) {
+    if (
+      asset.kind !== "video" ||
+      proxyGeneratingIds.includes(asset.id)
+    ) return;
+
+    setProxyGeneratingIds(current => [...current, asset.id]);
+    setAssets(current => current.map(item =>
+      item.id === asset.id
+        ? { ...item, proxyStatus: "generating", proxyProgress: 0 }
+        : item
+    ));
+    setStatus(`Generating a preview proxy for ${asset.name}…`);
+
+    try {
+      const startResponse = await fetch(
+        `${API}/api/media/${encodeURIComponent(asset.id)}/proxy`,
+        { method: "POST" }
+      );
+      const startData = await startResponse.json();
+
+      if (!startResponse.ok) {
+        throw new Error(startData.error || "Could not start proxy generation.");
+      }
+
+      let completedData = startData;
+
+      if (startData.status !== "completed") {
+        if (!startData.id) {
+          throw new Error("The proxy job did not return an ID.");
+        }
+
+        const deadline = Date.now() + 10 * 60 * 1000;
+        let completed = false;
+
+        while (Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 500));
+
+          const response = await fetch(
+            `${API}/api/proxy-jobs/${encodeURIComponent(startData.id)}`,
+            { cache: "no-store" }
+          );
+          const job = await response.json();
+
+          if (!response.ok) {
+            throw new Error(job.error || "Could not read proxy job status.");
+          }
+
+          setAssets(current => current.map(item =>
+            item.id === asset.id
+              ? {
+                  ...item,
+                  proxyStatus: job.status === "running"
+                    ? "generating"
+                    : item.proxyStatus,
+                  proxyProgress: Number(job.progress) || 0
+                }
+              : item
+          ));
+
+          if (job.status === "failed") {
+            throw new Error(job.error || "FFmpeg proxy generation failed.");
+          }
+
+          if (job.status === "completed") {
+            completedData = job;
+            completed = true;
+            break;
+          }
+        }
+
+        if (!completed) throw new Error("Proxy generation timed out.");
+      }
+
+      setAssets(current => current.map(item =>
+        item.id === asset.id
+          ? {
+              ...item,
+              proxyStatus: "ready",
+              proxyProgress: 100,
+              proxyUrl: completedData.proxyUrl || `/api/proxies/${asset.id}`
+            }
+          : item
+      ));
+      setStatus(
+        `Proxy ready for ${asset.name}. Preview uses the proxy; exports use the original.`
+      );
+    } catch (error) {
+      setAssets(current => current.map(item =>
+        item.id === asset.id
+          ? {
+              ...item,
+              proxyStatus: "none",
+              proxyProgress: undefined,
+              proxyUrl: null
+            }
+          : item
+      ));
+      setStatus(
+        `Proxy generation failed for ${asset.name}: ${
+          error instanceof Error ? error.message : "Unknown error"
+        }. Original media remains available.`
+      );
+    } finally {
+      setProxyGeneratingIds(current =>
+        current.filter(id => id !== asset.id)
+      );
+    }
+  }
+
   function addToTimeline(asset: Asset) {
     const kind: TrackKind = asset.kind === "audio" ? "audio" : "visual";
 
@@ -1826,6 +2787,7 @@ export default function VideoStudio() {
     commitClips([...clipsRef.current, ...clipsToAdd]);
     setActiveTrackId(destination.id);
     setSelectedClipId(clip.id);
+    setSelectedClipIds([clip.id]);
     setSelectedAssetId(asset.id);
     setPlayhead(start);
 
@@ -1835,6 +2797,78 @@ export default function VideoStudio() {
         : `Added ${asset.name} to ${destination.name}.`
     );
   }
+
+  function addTitleClip() {
+    const destination =
+      tracks.find(track =>
+        track.id === activeTrackId &&
+        track.kind === "visual" &&
+        !track.locked
+      ) ||
+      tracks.find(track => track.kind === "visual" && !track.locked);
+
+    if (!destination) {
+      setStatus("Create or unlock a visual track before adding a title.");
+      return;
+    }
+
+    const start = Math.max(0, playhead);
+    const title: TitleClipSettings = {
+      text: "Your title",
+      fontFamily: "DejaVu Sans",
+      fontSize: 8,
+      color: "#ffffff",
+      align: "center",
+      verticalAlign: "center",
+      backgroundEnabled: false,
+      backgroundColor: "#000000"
+    };
+
+    const clip: Clip = {
+      id: uid(),
+      assetId: "",
+      title,
+      start,
+      duration: 5,
+      sourceStart: 0,
+      track: destination.id,
+      role: "visual",
+      volume: 1,
+      includeAudio: false
+    };
+
+    commitClips([...clipsRef.current, clip]);
+    setActiveTrackId(destination.id);
+    setSelectedClipId(clip.id);
+    setSelectedClipIds([clip.id]);
+    setSelectedAssetId("");
+    setPlayhead(start);
+    setStatus("Title clip added. Edit its text and appearance in the Clip Inspector.");
+  }
+
+  const addToTimelineRef = useRef(addToTimeline);
+  const sharedAssetsRef = useRef(assets);
+  useEffect(() => {
+    addToTimelineRef.current = addToTimeline;
+    sharedAssetsRef.current = assets;
+  });
+  useEffect(() => {
+    const handleSharedAsset = (event: Event) => {
+      const request = (event as CustomEvent<StudioAssetUseRequest>).detail;
+      if (!request || request.workspace !== "video") return;
+
+      const asset = sharedAssetsRef.current.find((item) => item.id === request.asset.id);
+      if (!asset) {
+        setStatus("The shared asset is not loaded in Video Studio yet. Refresh the media library and try again.");
+        return;
+      }
+
+      addToTimelineRef.current(asset);
+    };
+
+    window.addEventListener(STUDIO_ASSET_USE_EVENT, handleSharedAsset);
+    return () => window.removeEventListener(STUDIO_ASSET_USE_EVENT, handleSharedAsset);
+  }, []);
 
   function createTrack(kind: TrackKind) {
     const id = Math.max(-1, ...tracks.map(track => track.id)) + 1;
@@ -1870,10 +2904,10 @@ export default function VideoStudio() {
   }
 
   function recordClipHistory(snapshot: Clip[]) {
-    const history = clipHistoryRef.current;
-    history.past.push(snapshot.map(clip => ({ ...clip })));
-    if (history.past.length > 100) history.past.shift();
-    history.future = [];
+    clipHistoryRef.current = recordHistorySnapshot(
+      clipHistoryRef.current,
+      cloneClipboardData(snapshot),
+    );
   }
 
   function commitClips(next: Clip[]) {
@@ -1883,28 +2917,42 @@ export default function VideoStudio() {
   }
 
   function undoClips() {
-    const history = clipHistoryRef.current;
-    const previous = history.past.pop();
-    if (!previous) {
+    const result = undoHistorySnapshot(
+      clipHistoryRef.current,
+      cloneClipboardData(clipsRef.current),
+    );
+    if (result.snapshot === null) {
       setStatus("Nothing to undo.");
       return;
     }
-    history.future.push(clipsRef.current.map(clip => ({ ...clip })));
-    const restored = preserveLockedTrackClips(previous, clipsRef.current, tracks);
+
+    clipHistoryRef.current = result.history;
+    const restored = preserveLockedTrackClips(
+      result.snapshot,
+      clipsRef.current,
+      tracks,
+    );
     clipsRef.current = restored;
     setClips(restored);
     setStatus("Timeline edit undone.");
   }
 
   function redoClips() {
-    const history = clipHistoryRef.current;
-    const next = history.future.pop();
-    if (!next) {
+    const result = redoHistorySnapshot(
+      clipHistoryRef.current,
+      cloneClipboardData(clipsRef.current),
+    );
+    if (result.snapshot === null) {
       setStatus("Nothing to redo.");
       return;
     }
-    history.past.push(clipsRef.current.map(clip => ({ ...clip })));
-    const restored = preserveLockedTrackClips(next, clipsRef.current, tracks);
+
+    clipHistoryRef.current = result.history;
+    const restored = preserveLockedTrackClips(
+      result.snapshot,
+      clipsRef.current,
+      tracks,
+    );
     clipsRef.current = restored;
     setClips(restored);
     setStatus("Timeline edit restored.");
@@ -1928,28 +2976,469 @@ export default function VideoStudio() {
     ));
   }
 
-  function deleteSelectedClip() {
-    if (!selectedClip) return;
-    if (trackIsLocked(selectedClip.track, tracks)) {
-      setStatus("This track is locked. Unlock it before deleting clips.");
+  function updateClipEffect(
+    id: string,
+    property: keyof ClipEffectSettings,
+    value: number
+  ) {
+    const current = clipsRef.current.find(clip => clip.id === id);
+    if (!current || !Number.isFinite(value)) return;
+
+    const limits: Record<keyof ClipEffectSettings, [number, number]> = {
+      brightness: [-100, 100],
+      contrast: [0, 200],
+      saturation: [0, 200],
+      blur: [0, 20],
+      exposure: [-5, 5],
+      temperature: [-100, 100],
+      tint: [-100, 100]
+    };
+    const [minimum, maximum] = limits[property];
+    const boundedValue = Math.max(minimum, Math.min(maximum, value));
+
+    if (current.effectKeyframes?.length && selectedClip?.id === id) {
+      upsertSelectedEffectKeyframe({ [property]: boundedValue });
       return;
     }
-    commitClips(clipsRef.current.filter(clip => clip.id !== selectedClip.id));
-    setSelectedClipId("");
+
+    updateClip(id, {
+      effects: {
+        ...DEFAULT_CLIP_EFFECTS,
+        ...current.effects,
+        [property]: boundedValue
+      }
+    });
   }
 
-  function rippleDeleteSelectedClip() {
-    const clip = clipsRef.current.find(item => item.id === selectedClipId);
-    if (!clip) return;
-    if (trackIsLocked(clip.track, tracks)) {
-      setStatus("This track is locked. Unlock it before ripple deleting.");
+  function resetClipEffects(id: string) {
+    updateClip(id, { effects: undefined, effectKeyframes: undefined });
+  }
+
+  function upsertSelectedEffectKeyframe(
+    changes: Partial<ClipEffectSettings> = {}
+  ) {
+    if (!selectedClip) return;
+    if (trackIsLocked(selectedClip.track, tracks)) {
+      setStatus("This track is locked. Unlock it before editing effect keyframes.");
       return;
     }
 
-    const cutStart = clip.start;
-    const cutEnd = clip.start + clip.duration;
-    const cutLength = clip.duration;
+    const time = selectedClipLocalTime;
+    const current = evaluateEffectKeyframes(
+      { ...DEFAULT_CLIP_EFFECTS, ...selectedClip.effects },
+      selectedClip.effectKeyframes,
+      time
+    );
+    const frames = [...(selectedClip.effectKeyframes ?? [])];
+    const existing = frames.findIndex(frame => Math.abs(frame.time - time) < 0.04);
+    const values = { ...current, ...changes };
+
+    if (existing >= 0) {
+      frames[existing] = { ...frames[existing], ...values, time };
+    } else {
+      frames.push({ id: uid(), time, ...values });
+    }
+
+    frames.sort((a, b) => a.time - b.time);
+    commitClips(clipsRef.current.map(clip =>
+      clip.id === selectedClip.id ? { ...clip, effectKeyframes: frames } : clip
+    ));
+    setStatus("Effect keyframe set at " + time.toFixed(2) + " seconds.");
+  }
+
+  function updateSelectedEffectKeyframeEasing(easing: KeyframeEasing) {
+    if (!selectedClip || !selectedEffectKeyframe) return;
+    if (trackIsLocked(selectedClip.track, tracks)) return;
+    if (!KEYFRAME_EASINGS.some(option => option.value === easing)) return;
+
+    const frames = (selectedClip.effectKeyframes ?? []).map(frame =>
+      frame.id === selectedEffectKeyframe.id ? { ...frame, easing } : frame
+    );
+    commitClips(clipsRef.current.map(clip =>
+      clip.id === selectedClip.id ? { ...clip, effectKeyframes: frames } : clip
+    ));
+    setStatus("Effect keyframe easing updated.");
+  }
+
+  function removeSelectedEffectKeyframe(keyframeId?: string) {
+    if (!selectedClip) return;
+    const targetId = keyframeId ?? selectedEffectKeyframe?.id;
+    if (!targetId || trackIsLocked(selectedClip.track, tracks)) return;
+
+    const frames = (selectedClip.effectKeyframes ?? []).filter(
+      frame => frame.id !== targetId
+    );
+    commitClips(clipsRef.current.map(clip =>
+      clip.id === selectedClip.id ? { ...clip, effectKeyframes: frames } : clip
+    ));
+    setStatus("Effect keyframe removed.");
+  }
+
+  function setClipCrossDissolve(
+    id: string,
+    duration: number,
+    requestedType?: ClipTransitionType,
+    requestedDirection?: WipeDirection
+  ) {
+    const current = clipsRef.current.find(clip => clip.id === id);
+    if (!current) return;
+    if (trackIsLocked(current.track, tracks)) {
+      setStatus("Unlock this track before editing its transition.");
+      return;
+    }
+
+    const transitionType =
+      requestedType ?? current.transitionInType ?? "cross-dissolve";
+    const direction =
+      requestedDirection ?? current.transitionDirection ?? "left";
+
+    if (duration <= 0 && !(current.crossDissolveIn && current.crossDissolveIn > 0)) {
+      commitClips(clipsRef.current.map(clip =>
+        clip.id === id
+          ? {
+              ...clip,
+              transitionInType: transitionType,
+              transitionDirection: transitionType === "wipe" ? direction : undefined
+            }
+          : clip
+      ));
+      setStatus("Transition style selected. Set a duration to apply it.");
+      return;
+    }
+
+    const sourceIsStill = !!current.title || assetsById.get(current.assetId)?.kind === "image";
+    const next = applyClipTransitionIn(
+      clipsRef.current,
+      id,
+      duration,
+      transitionType,
+      direction,
+      0.1,
+      sourceIsStill
+    );
+    if (!next) {
+      setStatus("A transition needs an adjacent visual clip and enough unused source at the incoming clip head.");
+      return;
+    }
+
+    commitClips(next);
+    if (duration <= 0) {
+      setStatus("Transition removed.");
+    } else {
+      const label = transitionType === "fade-through-black"
+        ? "Fade through black"
+        : transitionType === "wipe"
+          ? `Wipe from ${direction}`
+          : "Cross-dissolve";
+      setStatus(`${label} set to ${duration.toFixed(2)} seconds.`);
+    }
+  }
+
+  function groupSelectedClips(): boolean {
+    const ids = expandClipGroupSelection(
+      clipsRef.current,
+      [...selectedClipIds, selectedClipId].filter(Boolean)
+    );
+    const selected = clipsRef.current.filter(clip => ids.includes(clip.id));
+    if (selected.length < 2) {
+      setStatus("Select at least two clips to create a group.");
+      return false;
+    }
+    if (selected.some(clip => trackIsLocked(clip.track, tracks))) {
+      setStatus("The selection includes a locked track. Unlock it before grouping clips.");
+      return false;
+    }
+
+    commitClips(groupTimelineClips(clipsRef.current, ids, uid()));
+    setSelectedClipIds(ids);
+    setStatus(`Grouped ${selected.length} clips.`);
+    return true;
+  }
+
+  function ungroupSelectedClips(): boolean {
+    const ids = expandClipGroupSelection(
+      clipsRef.current,
+      [...selectedClipIds, selectedClipId].filter(Boolean)
+    );
+    const selected = clipsRef.current.filter(clip => ids.includes(clip.id));
+    const grouped = selected.filter(clip => !!clip.groupId);
+    if (grouped.length === 0) {
+      setStatus("The selection does not contain a clip group.");
+      return false;
+    }
+    if (selected.some(clip => trackIsLocked(clip.track, tracks))) {
+      setStatus("The selection includes a locked track. Unlock it before ungrouping clips.");
+      return false;
+    }
+
+    commitClips(ungroupTimelineClips(clipsRef.current, ids));
+    setSelectedClipIds(ids);
+    setStatus(`Ungrouped ${grouped.length} grouped clips.`);
+    return true;
+  }
+
+
+  function createNestedSequence(): boolean {
+    if (editingNestedSequenceId) {
+      setStatus("Return to the parent timeline before creating another nested sequence.");
+      return false;
+    }
+
+    const ids = expandClipGroupSelection(
+      clipsRef.current,
+      [...selectedClipIds, selectedClipId].filter(Boolean)
+    );
+
+    if (ids.length < 2) {
+      setStatus("Select at least two clips to create a nested sequence.");
+      return false;
+    }
+
+    const name = window.prompt("Nested sequence name:", "Nested Sequence");
+    if (name === null) return false;
+
+    const id = uid();
+    const result = createNestedSequenceFromClips(
+      clipsRef.current,
+      tracks,
+      ids,
+      id,
+      name,
+      uid
+    );
+
+    if (!result) {
+      setStatus("Could not create the nested sequence. Check clip selection and track locks.");
+      return false;
+    }
+
+    const parentClip = result.clips.find(clip => clip.nestedSequenceId === id);
+    if (!parentClip) return false;
+
+    setNestedSequences(previous => [...previous, result.sequence]);
+    commitClips(result.clips);
+    setSelectedClipId(parentClip.id);
+    setSelectedClipIds([parentClip.id]);
+    setSelectedAssetId("");
+    setActiveTrackId(parentClip.track);
+    setPlayhead(parentClip.start);
+    setStatus(`Created nested sequence "${result.sequence.name}". Open it to edit its contents.`);
+    return true;
+  }
+
+  function openNestedSequence(sequenceId: string): boolean {
+    if (editingNestedSequenceId) return false;
+
+    const sequence = nestedSequences.find(item => item.id === sequenceId);
+    const parentClip = clipsRef.current.find(
+      clip => clip.nestedSequenceId === sequenceId
+    );
+
+    if (!sequence || !parentClip) {
+      setStatus("Nested sequence or its parent clip could not be found.");
+      return false;
+    }
+
+    nestedEditorSnapshotRef.current = {
+      clips: cloneProjectClips(clipsRef.current),
+      tracks: tracks.map(track => ({ ...track })),
+      activeTrackId,
+      selectedClipId,
+      selectedClipIds: [...selectedClipIds],
+      selectedAssetId,
+      playhead,
+      markers: markers.map(marker => ({ ...marker })),
+      selectedMarkerId,
+      history: {
+        past: clipHistoryRef.current.past.map(cloneProjectClips),
+        future: clipHistoryRef.current.future.map(cloneProjectClips)
+      }
+    };
+
+    const childClips = cloneProjectClips(sequence.clips);
+    clipsRef.current = childClips;
+    clipHistoryRef.current = { past: [], future: [] };
+
+    setClips(childClips);
+    setTracks(sequence.tracks.map(track => ({ ...track, locked: false })));
+    setActiveTrackId(sequence.tracks[0]?.id ?? 0);
+    setSelectedClipId("");
+    setSelectedClipIds([]);
+    setSelectedAssetId("");
+    setMarkers([]);
+    setSelectedMarkerId("");
+    setPlayhead(0);
+    setPlaying(false);
+    setEditingNestedSequenceId(sequenceId);
+    setStatus(`Editing nested sequence "${sequence.name}". Return to the parent timeline when finished.`);
+    return true;
+  }
+
+  function returnToParentSequence(): boolean {
+    const snapshot = nestedEditorSnapshotRef.current;
+    const sequenceId = editingNestedSequenceId;
+    if (!snapshot || !sequenceId) return false;
+
+    const currentSequence = nestedSequences.find(item => item.id === sequenceId);
+    if (!currentSequence) {
+      setStatus("The parent sequence reference is missing; project state was not switched.");
+      return false;
+    }
+
+    const childClips = cloneProjectClips(clipsRef.current);
+    const childDuration = Math.max(
+      0.1,
+      ...childClips.map(clip => clip.start + clip.duration)
+    );
+    const nextDuration = Math.max(currentSequence.duration, childDuration);
+
+    setNestedSequences(previous => previous.map(sequence =>
+      sequence.id === sequenceId
+        ? {
+            ...sequence,
+            duration: nextDuration,
+            clips: childClips,
+            tracks: tracks.map(track => ({ ...track }))
+          }
+        : sequence
+    ));
+
+    const parentClips = snapshot.clips.map(clip =>
+      clip.nestedSequenceId === sequenceId && nextDuration > clip.duration
+        ? { ...clip, duration: nextDuration }
+        : clip
+    );
+
+    clipsRef.current = parentClips;
+    clipHistoryRef.current = {
+      past: snapshot.history.past.map(cloneProjectClips),
+      future: snapshot.history.future.map(cloneProjectClips)
+    };
+
+    if (parentClips.some((clip, index) =>
+      clip.duration !== snapshot.clips[index]?.duration
+    )) {
+      recordClipHistory(snapshot.clips);
+    }
+
+    const parentClip = parentClips.find(
+      clip => clip.nestedSequenceId === sequenceId
+    );
+
+    setClips(parentClips);
+    setTracks(snapshot.tracks.map(track => ({ ...track })));
+    setActiveTrackId(parentClip?.track ?? snapshot.activeTrackId);
+    setSelectedClipId(parentClip?.id ?? snapshot.selectedClipId);
+    setSelectedClipIds(parentClip ? [parentClip.id] : snapshot.selectedClipIds);
+    setSelectedAssetId(parentClip ? "" : snapshot.selectedAssetId);
+    setMarkers(snapshot.markers.map(marker => ({ ...marker })));
+    setSelectedMarkerId(snapshot.selectedMarkerId);
+    setPlayhead(parentClip?.start ?? snapshot.playhead);
+    setPlaying(false);
+    setEditingNestedSequenceId(null);
+    nestedEditorSnapshotRef.current = null;
+
+    setStatus(`Returned to the parent timeline. Updated "${currentSequence.name}".`);
+    return true;
+  }
+
+  function deleteSelectedClip(): boolean {
+    const requestedIds = new Set(
+      [...selectedClipIds, selectedClipId].filter(Boolean)
+    );
+    const selected = clipsRef.current.filter(clip =>
+      requestedIds.has(clip.id)
+    );
+    if (selected.length === 0) return false;
+
+    if (selected.some(clip => trackIsLocked(clip.track, tracks))) {
+      setStatus("The selection includes a locked track. Unlock it before deleting clips.");
+      return false;
+    }
+
+    const deletedIds = new Set(selected.map(clip => clip.id));
+    commitClips(clipsRef.current.filter(clip => !deletedIds.has(clip.id)));
+    setSelectedClipId("");
+    setSelectedClipIds([]);
+    setStatus(
+      selected.length === 1
+        ? "Clip deleted."
+        : `Deleted ${selected.length} clips.`
+    );
+    return true;
+  }
+
+  function rippleDeleteSelectedClip(): boolean {
+    const requestedIds = new Set(
+      [...selectedClipIds, selectedClipId].filter(Boolean)
+    );
+    const selected = clipsRef.current.filter(clip =>
+      requestedIds.has(clip.id)
+    );
+    if (selected.length === 0) return false;
+
+    if (selected.some(clip => trackIsLocked(clip.track, tracks))) {
+      setStatus("The selection includes a locked track. Unlock it before ripple deleting.");
+      return false;
+    }
+
     const epsilon = 0.0001;
+    type TimeRange = { start: number; end: number };
+
+    function mergeRanges(ranges: TimeRange[]): TimeRange[] {
+      const ordered = ranges
+        .filter(range =>
+          Number.isFinite(range.start) &&
+          Number.isFinite(range.end) &&
+          range.end > range.start + epsilon
+        )
+        .sort((a, b) => a.start - b.start || a.end - b.end);
+      const merged: TimeRange[] = [];
+
+      for (const range of ordered) {
+        const previous = merged[merged.length - 1];
+        if (previous && range.start <= previous.end + epsilon) {
+          previous.end = Math.max(previous.end, range.end);
+        } else {
+          merged.push({ ...range });
+        }
+      }
+      return merged;
+    }
+
+    const rangesByTrack = new Map<number, TimeRange[]>();
+    for (const clip of selected) {
+      const ranges = rangesByTrack.get(clip.track) ?? [];
+      ranges.push({ start: clip.start, end: clip.start + clip.duration });
+      rangesByTrack.set(clip.track, ranges);
+    }
+    for (const [trackId, ranges] of rangesByTrack) {
+      rangesByTrack.set(trackId, mergeRanges(ranges));
+    }
+
+    const allRanges = mergeRanges(
+      selected.map(clip => ({
+        start: clip.start,
+        end: clip.start + clip.duration
+      }))
+    );
+    const selectedIds = new Set(selected.map(clip => clip.id));
+    const primary = selected.find(clip => clip.id === selectedClipId) ?? selected[0];
+    const playheadRanges = rippleScope === "all"
+      ? allRanges
+      : rangesByTrack.get(primary.track) ?? [];
+
+    function mapTimeAfterCuts(time: number, ranges: TimeRange[]): number {
+      let removedBefore = 0;
+      for (const range of ranges) {
+        if (time < range.start - epsilon) break;
+        if (time < range.end - epsilon) {
+          return Math.max(0, range.start - removedBefore);
+        }
+        removedBefore += range.end - range.start;
+      }
+      return Math.max(0, time - removedBefore);
+    }
 
     let shifted = 0;
     let adjusted = 0;
@@ -2021,25 +3510,58 @@ export default function VideoStudio() {
     const next: Clip[] = [];
 
     for (const item of clipsRef.current) {
-      if (item.id === clip.id) continue;
+      if (selectedIds.has(item.id)) continue;
 
-      const inScope =
-        !trackIsLocked(item.track, tracks) &&
-        (rippleScope === "all" || item.track === clip.track);
+      const itemRanges = rippleScope === "all"
+        ? allRanges
+        : rangesByTrack.get(item.track) ?? [];
 
-      if (!inScope) {
+      if (trackIsLocked(item.track, tracks) || itemRanges.length === 0) {
         next.push(item);
         continue;
       }
 
+      const itemStart = item.start;
       const itemEnd = item.start + item.duration;
-      const intersects =
-        item.start < cutEnd - epsilon &&
-        itemEnd > cutStart + epsilon;
+      const pieces: { offset: number; duration: number; originalStart: number }[] = [];
+      let cursor = itemStart;
 
-      if (!intersects) {
-        if (item.start >= cutEnd - epsilon) {
-          next.push({ ...item, start: Math.max(0, item.start - cutLength) });
+      for (const range of itemRanges) {
+        if (range.end <= cursor + epsilon) continue;
+        if (range.start >= itemEnd - epsilon) break;
+
+        const overlapStart = Math.max(itemStart, range.start);
+        const overlapEnd = Math.min(itemEnd, range.end);
+
+        if (overlapStart > cursor + epsilon) {
+          pieces.push({
+            offset: cursor - itemStart,
+            duration: overlapStart - cursor,
+            originalStart: cursor
+          });
+        }
+
+        cursor = Math.max(cursor, overlapEnd);
+        if (cursor >= itemEnd - epsilon) break;
+      }
+
+      if (cursor < itemEnd - epsilon) {
+        pieces.push({
+          offset: cursor - itemStart,
+          duration: itemEnd - cursor,
+          originalStart: cursor
+        });
+      }
+
+      const unchanged =
+        pieces.length === 1 &&
+        pieces[0].offset <= epsilon &&
+        Math.abs(pieces[0].duration - item.duration) <= epsilon;
+
+      if (unchanged) {
+        const nextStart = mapTimeAfterCuts(itemStart, itemRanges);
+        if (Math.abs(nextStart - itemStart) > epsilon) {
+          next.push({ ...item, start: nextStart });
           shifted++;
         } else {
           next.push(item);
@@ -2047,134 +3569,207 @@ export default function VideoStudio() {
         continue;
       }
 
-      const left = Math.max(0, Math.min(itemEnd, cutStart) - item.start);
-      const right = Math.max(0, itemEnd - cutEnd);
-      const rightOffset = Math.max(0, cutEnd - item.start);
-
-      if (left > epsilon) {
-        next.push(makeSegment(item, 0, left, item.start, item.id));
-      }
-
-      if (right > epsilon) {
-        next.push(makeSegment(
-          item, rightOffset, right, cutStart,
-          left > epsilon ? uid() : item.id
-        ));
-      }
-
-      if (left > epsilon && right > epsilon) {
-        split++;
-        adjusted++;
-      } else if (left > epsilon || right > epsilon) {
-        adjusted++;
-      } else {
+      if (pieces.length === 0) {
         removed++;
+        continue;
       }
+
+      if (pieces.length > 1) {
+        split++;
+      }
+      adjusted++;
+
+      pieces.forEach((piece, index) => {
+        next.push(makeSegment(
+          item,
+          piece.offset,
+          piece.duration,
+          mapTimeAfterCuts(piece.originalStart, itemRanges),
+          index === 0 ? item.id : uid()
+        ));
+      });
     }
 
     commitClips(next);
     setSelectedClipId("");
+    setSelectedClipIds([]);
 
-    setPlayhead(current => {
-      if (current >= cutEnd - epsilon) {
-        return Math.max(cutStart, current - cutLength);
-      }
-      if (current > cutStart) return cutStart;
-      return current;
-    });
+    setPlayhead(current => mapTimeAfterCuts(current, playheadRanges));
 
     setStatus(
-      `Ripple delete complete. Shifted ${shifted}, adjusted ${adjusted}, ` +
-      `split ${split}, removed ${removed} overlapping clip(s) on ` +
-      `${rippleScope === "all" ? "all tracks" : "the current track"}.`
+      `Ripple delete complete. Removed ${selected.length} selected clip(s), ` +
+      `shifted ${shifted}, adjusted ${adjusted}, split ${split}, ` +
+      `removed ${removed} overlapping clip(s) on ` +
+      `${rippleScope === "all" ? "all tracks" : "selected tracks"}.`
     );
+    return true;
   }
 
   function copySelectedClip(): boolean {
-    const source = clipsRef.current.find(
-      clip => clip.id === selectedClipId
+    const requestedIds = new Set(
+      [...selectedClipIds, selectedClipId].filter(Boolean)
     );
-    if (!source) return false;
+    const copied = clipsRef.current.filter(clip =>
+      requestedIds.has(clip.id)
+    );
+    if (copied.length === 0) return false;
 
-    clipClipboardRef.current = {
-      ...source,
-      keyframes: source.keyframes?.map(frame => ({ ...frame }))
-    };
+    clipClipboardRef.current = cloneClipboardData(copied);
     clipClipboardPasteCursorRef.current = null;
     setHasCopiedClip(true);
 
-    const assetName = assets.find(
-      asset => asset.id === source.assetId
-    )?.name || "clip";
+    if (copied.length === 1) {
+      const assetName = assets.find(
+        asset => asset.id === copied[0].assetId
+      )?.name || "clip";
+      setStatus(`Copied ${assetName}. Press Ctrl/Cmd+V to paste.`);
+    } else {
+      setStatus(
+        `Copied ${copied.length} clips together. Press Ctrl/Cmd+V to paste.`
+      );
+    }
+    return true;
+  }
 
-    setStatus(`Copied ${assetName}. Press Ctrl/Cmd+V to paste.`);
+  function cutSelectedClip(): boolean {
+    const requestedIds = new Set(
+      [...selectedClipIds, selectedClipId].filter(Boolean)
+    );
+    const selected = clipsRef.current.filter(clip =>
+      requestedIds.has(clip.id)
+    );
+    if (selected.length === 0) return false;
+
+    if (selected.some(clip => trackIsLocked(clip.track, tracks))) {
+      setStatus("The selection includes a locked track. Unlock it before cutting clips.");
+      return false;
+    }
+
+    if (!copySelectedClip()) return false;
+    if (!deleteSelectedClip()) return false;
+
+    setStatus(
+      selected.length === 1
+        ? "Clip cut. Press Ctrl/Cmd+V to paste."
+        : `${selected.length} clips cut together. Press Ctrl/Cmd+V to paste.`
+    );
     return true;
   }
 
   function pasteCopiedClip(): boolean {
     const copied = clipClipboardRef.current;
-    if (!copied) return false;
+    if (!copied || copied.length === 0) return false;
 
-    const sourceEnd = copied.start + copied.duration;
+    const groupStart = Math.min(...copied.map(clip => clip.start));
+    const groupEnd = Math.max(
+      ...copied.map(clip => clip.start + clip.duration)
+    );
+    const groupDuration = groupEnd - groupStart;
+
     const playheadIsOnSource =
-      playhead >= copied.start - 0.0001 &&
-      playhead < sourceEnd - 0.0001;
+      playhead >= groupStart - 0.0001 &&
+      playhead < groupEnd - 0.0001;
 
     const continuingPasteSequence =
       clipClipboardPasteCursorRef.current !== null &&
       Math.abs(playhead - clipClipboardPasteCursorRef.current) < 0.02;
 
     let targetStart: number;
-
     if (continuingPasteSequence) {
       targetStart = clipClipboardPasteCursorRef.current as number;
     } else if (playheadIsOnSource) {
-      targetStart = sourceEnd;
+      targetStart = groupEnd;
     } else {
       targetStart = playhead;
     }
 
-    const sourceTrack = tracks.find(track => track.id === copied.track);
-    const destinationKind: TrackKind = sourceTrack?.kind ??
-      (copied.role === "audio" ? "audio" : "visual");
-    const destinationTrack =
-      tracks.find(track => track.id === activeTrackId && track.kind === destinationKind && !track.locked) ||
-      tracks.find(track => track.kind === destinationKind && !track.locked);
+    const destinationTracks = copied.map(clip => {
+      const sourceTrack = tracks.find(track => track.id === clip.track);
+      const kind: TrackKind = sourceTrack?.kind ??
+        (clip.role === "audio" ? "audio" : "visual");
 
-    if (!destinationTrack) {
-      setStatus(`No unlocked ${destinationKind} track is available for pasting.`);
+      return (
+        tracks.find(track =>
+          track.id === clip.track && track.kind === kind && !track.locked
+        ) ||
+        tracks.find(track =>
+          track.id === activeTrackId && track.kind === kind && !track.locked
+        ) ||
+        tracks.find(track => track.kind === kind && !track.locked)
+      );
+    });
+
+    const missingDestination = destinationTracks.findIndex(
+      track => !track
+    );
+    if (missingDestination !== -1) {
+      const clip = copied[missingDestination];
+      const sourceTrack = tracks.find(track => track.id === clip.track);
+      const kind: TrackKind = sourceTrack?.kind ??
+        (clip.role === "audio" ? "audio" : "visual");
+      setStatus(`No unlocked ${kind} track is available for pasting.`);
       return false;
     }
 
-    const destinationTrackId = destinationTrack.id;
+    const anchorIndex = copied.reduce(
+      (best, clip, index) =>
+        clip.start < copied[best].start ? index : best,
+      0
+    );
+    const anchorTrack = destinationTracks[anchorIndex];
+    if (!anchorTrack) return false;
+
+    const sourceIds = copied.map(clip => clip.id);
     const snappedStart = snapTimelineTime(
       Math.max(0, targetStart),
-      destinationTrackId,
-      copied.id
+      anchorTrack.id,
+      sourceIds[0],
+      ...sourceIds.slice(1)
     );
 
-    const pasted: Clip = {
-      ...copied,
-      id: uid(),
-      track: destinationTrackId,
-      start: Math.max(0, snappedStart),
-      keyframes: copied.keyframes?.map(frame => ({
-        ...frame,
-        id: uid()
-      }))
-    };
+    const pasted: Clip[] = [];
+    const pastedGroupIds = new Map<string, string>();
+    for (let index = 0; index < copied.length; index += 1) {
+      const clip = copied[index];
+      const destinationTrack = destinationTracks[index];
+      if (!destinationTrack) return false;
 
-    commitClips([...clipsRef.current, pasted]);
+      const snapshot = cloneClipboardData(clip);
+      const pastedGroupId = remapPastedClipGroupId(
+        snapshot.groupId,
+        pastedGroupIds,
+        uid
+      );
+      pasted.push({
+        ...snapshot,
+        ...(pastedGroupId ? { groupId: pastedGroupId } : {}),
+        id: uid(),
+        track: destinationTrack.id,
+        start: Math.max(0, snappedStart + clip.start - groupStart),
+        keyframes: snapshot.keyframes?.map(frame => ({
+          ...frame,
+          id: uid()
+        }))
+      });
+    }
 
-    const nextPastePosition = pasted.start + pasted.duration;
+    commitClips([...clipsRef.current, ...pasted]);
+
+    const primary = pasted[anchorIndex];
+    const nextPastePosition = snappedStart + groupDuration;
     clipClipboardPasteCursorRef.current = nextPastePosition;
 
-    setSelectedClipId(pasted.id);
-    setSelectedAssetId(pasted.assetId);
-    setActiveTrackId(pasted.track);
+    setSelectedClipId(primary.id);
+    setSelectedClipIds(pasted.map(clip => clip.id));
+    setSelectedAssetId(primary.assetId);
+    setActiveTrackId(primary.track);
     setPlayhead(nextPastePosition);
 
-    setStatus("Clip pasted. Press Ctrl/Cmd+V again to paste another copy.");
+    setStatus(
+      pasted.length === 1
+        ? "Clip pasted. Press Ctrl/Cmd+V again to paste another copy."
+        : `${pasted.length} clips pasted together. Press Ctrl/Cmd+V again to paste another copy.`
+    );
     return true;
   }
 
@@ -2208,6 +3803,7 @@ export default function VideoStudio() {
 
     commitClips(next);
     setSelectedClipId(second.id);
+    setSelectedClipIds([second.id]);
   }
 
   function upsertSelectedKeyframe(changes: Partial<AnimationValues> = {}) {
@@ -2316,25 +3912,52 @@ export default function VideoStudio() {
     id: string,
     name: string
   ): ProjectDocument {
+    const parent = editingNestedSequenceId
+      ? nestedEditorSnapshotRef.current
+      : null;
+
+    const projectClips = parent?.clips ?? clips;
+    const projectTracks = parent?.tracks ?? tracks;
+    const projectMarkers = parent?.markers ?? markers;
+    const projectNestedSequences = nestedSequences.map(sequence => {
+      if (!parent || sequence.id !== editingNestedSequenceId) return sequence;
+
+      return {
+        ...sequence,
+        duration: Math.max(
+          sequence.duration,
+          0.1,
+          ...clips.map(clip => clip.start + clip.duration)
+        ),
+        clips: cloneProjectClips(clips),
+        tracks: tracks.map(track => ({ ...track }))
+      };
+    });
+
+    const allProjectClips = [
+      ...projectClips,
+      ...projectNestedSequences.flatMap(sequence => sequence.clips)
+    ];
+
     return {
       schemaVersion: 1,
       id,
       name,
       createdAt: projectCreatedAt,
-      assetIds: [...new Set(clips.map(clip => clip.assetId))],
+      assetIds: [...new Set(
+        allProjectClips.map(clip => clip.assetId).filter(Boolean)
+      )],
       assetRefs: projectAssetRefs.filter(reference =>
-        clips.some(clip => clip.assetId === reference.id)
+        allProjectClips.some(clip => clip.assetId === reference.id)
       ),
-      clips: clips.map(clip => ({
-        ...clip,
-        keyframes: clip.keyframes?.map(frame => ({ ...frame }))
-      })),
-      tracks: tracks.map(track => ({ ...track })),
-      markers: markers.map(marker => ({ ...marker })),
-      activeTrackId,
-      selectedClipId,
-      selectedAssetId,
-      playhead,
+      clips: cloneProjectClips(projectClips),
+      nestedSequences: cloneNestedSequences(projectNestedSequences),
+      tracks: projectTracks.map(track => ({ ...track })),
+      markers: projectMarkers.map(marker => ({ ...marker })),
+      activeTrackId: parent?.activeTrackId ?? activeTrackId,
+      selectedClipId: parent?.selectedClipId ?? selectedClipId,
+      selectedAssetId: parent?.selectedAssetId ?? selectedAssetId,
+      playhead: parent?.playhead ?? playhead,
       preset,
       settings: { ...settings }
     };
@@ -2350,10 +3973,10 @@ export default function VideoStudio() {
       throw new Error("Unsupported or damaged KatZ Studio project file.");
     }
 
-    const nextClips = document.clips.map(clip => ({
-      ...clip,
-      keyframes: clip.keyframes?.map(frame => ({ ...frame }))
-    }));
+    nestedEditorSnapshotRef.current = null;
+    setEditingNestedSequenceId(null);
+    const nextClips = cloneProjectClips(document.clips);
+    setNestedSequences(cloneNestedSequences(document.nestedSequences));
 
     clipsRef.current = nextClips;
     clipHistoryRef.current = { past: [], future: [] };
@@ -2367,6 +3990,7 @@ export default function VideoStudio() {
     setSelectedMarkerId("");
     setActiveTrackId(document.activeTrackId ?? document.tracks[0]?.id ?? 0);
     setSelectedClipId(document.selectedClipId || "");
+    setSelectedClipIds(document.selectedClipId ? [document.selectedClipId] : []);
     setSelectedAssetId(document.selectedAssetId || "");
     setPlayhead(Math.max(0, Number(document.playhead) || 0));
     setPlaying(false);
@@ -2540,6 +4164,10 @@ export default function VideoStudio() {
 
   async function openLocalProject(id: string) {
     if (!id) return;
+    if (editingNestedSequenceId) {
+      setStatus("Return to the parent timeline before opening another project.");
+      return;
+    }
 
     try {
       const response = await fetch(
@@ -2569,6 +4197,11 @@ export default function VideoStudio() {
   }
 
   async function newLocalProject() {
+    if (editingNestedSequenceId) {
+      setStatus("Return to the parent timeline before creating a new project.");
+      return;
+    }
+
     const confirmed = window.confirm(
       "Create a new project? Your current project will be saved locally first."
     );
@@ -2600,12 +4233,14 @@ export default function VideoStudio() {
     clipHistoryRef.current = { past: [], future: [] };
 
     setClips([]);
+    setNestedSequences([]);
     setTracks([
       { id: 0, name: "Visual 1", kind: "visual" },
       { id: 1, name: "Audio 1", kind: "audio" }
     ]);
     setActiveTrackId(0);
     setSelectedClipId("");
+    setSelectedClipIds([]);
     setSelectedAssetId("");
     setMarkers([]);
     setSelectedMarkerId("");
@@ -2698,7 +4333,71 @@ export default function VideoStudio() {
     setStatus(`Removed marker "${name}".`);
   }
 
+  function saveCurrentExportPreset() {
+    const name = window.prompt(
+      "Name this export preset",
+      `${settings.width}x${settings.height} ${settings.codec.toUpperCase()}`
+    );
+    if (!name?.trim()) return;
+
+    const entry: CustomExportPreset = {
+      id: uid(),
+      name: name.trim().slice(0, 48),
+      settings: { ...settings }
+    };
+    const next = [...savedExportPresets, entry];
+    try {
+      window.localStorage.setItem(
+        CUSTOM_EXPORT_PRESETS_KEY,
+        JSON.stringify(next)
+      );
+      setSavedExportPresets(next);
+      setSelectedSavedPresetId(entry.id);
+      setPreset("custom");
+      setExportMessage(`Saved export preset "${entry.name}".`);
+    } catch {
+      setExportMessage("Could not save this preset. Browser storage may be unavailable or full.");
+    }
+  }
+
+  function deleteSelectedExportPreset() {
+    const selected = savedExportPresets.find(
+      item => item.id === selectedSavedPresetId
+    );
+    if (!selected) return;
+
+    const next = savedExportPresets.filter(item => item.id !== selected.id);
+    try {
+      window.localStorage.setItem(
+        CUSTOM_EXPORT_PRESETS_KEY,
+        JSON.stringify(next)
+      );
+      setSavedExportPresets(next);
+      setSelectedSavedPresetId("");
+      setPreset("custom");
+      setExportMessage(`Deleted export preset "${selected.name}".`);
+    } catch {
+      setExportMessage("Could not update saved presets in browser storage.");
+    }
+  }
+
+  function selectExportPreset(value: string) {
+    if (value.startsWith("saved:")) {
+      const saved = savedExportPresets.find(
+        item => item.id === value.slice(6)
+      );
+      if (!saved) return;
+      setSelectedSavedPresetId(saved.id);
+      setPreset("custom");
+      setSettings({ ...saved.settings });
+      setExportMessage(`Loaded export preset "${saved.name}".`);
+      return;
+    }
+    choosePreset(value as Preset);
+  }
+
   function choosePreset(value: Preset) {
+    setSelectedSavedPresetId("");
     if (value === "original") {
       const source = sourceVideoForTemplate;
 
@@ -2777,7 +4476,8 @@ export default function VideoStudio() {
     trackId: number,
     excludeClipId: string,
     additionallyExcludeClipId?: string,
-    thirdExcludeClipId?: string
+    thirdExcludeClipId?: string,
+    ...additionalExcludeClipIds: string[]
   ) {
     const hasActiveGesture = gestureRef.current !== null;
 
@@ -2793,12 +4493,13 @@ export default function VideoStudio() {
       clip => clip.id === excludeClipId
     );
 
-    const otherClips = clipsRef.current.filter(
-      clip =>
-        clip.id !== excludeClipId &&
-        clip.id !== additionallyExcludeClipId &&
-        clip.id !== thirdExcludeClipId
-    );
+    const excluded = new Set([
+      excludeClipId,
+      additionallyExcludeClipId,
+      thirdExcludeClipId,
+      ...additionalExcludeClipIds
+    ].filter((id): id is string => typeof id === "string"));
+    const otherClips = clipsRef.current.filter(clip => !excluded.has(clip.id));
 
     // Prefer the matching separated audio/video clip when aligning edges.
     // These paired clips share an assetId but have opposite roles.
@@ -2871,28 +4572,61 @@ export default function VideoStudio() {
     clip: Clip
   ) {
     if (event.button !== 0) return;
+    if (event.ctrlKey || event.metaKey) return;
     if (trackIsLocked(clip.track, tracks)) {
       setStatus("This track is locked. Unlock it before editing its clips.");
       return;
     }
 
     const target = event.target instanceof HTMLElement ? event.target : null;
+    const transitionHandle = target?.closest<HTMLElement>("[data-transition-handle]");
     const volumeLine = target?.closest<HTMLElement>("[data-volume-line]");
     const edge = target?.closest<HTMLElement>("[data-trim-edge]");
 
-    const mode = volumeLine
-      ? "volume"
-      : edge?.dataset.trimEdge === "start"
-        ? "trim-start"
-        : edge?.dataset.trimEdge === "end"
-          ? "trim-end"
-          : timelineEditMode === "slip"
-            ? "slip"
-            : timelineEditMode === "slide"
-              ? "slide"
-              : "move";
+    const mode = transitionHandle
+      ? "transition"
+      : volumeLine
+        ? "volume"
+        : edge?.dataset.trimEdge === "start"
+          ? "trim-start"
+          : edge?.dataset.trimEdge === "end"
+            ? "trim-end"
+            : timelineEditMode === "slip"
+              ? "slip"
+              : timelineEditMode === "slide"
+                ? "slide"
+                : "move";
+
+    if (
+      clip.nestedSequenceId &&
+      mode !== "move" &&
+      mode !== "trim-start" &&
+      mode !== "trim-end" &&
+      mode !== "transition"
+    ) {
+      setStatus("Move or trim nested clips on the parent timeline. Open the sequence to edit its contents.");
+      return;
+    }
 
     const before = clipsRef.current.map(item => ({ ...item }));
+    const requested = selectedClipIds.includes(clip.id)
+      ? expandClipGroupSelection(
+          before,
+          selectedClipIds.filter(id => before.some(item => item.id === id))
+        )
+      : getClipGroupIds(before, clip.id);
+    const gestureClipIds =
+      mode === "move" || mode === "trim-start" || mode === "trim-end"
+        ? requested
+        : [clip.id];
+    const selectedForGesture = before.filter(item => gestureClipIds.includes(item.id));
+    if (
+      (mode === "move" || mode === "trim-start" || mode === "trim-end") &&
+      selectedForGesture.some(item => trackIsLocked(item.track, tracks))
+    ) {
+      setStatus("The selection includes a locked track. Unlock it before editing the group.");
+      return;
+    }
     const slideTriplet = mode === "slide"
       ? findAdjacentSlideTriplet(before, clip.id)
       : null;
@@ -2910,6 +4644,7 @@ export default function VideoStudio() {
     gestureRef.current = {
       pointerId: event.pointerId,
       clipId: clip.id,
+      selectedClipIds: gestureClipIds,
       mode,
       startX: event.clientX,
       startY: event.clientY,
@@ -2925,6 +4660,7 @@ export default function VideoStudio() {
 
     setSnapGuideTime(null);
     setSelectedClipId(clip.id);
+    setSelectedClipIds(gestureClipIds);
     setSelectedAssetId(clip.assetId);
     setActiveTrackId(clip.track);
   }
@@ -2977,6 +4713,7 @@ export default function VideoStudio() {
 
     setSnapGuideTime(null);
     setSelectedClipId(left.id);
+    setSelectedClipIds([left.id]);
     setSelectedAssetId(left.assetId);
     setActiveTrackId(left.track);
   }
@@ -3026,11 +4763,21 @@ export default function VideoStudio() {
       event.pointerType === "pen" && (event.buttons & 1) === 1;
     if (gesture.pointerId !== event.pointerId && !isPrimaryPenFallback) return;
 
-    if (trackIsLocked(gesture.original.track, tracks)) {
+    const protectedGestureIds =
+      gesture.mode === "move" ||
+      gesture.mode === "trim-start" ||
+      gesture.mode === "trim-end"
+        ? gesture.selectedClipIds ?? [gesture.clipId]
+        : [gesture.clipId];
+    const newlyLocked = gesture.before.find(clip =>
+      protectedGestureIds.includes(clip.id) &&
+      trackIsLocked(clip.track, tracks)
+    );
+    if (newlyLocked) {
       gestureRef.current = null;
       setSnapGuideTime(null);
       cancelTimelineClipRender(gesture.before);
-      setStatus("The track was locked; the active clip gesture was cancelled.");
+      setStatus("A selected track was locked; the group gesture was cancelled.");
       return;
     }
 
@@ -3042,6 +4789,29 @@ export default function VideoStudio() {
 
     const original = gesture.original;
     const deltaSeconds = deltaX / 48;
+
+    if (gesture.mode === "transition") {
+      const transitionOriginal = gesture.beforeById.get(gesture.clipId);
+      if (!transitionOriginal) return;
+
+      const sourceIsStill =
+        (!!transitionOriginal.title || assetsById.get(transitionOriginal.assetId)?.kind === "image");
+
+      const next = applyClipTransitionDrag(
+        gesture.before,
+        gesture.clipId,
+        transitionOriginal.crossDissolveIn ?? 0,
+        deltaX,
+        48,
+        0.1,
+        sourceIsStill,
+        transitionOriginal.transitionInType ?? "cross-dissolve",
+        transitionOriginal.transitionDirection ?? "left"
+      );
+
+      if (next) queueTimelineClipRender(next);
+      return;
+    }
 
     if (gesture.mode === "roll") {
       const rightOriginal = gesture.beforeById.get(gesture.rollRightClipId!);
@@ -3118,6 +4888,224 @@ export default function VideoStudio() {
       return;
     }
 
+    if (gesture.mode === "move" && (gesture.selectedClipIds?.length ?? 0) > 1) {
+      const ids = gesture.selectedClipIds!;
+      const selected = gesture.before.filter(clip => ids.includes(clip.id));
+      if (selected.length > 1) {
+        const earliest = Math.min(...selected.map(clip => clip.start));
+        const bounded = Math.max(-earliest, deltaSeconds);
+        const snapped = snapTimelineTime(
+          original.start + bounded,
+          original.track,
+          original.id,
+          undefined,
+          undefined,
+          ...ids.filter(id => id !== original.id)
+        );
+        const delta = Math.max(-earliest, snapped - original.start);
+        queueTimelineClipRender(moveClipGroup(gesture.before, ids, delta));
+        return;
+      }
+    }
+
+    if (
+      gesture.mode === "trim-start" &&
+      (gesture.selectedClipIds?.length ?? 0) > 1
+    ) {
+      const ids = gesture.selectedClipIds ?? [];
+      const selected = gesture.before.filter(clip => ids.includes(clip.id));
+      if (selected.length < 2) return;
+
+      const snappedStart = snapTimelineTime(
+        original.start + deltaSeconds,
+        original.track,
+        original.id,
+        ...ids.filter(id => id !== original.id)
+      );
+      const requestedDelta = snappedStart - original.start;
+
+      const minimumDelta = Math.max(
+        ...selected.map(clip => rippleEnabled
+          ? -clip.sourceStart
+          : Math.max(-clip.start, -clip.sourceStart))
+      );
+      const maximumDelta = Math.min(
+        ...selected.map(clip => {
+          const nestedSequence = clip.nestedSequenceId
+            ? nestedSequences.find(sequence => sequence.id === clip.nestedSequenceId)
+            : undefined;
+          const nestedSourceRemaining = clip.nestedSequenceId
+            ? nestedSequence && Number.isFinite(nestedSequence.duration)
+              ? Math.max(0, nestedSequence.duration - clip.sourceStart - 0.1)
+              : 0
+            : Infinity;
+          return Math.min(clip.duration - 0.1, nestedSourceRemaining);
+        })
+      );
+
+      if (maximumDelta < minimumDelta) {
+        queueTimelineClipRender(gesture.before);
+        return;
+      }
+
+      const sharedDelta = Math.max(
+        minimumDelta,
+        Math.min(maximumDelta, requestedDelta)
+      );
+      const selectedIds = new Set(selected.map(clip => clip.id));
+      const epsilon = 0.0001;
+      const endsByTrack = new Map<number, number[]>();
+
+      for (const clip of selected) {
+        const ends = endsByTrack.get(clip.track) ?? [];
+        ends.push(clip.start + clip.duration);
+        endsByTrack.set(clip.track, ends);
+      }
+
+      const uniqueEnds = (values: number[]) =>
+        values
+          .sort((a, b) => a - b)
+          .filter((value, index, ordered) =>
+            index === 0 || Math.abs(value - ordered[index - 1]) > epsilon
+          );
+
+      for (const [trackId, ends] of endsByTrack) {
+        endsByTrack.set(trackId, uniqueEnds(ends));
+      }
+      const allEnds = uniqueEnds(
+        selected.map(clip => clip.start + clip.duration)
+      );
+
+      const next = gesture.before.map(clip => {
+        if (selectedIds.has(clip.id)) {
+          return {
+            ...clip,
+            ...(!rippleEnabled
+              ? { start: Math.max(0, clip.start + sharedDelta) }
+              : {}),
+            sourceStart: Math.max(0, clip.sourceStart + sharedDelta),
+            duration: Math.max(0.1, clip.duration - sharedDelta)
+          };
+        }
+
+        if (!rippleEnabled || trackIsLocked(clip.track, tracks)) return clip;
+
+        const boundaries = rippleScope === "all"
+          ? allEnds
+          : endsByTrack.get(clip.track) ?? [];
+        const shifts = boundaries.filter(
+          end => clip.start >= end - epsilon
+        ).length;
+
+        return shifts > 0
+          ? { ...clip, start: Math.max(0, clip.start - sharedDelta * shifts) }
+          : clip;
+      });
+
+      queueTimelineClipRender(next);
+      return;
+    }
+
+    if (
+      gesture.mode === "trim-end" &&
+      (gesture.selectedClipIds?.length ?? 0) > 1
+    ) {
+      const ids = gesture.selectedClipIds ?? [];
+      const selected = gesture.before.filter(clip => ids.includes(clip.id));
+      if (selected.length < 2) return;
+
+      const originalEnd = original.start + original.duration;
+      const proposedEnd = originalEnd + deltaSeconds;
+      const snappedEnd = snapTimelineTime(
+        proposedEnd,
+        original.track,
+        ids.filter(id => id !== original.id)[0],
+        ids.filter(id => id !== original.id)[1],
+        ...ids.filter(id => id !== original.id).slice(2)
+      );
+      const requestedDelta = snappedEnd - originalEnd;
+
+      const minimumDelta = Math.max(
+        ...selected.map(clip => 0.1 - clip.duration)
+      );
+      const maximumDelta = Math.min(
+        ...selected.map(clip => {
+          const asset = assetsById.get(clip.assetId);
+          const nestedSequence = clip.nestedSequenceId
+            ? nestedSequences.find(sequence => sequence.id === clip.nestedSequenceId)
+            : undefined;
+          const maximumDuration = clip.nestedSequenceId
+            ? nestedSequence && Number.isFinite(nestedSequence.duration)
+              ? Math.max(0.1, nestedSequence.duration - clip.sourceStart)
+              : clip.duration
+            : asset && asset.duration > 0
+              ? Math.max(0.1, asset.duration - clip.sourceStart)
+              : Infinity;
+          return maximumDuration - clip.duration;
+        })
+      );
+
+      if (maximumDelta < minimumDelta) {
+        queueTimelineClipRender(gesture.before);
+        return;
+      }
+
+      const sharedDelta = Math.max(
+        minimumDelta,
+        Math.min(maximumDelta, requestedDelta)
+      );
+      const epsilon = 0.0001;
+      const selectedIds = new Set(selected.map(clip => clip.id));
+      const endsByTrack = new Map<number, number[]>();
+
+      for (const clip of selected) {
+        const ends = endsByTrack.get(clip.track) ?? [];
+        ends.push(clip.start + clip.duration);
+        endsByTrack.set(clip.track, ends);
+      }
+
+      const uniqueEnds = (values: number[]) =>
+        values
+          .sort((a, b) => a - b)
+          .filter((value, index, ordered) =>
+            index === 0 || Math.abs(value - ordered[index - 1]) > epsilon
+          );
+
+      for (const [trackId, ends] of endsByTrack) {
+        endsByTrack.set(trackId, uniqueEnds(ends));
+      }
+      const allEnds = uniqueEnds(
+        selected.map(clip => clip.start + clip.duration)
+      );
+
+      const next = gesture.before.map(clip => {
+        if (selectedIds.has(clip.id)) {
+          return {
+            ...clip,
+            duration: Math.max(0.1, clip.duration + sharedDelta)
+          };
+        }
+
+        if (!rippleEnabled || trackIsLocked(clip.track, tracks)) {
+          return clip;
+        }
+
+        const boundaries = rippleScope === "all"
+          ? allEnds
+          : endsByTrack.get(clip.track) ?? [];
+        const shifts = boundaries.filter(
+          end => clip.start >= end - epsilon
+        ).length;
+
+        return shifts > 0
+          ? { ...clip, start: Math.max(0, clip.start + sharedDelta * shifts) }
+          : clip;
+      });
+
+      queueTimelineClipRender(next);
+      return;
+    }
+
     let updated: Clip = { ...original };
 
     if (gesture.mode === "volume") {
@@ -3167,12 +5155,24 @@ export default function VideoStudio() {
       setActiveTrackId(destinationId);
     } else if (gesture.mode === "trim-start") {
       const fixedEnd = original.start + original.duration;
+      const nestedSequence = original.nestedSequenceId
+        ? nestedSequences.find(sequence => sequence.id === original.nestedSequenceId)
+        : undefined;
+      const maximumSourceAdvance = original.nestedSequenceId
+        ? nestedSequence && Number.isFinite(nestedSequence.duration)
+          ? Math.max(0, nestedSequence.duration - original.sourceStart - 0.1)
+          : 0
+        : Infinity;
+      const maximumStart = Math.min(
+        fixedEnd - 0.1,
+        original.start + maximumSourceAdvance
+      );
       const proposed = Math.max(
         0,
-        Math.min(fixedEnd - 0.1, original.start + deltaSeconds)
+        Math.min(maximumStart, original.start + deltaSeconds)
       );
       const snapped = snapTimelineTime(proposed, original.track, original.id);
-      const newStart = Math.max(0, Math.min(fixedEnd - 0.1, snapped));
+      const newStart = Math.max(0, Math.min(maximumStart, snapped));
       const consumed = newStart - original.start;
 
       updated = {
@@ -3183,9 +5183,16 @@ export default function VideoStudio() {
       };
     } else {
       const asset = assetsById.get(original.assetId);
-      const sourceRemaining = asset && asset.duration > 0
-        ? Math.max(0.1, asset.duration - original.sourceStart)
-        : Infinity;
+      const nestedSequence = original.nestedSequenceId
+        ? nestedSequences.find(sequence => sequence.id === original.nestedSequenceId)
+        : undefined;
+      const sourceRemaining = original.nestedSequenceId
+        ? nestedSequence && Number.isFinite(nestedSequence.duration)
+          ? Math.max(0.1, nestedSequence.duration - original.sourceStart)
+          : original.duration
+        : asset && asset.duration > 0
+          ? Math.max(0.1, asset.duration - original.sourceStart)
+          : Infinity;
 
       const proposedEnd = original.start + original.duration + deltaSeconds;
       const snappedEnd = snapTimelineTime(
@@ -3241,7 +5248,7 @@ export default function VideoStudio() {
 
     if (gesture.didMove) {
       const constrainedEditChanged =
-        !["roll", "slip", "slide"].includes(gesture.mode) ||
+        !["roll", "slip", "slide", "transition"].includes(gesture.mode) ||
         gesture.before.some(beforeClip => {
           const afterClip = clipsRef.current.find(
             clip => clip.id === beforeClip.id
@@ -3278,7 +5285,12 @@ export default function VideoStudio() {
           setStatus("Slip edit applied. Timeline position and duration are unchanged.");
         } else if (gesture.mode === "slide") {
           setStatus("Slide edit applied. The outer sequence boundaries are unchanged.");
-        } else if (gesture.mode === "trim-end" && rippleEnabled) {
+        } else if (gesture.mode === "transition") {
+          setStatus("Cross-dissolve duration adjusted.");
+        } else if (
+          (gesture.mode === "trim-start" || gesture.mode === "trim-end") &&
+          rippleEnabled
+        ) {
           setStatus(
             `Ripple trim applied to later clips on ` +
             `${rippleScope === "all" ? "all tracks" : "the current track"}.`
@@ -3302,80 +5314,306 @@ export default function VideoStudio() {
     cancelTimelineClipRender(gesture.before);
   }
 
-  async function exportVideo() {
+  function updateRenderQueue(
+    update: (items: RenderQueueItem[]) => RenderQueueItem[]
+  ) {
+    const next = update(renderQueueRef.current);
+    renderQueueRef.current = next;
+    setRenderQueue(next);
+  }
+
+  async function runRenderQueue() {
+    if (renderQueueRunningRef.current) return;
+
+    renderQueueRunningRef.current = true;
+    setExporting(true);
+
+    try {
+      while (true) {
+        const item = renderQueueRef.current.find(
+          entry => entry.status === "queued"
+        );
+        if (!item) break;
+
+        updateRenderQueue(current => current.map(entry =>
+          entry.id === item.id
+            ? {
+                ...entry,
+                status: "running",
+                progress: 0,
+                error: undefined,
+                jobId: undefined,
+                cancelRequested: false
+              }
+            : entry
+        ));
+        setExportProgress(0);
+        setExportMessage(`Starting ${item.name}…`);
+
+        try {
+          const response = await fetch(`${API}/api/export`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              clips: item.clips,
+              settings: item.settings
+            })
+          });
+          const created = await response.json();
+          if (!response.ok) {
+            throw new Error(created.error || "Could not start export.");
+          }
+
+          updateRenderQueue(current => current.map(entry =>
+            entry.id === item.id
+              ? { ...entry, jobId: created.id }
+              : entry
+          ));
+
+          const latest = renderQueueRef.current.find(
+            entry => entry.id === item.id
+          );
+          if (latest?.cancelRequested) {
+            const cancelResponse = await fetch(
+              `${API}/api/jobs/${encodeURIComponent(created.id)}/cancel`,
+              { method: "POST" }
+            );
+            if (!cancelResponse.ok) {
+              throw new Error("Could not cancel the active export.");
+            }
+          }
+
+          while (true) {
+            await new Promise(resolve => window.setTimeout(resolve, 800));
+
+            const jobResponse = await fetch(
+              `${API}/api/jobs/${encodeURIComponent(created.id)}`
+            );
+            const job = await jobResponse.json();
+            if (!jobResponse.ok) {
+              throw new Error(job.error || "Export status unavailable.");
+            }
+
+            const progress = Number(job.progress) || 0;
+            setExportProgress(progress);
+
+            if (job.status === "completed") {
+              updateRenderQueue(current => current.map(entry =>
+                entry.id === item.id
+                  ? {
+                      ...entry,
+                      status: "completed",
+                      progress: 100,
+                      download: `${API}${job.download}`,
+                      error: undefined
+                    }
+                  : entry
+              ));
+              setExportMessage(`${item.name} completed.`);
+              break;
+            }
+
+            if (job.status === "cancelled") {
+              updateRenderQueue(current => current.map(entry =>
+                entry.id === item.id
+                  ? {
+                      ...entry,
+                      status: "cancelled",
+                      error: undefined
+                    }
+                  : entry
+              ));
+              setExportMessage(`${item.name} was cancelled.`);
+              break;
+            }
+
+            if (job.status === "failed") {
+              throw new Error(job.error || "FFmpeg export failed.");
+            }
+
+            setExportMessage(
+              job.status === "cancelling"
+                ? `Cancelling ${item.name}…`
+                : `Rendering ${item.name}… ${progress}%`
+            );
+            updateRenderQueue(current => current.map(entry =>
+              entry.id === item.id
+                ? { ...entry, progress }
+                : entry
+            ));
+          }
+        } catch (error) {
+          const message = error instanceof Error
+            ? error.message
+            : "Export failed.";
+          const latest = renderQueueRef.current.find(
+            entry => entry.id === item.id
+          );
+          updateRenderQueue(current => current.map(entry =>
+            entry.id === item.id
+              ? {
+                  ...entry,
+                  status: latest?.status === "cancelling" ||
+                    latest?.cancelRequested ? "cancelled" : "failed",
+                  error: latest?.status === "cancelling" ||
+                    latest?.cancelRequested ? undefined : message
+                }
+              : entry
+          ));
+          setExportMessage(
+            latest?.status === "cancelling"
+              ? `${item.name} was cancelled.`
+              : `${item.name} failed: ${message}`
+          );
+        }
+      }
+    } finally {
+      renderQueueRunningRef.current = false;
+      setExporting(false);
+      setExportProgress(0);
+      if (!renderQueueRef.current.some(entry => entry.status === "queued")) {
+        setExportMessage("Render queue is idle.");
+      }
+    }
+  }
+
+  function addExportToQueue() {
+    if (editingNestedSequenceId) {
+      setExportMessage("Return to the parent timeline before exporting the complete project.");
+      return;
+    }
+
     if (!clips.length) {
       setExportMessage("Add clips to the timeline before exporting.");
       return;
     }
 
-    setExporting(true);
-    setExportProgress(0);
-    setExportMessage("Preparing export…");
-
-    try {
-      const response = await fetch(`${API}/api/export`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          clips: clips.map(clip => ({
-            assetId: clip.assetId,
-            start: clip.start,
-            duration: clip.duration,
-            sourceStart: clip.sourceStart,
-            track: clip.track,
-            volume: clip.volume,
-            includeAudio: clip.includeAudio,
-            role: clip.role,
-            keyframes: clip.keyframes || []
-          })),
-          settings
-        })
-      });
-
-      const created = await response.json();
-      if (!response.ok) throw new Error(created.error || "Could not start export.");
-
-      const audioStatus = created.audioMode === "copy"
-        ? "Original AAC copied without re-encoding."
-        : created.audioMode === "aac"
-          ? "Audio processed and encoded as AAC."
-          : "No audio stream.";
-      setExportMessage(
-        `Encoding with ${created.encoder}${created.hardware ? " (GPU)" : " (CPU)"}. ${audioStatus}`
-      );
-
-      for (;;) {
-        await new Promise(resolve => window.setTimeout(resolve, 1000));
-
-        const jobResponse = await fetch(`${API}/api/jobs/${created.id}`);
-        const job = await jobResponse.json();
-        if (!jobResponse.ok) throw new Error(job.error || "Export status unavailable.");
-
-        setExportProgress(job.progress || 0);
-
-        if (job.status === "completed") {
-          setExportMessage("Export complete. Downloading video…");
-          const link = document.createElement("a");
-          link.href = `${API}${job.download}`;
-          link.download = "KatZ Studio-video.mp4";
-          document.body.appendChild(link);
-          link.click();
-          link.remove();
-          setExportMessage("Export complete.");
-          break;
-        }
-
-        if (job.status === "failed") {
-          throw new Error(job.error || "FFmpeg export failed.");
-        }
-
-        setExportMessage(`Rendering… ${job.progress || 0}%`);
-      }
-    } catch (error) {
-      setExportMessage(error instanceof Error ? error.message : "Export failed.");
-    } finally {
-      setExporting(false);
+    const exportClips = flattenNestedTimelineClips(
+      clips,
+      tracks,
+      nestedSequences,
+      { strict: true }
+    );
+    if (!exportClips.length) {
+      setExportMessage("The current timeline contains no exportable media clips.");
+      return;
     }
+
+    const clipPayload = exportClips.map(clip => ({
+      assetId: clip.assetId,
+      start: clip.start,
+      duration: clip.duration,
+      sourceStart: clip.sourceStart,
+      track: clip.track,
+      volume: clip.volume,
+      includeAudio: clip.includeAudio,
+      role: clip.role,
+      title: clip.title,
+      effects: clip.effects,
+      inheritedEffects: clip.inheritedEffects || [],
+      effectKeyframes: clip.effectKeyframes || [],
+      inheritedEffectAnimations: clip.inheritedEffectAnimations || [],
+      fadeIn: clip.fadeIn ?? 0,
+      fadeOut: clip.fadeOut ?? 0,
+      crossDissolveIn: clip.crossDissolveIn ?? 0,
+      transitionInType: clip.transitionInType ?? "cross-dissolve",
+      transitionDirection: clip.transitionDirection ?? "left",
+      transitionOutType: clip.transitionOutType,
+      transitionOutDuration: clip.transitionOutDuration ?? 0,
+      inheritedCrossDissolves: clip.inheritedCrossDissolves || [],
+      inheritedClipTransitions: clip.inheritedClipTransitions || [],
+      keyframes: clip.keyframes || [],
+      inheritedAnimations: clip.inheritedAnimations || [],
+      inheritedVolumeScale: clip.inheritedVolumeScale ?? 1
+    }));
+
+    const savedName = savedExportPresets.find(
+      item => item.id === selectedSavedPresetId
+    )?.name;
+    const name = savedName
+      ? `${savedName} · ${settings.width}×${settings.height}`
+      : `${settings.width}×${settings.height} · ${settings.fps} fps · ${settings.codec.toUpperCase()}`;
+
+    const snapshot = createRenderSnapshot(clipPayload, settings);
+    const item: RenderQueueItem = {
+      id: uid(),
+      name,
+      ...snapshot,
+      status: "queued",
+      progress: 0
+    };
+
+    updateRenderQueue(current => [...current, item]);
+    setExportMessage(`Added ${item.name} to the render queue.`);
+    void runRenderQueue();
+  }
+
+  async function cancelRenderQueueItem(itemId: string) {
+    const item = renderQueueRef.current.find(entry => entry.id === itemId);
+    if (!item) return;
+
+    if (item.status === "queued") {
+      updateRenderQueue(current => current.map(entry =>
+        entry.id === itemId
+          ? { ...entry, status: "cancelled" }
+          : entry
+      ));
+      return;
+    }
+
+    if (item.status !== "running" && item.status !== "cancelling") return;
+
+    updateRenderQueue(current => current.map(entry =>
+      entry.id === itemId
+        ? { ...entry, status: "cancelling", cancelRequested: true }
+        : entry
+    ));
+
+    if (item.jobId) {
+      try {
+        const response = await fetch(
+          `${API}/api/jobs/${encodeURIComponent(item.jobId)}/cancel`,
+          { method: "POST" }
+        );
+        const data = await response.json();
+        if (!response.ok) {
+          throw new Error(data.error || "Could not cancel export.");
+        }
+      } catch (error) {
+        setExportMessage(
+          error instanceof Error ? error.message : "Could not cancel export."
+        );
+      }
+    }
+  }
+
+  function retryRenderQueueItem(itemId: string) {
+    updateRenderQueue(current => current.map(entry =>
+      entry.id === itemId
+        ? {
+            ...entry,
+            status: "queued",
+            progress: 0,
+            jobId: undefined,
+            download: undefined,
+            error: undefined,
+            cancelRequested: false
+          }
+        : entry
+    ));
+    void runRenderQueue();
+  }
+
+  function removeRenderQueueItem(itemId: string) {
+    const item = renderQueueRef.current.find(entry => entry.id === itemId);
+    if (!item || ["running", "cancelling"].includes(item.status)) return;
+    updateRenderQueue(current => current.filter(entry => entry.id !== itemId));
+  }
+
+  function clearFinishedRenderQueue() {
+    updateRenderQueue(current => current.filter(entry =>
+      !["completed", "failed", "cancelled"].includes(entry.status)
+    ));
   }
 
   function seekFromRuler(event: ReactPointerEvent<HTMLDivElement>) {
@@ -3526,13 +5764,25 @@ export default function VideoStudio() {
           <span className={`vs-connection ${health?.ok ? "online" : "offline"}`}>
             <span /> {health?.ok ? "FFmpeg connected" : "Service offline"}
           </span>
+          <button
+            className="vs-button"
+            onClick={addTitleClip}
+            title="Add an editable text title at the playhead"
+          >
+            <Type size={16}/>
+            Title
+          </button>
           <button className="vs-button" onClick={() => fileInput.current?.click()} disabled={busy}>
             {busy ? <Loader2 className="vs-spin" size={16} /> : <Upload size={16} />}
             Import media
           </button>
-          <button className="vs-button vs-primary" onClick={() => void exportVideo()} disabled={exporting || !clips.length}>
-            {exporting ? <Loader2 className="vs-spin" size={16} /> : <Download size={16} />}
-            {exporting ? "Exporting…" : "Export"}
+          <button
+            className="vs-button vs-primary"
+            onClick={addExportToQueue}
+            disabled={!clips.length || !!editingNestedSequenceId}
+          >
+            <Download size={16} />
+            Queue export
           </button>
           <input
             ref={fileInput}
@@ -3726,6 +5976,31 @@ export default function VideoStudio() {
                     </span>
                     <span>{sizeLabel(asset.size)}{asset.width ? ` · ${asset.width}×${asset.height}` : ""}</span>
                   </div>
+                  {asset.kind === "video" && (
+                    <button
+                      type="button"
+                      className="vs-proxy-button"
+                      title="Generate a smaller H.264 preview copy"
+                      aria-label={`Generate preview proxy for ${asset.name}`}
+                      disabled={
+                        busy ||
+                        asset.proxyStatus === "ready" ||
+                        proxyGeneratingIds.includes(asset.id)
+                      }
+                      onClick={event => {
+                        event.stopPropagation();
+                        void generateProxy(asset);
+                      }}
+                    >
+                      {asset.proxyStatus === "ready"
+                        ? "Proxy ready"
+                        : proxyGeneratingIds.includes(asset.id)
+                          ? `${Math.round(asset.proxyProgress ?? 0)}%`
+                          : asset.proxyStatus === "generating"
+                            ? "Resume proxy"
+                            : "Make proxy"}
+                    </button>
+                  )}
                   <button
                     className="vs-remove-media"
                     title={`Remove ${asset.name} from local media storage`}
@@ -3749,29 +6024,210 @@ export default function VideoStudio() {
           <div className="vs-library-footer">{assets.length} media item(s) · {sizeLabel(totalStorageBytes)} managed locally</div>
         </aside>
 
-        <section className="vs-edit-area">
+        <section ref={editAreaRef} className={`vs-edit-area${previewMaximized ? " vs-preview-maximized" : ""}`}>
           <div className="vs-preview-panel">
-            <div className="vs-panel-heading">
+            <div className="vs-panel-heading vs-preview-heading">
               <span>Preview</span>
-              <span className="vs-timecode">{timeLabel(playhead)}</span>
+              <div className="vs-preview-heading-tools">
+                <span className="vs-timecode">{timeLabel(playhead)}</span>
+                <div className="vs-preview-zoom-controls">
+                  <button
+                    type="button"
+                    title="Zoom out"
+                    aria-label="Zoom out"
+                    disabled={previewZoom <= 25}
+                    onClick={() => setPreviewZoom(value => Math.max(25, value - 25))}
+                  >
+                    <ZoomOut size={14}/>
+                  </button>
+                  <input
+                    className="vs-preview-zoom-slider"
+                    type="range"
+                    min="25"
+                    max="200"
+                    step="25"
+                    value={previewZoom}
+                    aria-label="Preview zoom"
+                    aria-valuetext={`${previewZoom}%`}
+                    onChange={event => setPreviewZoom(Number(event.target.value))}
+                  />
+                  <span className="vs-preview-zoom-value">{previewZoom}%</span>
+                  <button
+                    type="button"
+                    title="Zoom in"
+                    aria-label="Zoom in"
+                    disabled={previewZoom >= 200}
+                    onClick={() => setPreviewZoom(value => Math.min(200, value + 25))}
+                  >
+                    <ZoomIn size={14}/>
+                  </button>
+                  <button
+                    type="button"
+                    className="vs-preview-fit-button"
+                    title="Fit preview to panel"
+                    onClick={() => setPreviewZoom(100)}
+                  >
+                    Fit
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="vs-preview-maximize-button"
+                  title={previewMaximized ? "Restore editing layout (Esc)" : "Maximize preview"}
+                  aria-label={previewMaximized ? "Restore editing layout" : "Maximize preview"}
+                  aria-pressed={previewMaximized}
+                  onClick={() => setPreviewMaximized(value => !value)}
+                >
+                  {previewMaximized
+                    ? <Minimize2 size={15}/>
+                    : <Maximize2 size={15}/>}
+                </button>
+              </div>
             </div>
-            <div className="vs-preview-stage">
+            <div className="vs-preview-stage" ref={previewStageRef}>
+              <svg className="vs-color-filter-defs" aria-hidden="true" focusable="false">
+                <defs>
+                  {previewColorFilterClips.map(clip => {
+                    const localTime = Math.max(
+                      0,
+                      Math.min(clip.duration, playhead - clip.start)
+                    );
+                    return (
+                      <filter
+                        key={clip.id}
+                        id={colorFilterId(clip.id)}
+                        colorInterpolationFilters="sRGB"
+                        x="-15%"
+                        y="-15%"
+                        width="130%"
+                        height="130%"
+                      >
+                        <feColorMatrix
+                          type="matrix"
+                          values={clipColorMatrix(clip, localTime)}
+                        />
+                      </filter>
+                    );
+                  })}
+                </defs>
+              </svg>
+              <div
+                className="vs-preview-zoom-viewport"
+                style={{ transform: `scale(${previewZoom / 100})` }}
+              >
               {!health?.ok ? (
                 <div className="vs-preview-empty">
                   <Film size={35}/>
                   <strong>Video service not connected</strong>
                   <span>Start the FFmpeg service in Terminal 1.</span>
                 </div>
+              ) : activeNestedPreviewSequence && !activeVisual && !activeAudio ? (
+                <div className="vs-preview-empty">
+                  <Film size={35}/>
+                  <strong>{activeNestedPreviewSequence.name}</strong>
+                  <span>No child media is active at this playhead position, or this nested clip uses an effect or trim that is not supported in preview yet.</span>
+                </div>
+              ) : activeVisualClips.length > 0 ? (
+                <div className="vs-preview-composite">
+                  {activeVisualClips.map((clip, index) => {
+                    const layerAsset = assetsById.get(clip.assetId);
+                    if (!clip.title && (
+                      !layerAsset ||
+                      (layerAsset.kind !== "video" && layerAsset.kind !== "image")
+                    )) return null;
+
+                    const localTime = Math.max(
+                      0,
+                      Math.min(clip.duration, playhead - clip.start)
+                    );
+                    const animation = evaluateClipAnimation(clip, localTime);
+
+                    const layerStyle = {
+                      zIndex: index + 1,
+                      transform: `translate(${animation.x}%, ${animation.y}%) scale(${animation.scale})`,
+                      opacity: animation.opacity,
+                      filter: `${clipEffectsCss(clip, localTime)} url(#${colorFilterId(clip.id)})`,
+                      clipPath: animation.clipPath,
+                      transformOrigin: "center center" as const
+                    };
+
+                    if (clip.title) {
+                      const title = clip.title;
+                      return (
+                        <div
+                          key={clip.id}
+                          className="vs-title-layer"
+                          style={{
+                            ...layerStyle,
+                            justifyContent: title.align === "left"
+                              ? "flex-start"
+                              : title.align === "right" ? "flex-end" : "center",
+                            alignItems: title.verticalAlign === "top"
+                              ? "flex-start"
+                              : title.verticalAlign === "bottom" ? "flex-end" : "center"
+                          }}
+                        >
+                          <div
+                            className="vs-title-text"
+                            style={{
+                              color: title.color,
+                              fontFamily: title.fontFamily,
+                              fontSize: `${Math.max(14, title.fontSize * 4.2)}px`,
+                              textAlign: title.align,
+                              backgroundColor: title.backgroundEnabled
+                                ? title.backgroundColor
+                                : "transparent"
+                            }}
+                          >
+                            {title.text}
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    if (!layerAsset) return null;
+
+                    return layerAsset.kind === "video" ? (
+                      <video
+                        key={clip.id}
+                        ref={getVideoPreviewRef(clip.id)}
+                        src={assetUrl(layerAsset, true)}
+                        style={layerStyle}
+                        data-scope-color-matrix={clipColorMatrix(clip, localTime)}
+                        muted
+                        playsInline
+                        preload="auto"
+                        onPlay={() => setPlaying(true)}
+                      />
+                    ) : (
+                      <img
+                        key={clip.id}
+                        src={assetUrl(layerAsset)}
+                        alt={layerAsset.name}
+                        style={layerStyle}
+                        data-scope-color-matrix={clipColorMatrix(clip, localTime)}
+                      />
+                    );
+                  })}
+                </div>
               ) : previewAsset?.kind === "video" ? (
                 <video
                   ref={videoPreviewRef}
                   key={previewAsset.id}
-                  src={assetUrl(previewAsset)}
+                  src={assetUrl(previewAsset, true)}
                   style={{
                     transform: `translate(${previewAnimation.x}%, ${previewAnimation.y}%) scale(${previewAnimation.scale})`,
                     opacity: previewAnimation.opacity,
+                    filter: previewClip
+                      ? `${clipEffectsCss(previewClip, playhead - previewClip.start)} url(#${colorFilterId(previewClip.id)})`
+                      : "none",
                     transformOrigin: "center center"
                   }}
+                  data-scope-color-matrix={
+                    previewClip
+                      ? clipColorMatrix(previewClip, playhead - previewClip.start)
+                      : undefined
+                  }
                   muted
                   playsInline
                   preload="auto"
@@ -3784,8 +6240,16 @@ export default function VideoStudio() {
                   style={{
                     transform: `translate(${previewAnimation.x}%, ${previewAnimation.y}%) scale(${previewAnimation.scale})`,
                     opacity: previewAnimation.opacity,
+                    filter: previewClip
+                      ? `${clipEffectsCss(previewClip, playhead - previewClip.start)} url(#${colorFilterId(previewClip.id)})`
+                      : "none",
                     transformOrigin: "center center"
                   }}
+                  data-scope-color-matrix={
+                    previewClip
+                      ? clipColorMatrix(previewClip, playhead - previewClip.start)
+                      : undefined
+                  }
                 />
               ) : previewAsset?.kind === "audio" ? (
                 <div className="vs-audio-preview">
@@ -3815,7 +6279,9 @@ export default function VideoStudio() {
                   style={{ display: "none" }}
                 />
               )}
+              </div>
             </div>
+            <VideoScopes stageRef={previewStageRef} playing={playing}/>
             <div className="vs-play-controls">
               <button onClick={() => setPlayhead(0)} title="Go to start"><RefreshCw size={15}/></button>
               <button onClick={() => setPlaying(value => !value)} title={playing ? "Pause timeline" : "Play timeline"}>
@@ -3850,7 +6316,8 @@ export default function VideoStudio() {
           <div
             className="vs-timeline-resize-handle"
             role="separator"
-            aria-label="Resize timeline panel"
+            aria-label="Resize preview and timeline panels"
+            title="Drag to resize the preview and timeline"
             aria-orientation="horizontal"
             aria-valuemin={190}
             aria-valuenow={timelineHeight}
@@ -3884,7 +6351,9 @@ export default function VideoStudio() {
             style={{ flex: `0 0 ${timelineHeight}px` }}
           >
             <div className="vs-panel-heading">
-              <span>Timeline</span>
+              <span>{editingNestedSequenceId
+                ? `Nested: ${nestedSequences.find(sequence => sequence.id === editingNestedSequenceId)?.name ?? "Sequence"}`
+                : "Timeline"}</span>
               <div className="vs-timeline-actions">
                 <button
                   type="button"
@@ -4013,6 +6482,50 @@ export default function VideoStudio() {
                 <button type="button" onClick={() => createTrack("audio")} title="Add audio track">
                   <Plus size={14}/> Audio
                 </button>
+                <button
+                  type="button"
+                  disabled={selectedTimelineClips.length < 2 || selectedTimelineClipsLocked}
+                  onClick={groupSelectedClips}
+                  title="Group selected clips"
+                >
+                  Group
+                </button>
+                <button
+                  type="button"
+                  disabled={!selectedTimelineHasGroup || selectedTimelineClipsLocked}
+                  onClick={ungroupSelectedClips}
+                  title="Ungroup selected clips"
+                >
+                  Ungroup
+                </button>
+                <button
+                  type="button"
+                  disabled={!!editingNestedSequenceId || selectedTimelineClips.length < 2 || selectedTimelineClipsLocked}
+                  onClick={createNestedSequence}
+                  title="Replace the selected clips with one editable nested sequence"
+                >
+                  Make Nested
+                </button>
+                <button
+                  type="button"
+                  disabled={!!editingNestedSequenceId || !selectedClip?.nestedSequenceId}
+                  onClick={() => {
+                    if (selectedClip?.nestedSequenceId) {
+                      openNestedSequence(selectedClip.nestedSequenceId);
+                    }
+                  }}
+                  title="Open the selected nested sequence for editing"
+                >
+                  Open Nested
+                </button>
+                <button
+                  type="button"
+                  disabled={!editingNestedSequenceId}
+                  onClick={returnToParentSequence}
+                  title="Save nested edits and return to the parent timeline"
+                >
+                  Return to Parent
+                </button>
                 <button disabled={!selectedClip || selectedClipLocked} onClick={splitSelectedClip} title="Split selected clip at playhead · S"><Scissors size={15}/> Split</button>
                 <button
                   type="button"
@@ -4021,6 +6534,22 @@ export default function VideoStudio() {
                   title="Copy selected clip · Ctrl/Cmd+C"
                 >
                   <Copy size={15}/> Copy
+                </button>
+                <button
+                  type="button"
+                  disabled={!selectedClip || selectedTimelineClipsLocked}
+                  onClick={cutSelectedClip}
+                  title="Cut selected clips · Ctrl/Cmd+X"
+                >
+                  <Scissors size={15}/> Cut
+                </button>
+                <button
+                  type="button"
+                  disabled={!selectedClip || selectedTimelineClipsLocked}
+                  onClick={deleteSelectedClip}
+                  title="Delete selected clips · Delete/Backspace"
+                >
+                  <Trash2 size={15}/> Delete
                 </button>
                 <button
                   type="button"
@@ -4116,7 +6645,7 @@ export default function VideoStudio() {
           {selectedClip && selectedClipAsset ? (
             <div className="vs-inspector-content">
               <div className="vs-inspector-name">
-                <MediaIcon kind={selectedClipAsset.kind}/>
+                {selectedClip.title ? <Type size={16}/> : <MediaIcon kind={selectedClipAsset.kind}/>}
                 <strong title={selectedClipAsset.name}>{selectedClipAsset.name}</strong>
               </div>
 
@@ -4148,10 +6677,378 @@ export default function VideoStudio() {
                 <input type="number" min="0.1" step="0.1" disabled={selectedClipLocked} value={selectedClip.duration}
                   onChange={event => updateClip(selectedClip.id, { duration: Math.max(0.1, Number(event.target.value) || 0.1) })}/>
               </label>
-              <label>Source in-point (seconds)
-                <input type="number" min="0" step="0.1" disabled={selectedClipLocked} value={selectedClip.sourceStart}
-                  onChange={event => updateClip(selectedClip.id, { sourceStart: Math.max(0, Number(event.target.value) || 0) })}/>
-              </label>
+              {selectedClip.title && (
+                <div className="vs-title-inspector">
+                  <label>Title text
+                    <textarea
+                      rows={4}
+                      maxLength={2000}
+                      disabled={selectedClipLocked}
+                      value={selectedClip.title.text}
+                      onChange={event => updateClip(selectedClip.id, {
+                        title: { ...selectedClip.title!, text: event.target.value }
+                      })}
+                    />
+                  </label>
+                  <label>Font
+                    <select
+                      disabled={selectedClipLocked}
+                      value={selectedClip.title.fontFamily}
+                      onChange={event => updateClip(selectedClip.id, {
+                        title: {
+                          ...selectedClip.title!,
+                          fontFamily: event.target.value as TitleClipSettings["fontFamily"]
+                        }
+                      })}
+                    >
+                      <option value="DejaVu Sans">DejaVu Sans</option>
+                      <option value="DejaVu Serif">DejaVu Serif</option>
+                      <option value="DejaVu Sans Mono">DejaVu Sans Mono</option>
+                    </select>
+                  </label>
+                  <label>Text size (% of frame height)
+                    <input
+                      type="number"
+                      min="2"
+                      max="35"
+                      step="0.5"
+                      disabled={selectedClipLocked}
+                      value={selectedClip.title.fontSize}
+                      onChange={event => updateClip(selectedClip.id, {
+                        title: {
+                          ...selectedClip.title!,
+                          fontSize: Math.max(2, Math.min(35, Number(event.target.value) || 2))
+                        }
+                      })}
+                    />
+                  </label>
+                  <label>Text color
+                    <input
+                      type="color"
+                      disabled={selectedClipLocked}
+                      value={selectedClip.title.color}
+                      onChange={event => updateClip(selectedClip.id, {
+                        title: { ...selectedClip.title!, color: event.target.value }
+                      })}
+                    />
+                  </label>
+                  <label>Horizontal alignment
+                    <select
+                      disabled={selectedClipLocked}
+                      value={selectedClip.title.align}
+                      onChange={event => updateClip(selectedClip.id, {
+                        title: {
+                          ...selectedClip.title!,
+                          align: event.target.value as TitleClipSettings["align"]
+                        }
+                      })}
+                    >
+                      <option value="left">Left</option>
+                      <option value="center">Center</option>
+                      <option value="right">Right</option>
+                    </select>
+                  </label>
+                  <label>Vertical position
+                    <select
+                      disabled={selectedClipLocked}
+                      value={selectedClip.title.verticalAlign}
+                      onChange={event => updateClip(selectedClip.id, {
+                        title: {
+                          ...selectedClip.title!,
+                          verticalAlign: event.target.value as TitleClipSettings["verticalAlign"]
+                        }
+                      })}
+                    >
+                      <option value="top">Top</option>
+                      <option value="center">Center</option>
+                      <option value="bottom">Bottom</option>
+                    </select>
+                  </label>
+                  <label className="vs-checkbox">
+                    <input
+                      type="checkbox"
+                      disabled={selectedClipLocked}
+                      checked={selectedClip.title.backgroundEnabled}
+                      onChange={event => updateClip(selectedClip.id, {
+                        title: {
+                          ...selectedClip.title!,
+                          backgroundEnabled: event.target.checked
+                        }
+                      })}
+                    />
+                    Background box
+                  </label>
+                  {selectedClip.title.backgroundEnabled && (
+                    <label>Background color
+                      <input
+                        type="color"
+                        disabled={selectedClipLocked}
+                        value={selectedClip.title.backgroundColor}
+                        onChange={event => updateClip(selectedClip.id, {
+                          title: { ...selectedClip.title!, backgroundColor: event.target.value }
+                        })}
+                      />
+                    </label>
+                  )}
+                </div>
+              )}
+              {selectedClipAsset.kind !== "audio" && selectedClip.role !== "audio" && (
+                <div className="vs-effects-inspector">
+                  <div className="vs-effects-heading">
+                    <strong>Clip effects</strong>
+                    <button
+                      type="button"
+                      disabled={
+                        selectedClipLocked ||
+                        (!selectedClip.effects && !selectedClip.effectKeyframes?.length)
+                      }
+                      onClick={() => resetClipEffects(selectedClip.id)}
+                    >
+                      Reset
+                    </button>
+                  </div>
+                  <div className="vs-keyframe-toolbar">
+                    <button
+                      type="button"
+                      disabled={selectedClipLocked}
+                      onClick={() => upsertSelectedEffectKeyframe()}
+                    >◆ Add / update effect keyframe</button>
+                    <button
+                      type="button"
+                      disabled={!selectedEffectKeyframe || selectedClipLocked}
+                      onClick={() => removeSelectedEffectKeyframe()}
+                    >Remove current</button>
+                    <label className="vs-keyframe-easing">
+                      <span>Effect easing</span>
+                      <select
+                        value={selectedEffectKeyframe?.easing ?? "linear"}
+                        disabled={!selectedEffectKeyframe || selectedClipLocked}
+                        onChange={event =>
+                          updateSelectedEffectKeyframeEasing(
+                            event.target.value as KeyframeEasing
+                          )
+                        }
+                      >
+                        {KEYFRAME_EASINGS.map(option => (
+                          <option key={option.value} value={option.value}>
+                            {option.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <label>Brightness (-100 to 100)
+                    <input type="number" min="-100" max="100" step="1"
+                      disabled={selectedClipLocked}
+                      value={Number(selectedEffectValues.brightness.toFixed(2))}
+                      onChange={event => updateClipEffect(
+                        selectedClip.id, "brightness", Number(event.currentTarget.value)
+                      )}
+                    />
+                  </label>
+                  <label>Contrast (0 to 200%)
+                    <input type="number" min="0" max="200" step="1"
+                      disabled={selectedClipLocked}
+                      value={Number(selectedEffectValues.contrast.toFixed(2))}
+                      onChange={event => updateClipEffect(
+                        selectedClip.id, "contrast", Number(event.currentTarget.value)
+                      )}
+                    />
+                  </label>
+                  <label>Saturation (0 to 200%)
+                    <input type="number" min="0" max="200" step="1"
+                      disabled={selectedClipLocked}
+                      value={Number(selectedEffectValues.saturation.toFixed(2))}
+                      onChange={event => updateClipEffect(
+                        selectedClip.id, "saturation", Number(event.currentTarget.value)
+                      )}
+                    />
+                  </label>
+                  <div className="vs-color-correction-group">
+                    <div className="vs-color-correction-heading">Color correction</div>
+                    <label>Exposure (-5 to +5 stops)
+                      <input type="number" min="-5" max="5" step="0.1"
+                        disabled={selectedClipLocked}
+                        value={Number(selectedEffectValues.exposure.toFixed(2))}
+                        onChange={event => updateClipEffect(
+                          selectedClip.id, "exposure", Number(event.currentTarget.value)
+                        )}
+                      />
+                    </label>
+                    <label>Temperature (cool to warm)
+                      <input type="number" min="-100" max="100" step="1"
+                        disabled={selectedClipLocked}
+                        value={Number(selectedEffectValues.temperature.toFixed(0))}
+                        onChange={event => updateClipEffect(
+                          selectedClip.id, "temperature", Number(event.currentTarget.value)
+                        )}
+                      />
+                    </label>
+                    <label>Tint (green to magenta)
+                      <input type="number" min="-100" max="100" step="1"
+                        disabled={selectedClipLocked}
+                        value={Number(selectedEffectValues.tint.toFixed(0))}
+                        onChange={event => updateClipEffect(
+                          selectedClip.id, "tint", Number(event.currentTarget.value)
+                        )}
+                      />
+                    </label>
+                  </div>
+                  <label>Blur (0 to 20 pixels)
+                    <input type="number" min="0" max="20" step="0.5"
+                      disabled={selectedClipLocked}
+                      value={Number(selectedEffectValues.blur.toFixed(2))}
+                      onChange={event => updateClipEffect(
+                        selectedClip.id, "blur", Number(event.currentTarget.value)
+                      )}
+                    />
+                  </label>
+                  <div className="vs-keyframe-list">
+                    {(selectedClip.effectKeyframes || [])
+                      .slice()
+                      .sort((a, b) => a.time - b.time)
+                      .map((frame, index) => (
+                        <div className="vs-keyframe-row" key={frame.id}>
+                          <button
+                            type="button"
+                            className="vs-keyframe-seek"
+                            onClick={() => {
+                              setPlaying(false);
+                              setPlayhead(selectedClip.start + frame.time);
+                            }}
+                          >◆ {timeLabel(frame.time)}</button>
+                          <span>
+                            B {frame.brightness.toFixed(0)} · C {frame.contrast.toFixed(0)}
+                            {" "}· S {frame.saturation.toFixed(0)}
+                            {" "}· EV {frame.exposure.toFixed(1)}
+                            {" "}· Temp {frame.temperature.toFixed(0)}
+                            {" "}· Tint {frame.tint.toFixed(0)}
+                            {" "}· Blur {frame.blur.toFixed(1)}
+                          </span>
+                          <button
+                            type="button"
+                            className="vs-keyframe-delete"
+                            aria-label={"Delete effect keyframe " + (index + 1)}
+                            disabled={selectedClipLocked}
+                            onClick={() => removeSelectedEffectKeyframe(frame.id)}
+                          >×</button>
+                        </div>
+                      ))}
+                    {(!selectedClip.effectKeyframes || selectedClip.effectKeyframes.length === 0) && (
+                      <div className="vs-keyframe-empty">
+                        Move the playhead and add an effect keyframe to animate these values.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+              {!selectedClip.title && (
+                <label>Source in-point (seconds)
+                  <input type="number" min="0" step="0.1" disabled={selectedClipLocked} value={selectedClip.sourceStart}
+                    onChange={event => updateClip(selectedClip.id, { sourceStart: Math.max(0, Number(event.target.value) || 0) })}/>
+                </label>
+              )}
+              {selectedClipAsset.kind !== "audio" && selectedClip.role !== "audio" && (
+                <>
+                  <label>Fade in (seconds)
+                    <input
+                      type="number"
+                      min="0"
+                      max={selectedClip.duration}
+                      step="0.05"
+                      disabled={selectedClipLocked}
+                      value={selectedClip.fadeIn ?? 0}
+                      onChange={event => updateClip(selectedClip.id, {
+                        fadeIn: Math.max(
+                          0,
+                          Math.min(selectedClip.duration, Number(event.target.value) || 0)
+                        )
+                      })}
+                    />
+                  </label>
+                  <label>Fade out (seconds)
+                    <input
+                      type="number"
+                      min="0"
+                      max={selectedClip.duration}
+                      step="0.05"
+                      disabled={selectedClipLocked}
+                      value={selectedClip.fadeOut ?? 0}
+                      onChange={event => updateClip(selectedClip.id, {
+                        fadeOut: Math.max(
+                          0,
+                          Math.min(selectedClip.duration, Number(event.target.value) || 0)
+                        )
+                      })}
+                    />
+                  </label>
+                  <label>Transition type
+                    <select
+                      disabled={selectedClipLocked}
+                      value={selectedClip.transitionInType ?? "cross-dissolve"}
+                      onChange={event => setClipCrossDissolve(
+                        selectedClip.id,
+                        selectedClip.crossDissolveIn ?? 0,
+                        event.target.value as ClipTransitionType,
+                        selectedClip.transitionDirection ?? "left"
+                      )}
+                    >
+                      <option value="cross-dissolve">Cross-dissolve</option>
+                      <option value="fade-through-black">Fade through black</option>
+                      <option value="wipe">Directional wipe</option>
+                    </select>
+                  </label>
+                  <label>Wipe direction
+                    <select
+                      disabled={selectedClipLocked || selectedClip.transitionInType !== "wipe"}
+                      value={selectedClip.transitionDirection ?? "left"}
+                      onChange={event => setClipCrossDissolve(
+                        selectedClip.id,
+                        selectedClip.crossDissolveIn ?? 0,
+                        "wipe",
+                        event.target.value as WipeDirection
+                      )}
+                    >
+                      <option value="left">From left</option>
+                      <option value="right">From right</option>
+                      <option value="up">From top</option>
+                      <option value="down">From bottom</option>
+                    </select>
+                  </label>
+                  <label>Transition duration (seconds)
+                    <input
+                      type="number"
+                      min="0"
+                      max={Math.max(
+                        selectedClip.crossDissolveIn ?? 0,
+                        getCrossDissolveInMaxDuration(
+                          clipsRef.current,
+                          selectedClip.id,
+                          0.1,
+                          selectedClipAsset.kind === "image"
+                        )
+                      )}
+                      step="0.05"
+                      disabled={selectedClipLocked || (
+                        (selectedClip.crossDissolveIn ?? 0) <= 0 &&
+                        getCrossDissolveInMaxDuration(
+                          clipsRef.current,
+                          selectedClip.id,
+                          0.1,
+                          selectedClipAsset.kind === "image"
+                        ) <= 0
+                      )}
+                      value={selectedClip.crossDissolveIn ?? 0}
+                      onChange={event => setClipCrossDissolve(
+                        selectedClip.id,
+                        Math.max(0, Number(event.target.value) || 0),
+                        selectedClip.transitionInType ?? "cross-dissolve",
+                        selectedClip.transitionDirection ?? "left"
+                      )}
+                    />
+                  </label>
+                </>
+              )}
               {selectedClipAsset.kind === "video" && (
                 <label className="vs-checkbox">
                   <input type="checkbox" disabled={selectedClipLocked} checked={selectedClip.includeAudio}
@@ -4257,7 +7154,10 @@ export default function VideoStudio() {
           <div className="vs-export-panel">
             <div className="vs-panel-heading">Export settings</div>
             <label>Platform template
-              <select value={preset} onChange={event => choosePreset(event.target.value as Preset)}>
+              <select
+                value={selectedSavedPresetId ? `saved:${selectedSavedPresetId}` : preset}
+                onChange={event => selectExportPreset(event.target.value)}
+              >
                 <option value="tiktok">TikTok · Vertical 1080p</option>
                 <option value="shorts">YouTube Shorts · Vertical 1080p</option>
                 <option value="youtube">YouTube · 1080p</option>
@@ -4265,35 +7165,135 @@ export default function VideoStudio() {
                 <option value="youtube8k">YouTube · 8K 60fps</option>
                 <option value="original">Original source · selected video</option>
                 <option value="custom">Custom settings</option>
+                {savedExportPresets.length > 0 && (
+                  <optgroup label="Saved presets">
+                    {savedExportPresets.map(item => (
+                      <option key={item.id} value={`saved:${item.id}`}>
+                        {item.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
               </select>
             </label>
+            <div className="vs-export-preset-actions">
+              <button type="button" onClick={saveCurrentExportPreset}>
+                <Save size={13}/> Save preset
+              </button>
+              <button
+                type="button"
+                onClick={deleteSelectedExportPreset}
+                disabled={!selectedSavedPresetId}
+              >
+                Delete saved
+              </button>
+            </div>
             <div className="vs-setting-grid">
               <label>Width<input type="number" min="16" max="7680" value={settings.width}
-                onChange={event => { setPreset("custom"); setSettings({ ...settings, width: Number(event.target.value) }); }}/></label>
+                onChange={event => { setSelectedSavedPresetId(""); setPreset("custom"); setSettings({ ...settings, width: Number(event.target.value) }); }}/></label>
               <label>Height<input type="number" min="16" max="7680" value={settings.height}
-                onChange={event => { setPreset("custom"); setSettings({ ...settings, height: Number(event.target.value) }); }}/></label>
+                onChange={event => { setSelectedSavedPresetId(""); setPreset("custom"); setSettings({ ...settings, height: Number(event.target.value) }); }}/></label>
               <label>FPS<select value={settings.fps}
-                onChange={event => { setPreset("custom"); setSettings({ ...settings, fps: Number(event.target.value) }); }}>
+                onChange={event => { setSelectedSavedPresetId(""); setPreset("custom"); setSettings({ ...settings, fps: Number(event.target.value) }); }}>
                 {Array.from(new Set([24,25,30,50,59.94,60,settings.fps])).sort((a,b) => a-b).map(fps => <option key={fps} value={fps}>{fps}</option>)}
               </select></label>
               <label>Codec<select value={settings.codec}
-                onChange={event => { setPreset("custom"); setSettings({ ...settings, codec: event.target.value as "h264" | "hevc" }); }}>
+                onChange={event => { setSelectedSavedPresetId(""); setPreset("custom"); setSettings({ ...settings, codec: event.target.value as "h264" | "hevc" }); }}>
                 <option value="h264">H.264</option><option value="hevc">H.265 / HEVC</option>
               </select></label>
             </div>
             <label>Video bitrate (Mbps)
               <input type="number" min="1" max="300" value={settings.bitrate}
-                onChange={event => { setPreset("custom"); setSettings({ ...settings, bitrate: Number(event.target.value) }); }}/>
+                onChange={event => { setSelectedSavedPresetId(""); setPreset("custom"); setSettings({ ...settings, bitrate: Number(event.target.value) }); }}/>
             </label>
             {settings.width >= 7680 || settings.height >= 4320 ? (
               <div className="vs-export-warning">8K export is demanding. Available GPU memory, source media and render filters affect performance.</div>
             ) : null}
-            <button className="vs-button vs-primary vs-export-button" onClick={() => void exportVideo()} disabled={exporting || !clips.length}>
-              {exporting ? <Loader2 className="vs-spin" size={16}/> : <Download size={16}/>}
-              {exporting ? "Rendering…" : "Render MP4"}
+            <button
+              className="vs-button vs-primary vs-export-button"
+              onClick={addExportToQueue}
+              disabled={!clips.length || !!editingNestedSequenceId}
+            >
+              <Plus size={16}/> Add to render queue
             </button>
-            {exporting && <div className="vs-progress"><div style={{ width: `${exportProgress}%` }}/></div>}
+            {exporting && (
+              <div className="vs-progress">
+                <div style={{ width: `${exportProgress}%` }}/>
+              </div>
+            )}
             {exportMessage && <p className="vs-export-message">{exportMessage}</p>}
+
+            <div className="vs-render-queue">
+              <div className="vs-render-queue-heading">
+                <strong>Render queue</strong>
+                <span>{renderQueue.length} item(s)</span>
+                <button
+                  type="button"
+                  onClick={clearFinishedRenderQueue}
+                  disabled={!renderQueue.some(item =>
+                    ["completed", "failed", "cancelled"].includes(item.status)
+                  )}
+                >Clear finished</button>
+              </div>
+              {renderQueue.length === 0 ? (
+                <div className="vs-render-queue-empty">
+                  Add an export above. Renders are processed one at a time.
+                </div>
+              ) : (
+                <div className="vs-render-queue-list">
+                  {renderQueue.map(item => (
+                    <div className={`vs-render-queue-item is-${item.status}`} key={item.id}>
+                      <div className="vs-render-queue-item-heading">
+                        <strong title={item.name}>{item.name}</strong>
+                        <span>{{
+                          queued: "Queued",
+                          running: "Rendering",
+                          cancelling: "Cancelling",
+                          completed: "Complete",
+                          failed: "Failed",
+                          cancelled: "Cancelled"
+                        }[item.status]}</span>
+                      </div>
+                      {(item.status === "running" || item.status === "cancelling") && (
+                        <div className="vs-progress">
+                          <div style={{ width: `${item.progress}%` }}/>
+                        </div>
+                      )}
+                      {item.error && <p className="vs-render-queue-error">{item.error}</p>}
+                      <div className="vs-render-queue-actions">
+                        {item.status === "completed" && item.download && (
+                          <a
+                            href={item.download}
+                            download={`KatZ-Studio-${item.id}.mp4`}
+                          ><Download size={12}/> Download MP4</a>
+                        )}
+                        {(item.status === "failed" || item.status === "cancelled") && (
+                          <button type="button" onClick={() => retryRenderQueueItem(item.id)}>
+                            Retry
+                          </button>
+                        )}
+                        {(item.status === "queued" ||
+                          item.status === "running" ||
+                          item.status === "cancelling") && (
+                          <button
+                            type="button"
+                            onClick={() => void cancelRenderQueueItem(item.id)}
+                            disabled={item.status === "cancelling"}
+                          >
+                            {item.status === "queued" ? "Remove from queue" : "Cancel"}
+                          </button>
+                        )}
+                        {["completed", "failed", "cancelled"].includes(item.status) && (
+                          <button type="button" onClick={() => removeRenderQueueItem(item.id)}>
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         </aside>
       </div>

@@ -1,0 +1,80 @@
+.vs-scopes-panel {
+  flex: 0 0 126px;
+  min-height: 126px;
+  display: grid;
+  grid-template-rows: 22px minmax(0, 1fr);
+  gap: 5px;
+  padding: 5px 10px 8px;
+  border-top: 1px solid #30394f;
+  background: #101827;
+}
+
+.vs-scopes-heading {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: #dce5f8;
+  font-size: 10px;
+}
+
+.vs-scopes-heading span {
+  overflow: hidden;
+  color: #8190aa;
+  font-size: 9px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vs-scopes-grid {
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(100px, 0.72fr);
+  gap: 10px;
+}
+
+.vs-scope {
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-rows: 13px minmax(0, 1fr);
+  gap: 2px;
+}
+
+.vs-scope > span {
+  color: #8d9bb5;
+  font-size: 8px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.vs-scope canvas {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  display: block;
+  border: 1px solid #29364b;
+  border-radius: 3px;
+  background: #0b1220;
+}
+
+.vs-scope-vector canvas {
+  max-width: 180px;
+  justify-self: center;
+}
+
+@media (max-width: 720px) {
+  .vs-scopes-panel {
+    flex-basis: 114px;
+    min-height: 114px;
+    padding-inline: 6px;
+  }
+
+  .vs-scopes-grid {
+    gap: 5px;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(74px, 0.72fr);
+  }
+}

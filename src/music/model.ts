@@ -78,6 +78,19 @@ export function createDefaultMusicMixer(): MusicMixer {
   return { kick: channel(), snare: channel(), hat: channel(), melody: channel() };
 }
 
+/** Creates a clean single-channel mixer for rendering an individual stem. */
+export function createMusicStemMixer(
+  mixer: MusicMixer,
+  stemTrack: MusicMixerTrack,
+): MusicMixer {
+  return {
+    kick: { ...mixer.kick, muted: stemTrack !== "kick", solo: false },
+    snare: { ...mixer.snare, muted: stemTrack !== "snare", solo: false },
+    hat: { ...mixer.hat, muted: stemTrack !== "hat", solo: false },
+    melody: { ...mixer.melody, muted: stemTrack !== "melody", solo: false },
+  };
+}
+
 function parseMixerChannel(value: unknown): MusicMixerChannel {
   const fallback = {
     volume: 0.8, pan: 0, muted: false, solo: false,
@@ -479,6 +492,121 @@ export function createEmptyMusicPattern(): MusicPattern {
   };
 }
 
+export type MusicBarClipboardItem = {
+  offset: number;
+  clip: MusicBar;
+  active: boolean;
+};
+
+export type MusicBarGroupEdit = {
+  bars: MusicBar[];
+  arrangement: boolean[];
+  targetIndices: number[];
+};
+
+export function copyMusicBarGroup(
+  bars: MusicBar[],
+  arrangement: boolean[],
+  indices: number[],
+): MusicBarClipboardItem[] {
+  const selected = [...new Set(indices)]
+    .filter((index) =>
+      Number.isInteger(index) && index >= 0 &&
+      index < MUSIC_BARS && Boolean(bars[index])
+    )
+    .sort((a, b) => a - b);
+
+  if (!selected.length) return [];
+
+  const first = selected[0];
+  return selected.map((index) => ({
+    offset: index - first,
+    clip: cloneMusicBar(bars[index]),
+    active: arrangement[index] ?? true,
+  }));
+}
+
+export function pasteMusicBarGroup(
+  bars: MusicBar[],
+  arrangement: boolean[],
+  clipboard: MusicBarClipboardItem[],
+  targetStart: number,
+): MusicBarGroupEdit | null {
+  if (
+    !clipboard.length ||
+    !Number.isInteger(targetStart) ||
+    targetStart < 0 ||
+    targetStart >= MUSIC_BARS
+  ) return null;
+
+  const targets = clipboard.map((item) => targetStart + item.offset);
+  if (
+    clipboard.some((item) => !Number.isInteger(item.offset) || item.offset < 0) ||
+    targets.some((index) => index < 0 || index >= MUSIC_BARS) ||
+    new Set(targets).size !== targets.length
+  ) return null;
+
+  const nextBars = [...bars];
+  const nextArrangement = Array.from(
+    { length: MUSIC_BARS },
+    (_, index) => arrangement[index] ?? true,
+  );
+
+  clipboard.forEach((item, index) => {
+    nextBars[targets[index]] = cloneMusicBar(item.clip);
+    nextArrangement[targets[index]] = item.active;
+  });
+
+  return { bars: nextBars, arrangement: nextArrangement, targetIndices: targets };
+}
+
+export function duplicateMusicBarGroup(
+  bars: MusicBar[],
+  arrangement: boolean[],
+  indices: number[],
+): MusicBarGroupEdit | null {
+  const selected = [...new Set(indices)]
+    .filter((index) =>
+      Number.isInteger(index) && index >= 0 &&
+      index < MUSIC_BARS && Boolean(bars[index])
+    )
+    .sort((a, b) => a - b);
+
+  const clipboard = copyMusicBarGroup(bars, arrangement, selected);
+  if (!clipboard.length) return null;
+
+  return pasteMusicBarGroup(
+    bars,
+    arrangement,
+    clipboard,
+    selected[selected.length - 1] + 1,
+  );
+}
+
+export function clearMusicBarGroup(
+  bars: MusicBar[],
+  indices: number[],
+): MusicBar[] {
+  const nextBars = [...bars];
+  const selected = new Set(
+    indices.filter(
+      (index) => Number.isInteger(index) && index >= 0 && index < MUSIC_BARS,
+    ),
+  );
+
+  for (const index of selected) {
+    const existing = nextBars[index];
+    nextBars[index] = {
+      pattern: createEmptyMusicPattern(),
+      notes: [],
+      startStep: existing?.startStep ?? 0,
+      endStep: existing?.endStep ?? MUSIC_STEPS,
+    };
+  }
+
+  return nextBars;
+}
+
 export function clampMusicSwing(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.min(100, Math.max(0, Math.round(value)));
@@ -813,6 +941,64 @@ export function getMusicStepTime(
 export function getMusicStepIndex(stepNumber: number): number {
   if (!Number.isFinite(stepNumber)) return 0;
   return ((Math.trunc(stepNumber) % MUSIC_STEPS) + MUSIC_STEPS) % MUSIC_STEPS;
+}
+
+/** Returns sample-frame boundaries for an equal-sized WAV slice. */
+export function getMusicSampleSliceBounds(
+  totalSamples: number,
+  sliceCount: number,
+  sliceIndex: number,
+): { start: number; end: number } | null {
+  if (
+    !Number.isInteger(totalSamples) ||
+    totalSamples <= 0 ||
+    ![2, 4, 8, 16].includes(sliceCount) ||
+    !Number.isInteger(sliceIndex) ||
+    sliceIndex < 0 ||
+    sliceIndex >= sliceCount ||
+    totalSamples < sliceCount
+  ) return null;
+
+  return {
+    start: Math.floor(totalSamples * sliceIndex / sliceCount),
+    end: Math.floor(totalSamples * (sliceIndex + 1) / sliceCount),
+  };
+}
+
+/** Returns the current and next arrangement steps, respecting optional loop markers. */
+export function getMusicArrangementPlaybackStep(
+  songStep: number,
+  loopEnabled: boolean,
+  loopStartBar: number,
+  loopEndBar: number,
+): { step: number; nextStep: number } {
+  const totalSteps = MUSIC_BARS * MUSIC_STEPS;
+  const rawStep = Number.isFinite(songStep) ? Math.trunc(songStep) : 0;
+  const normalizedStep = ((rawStep % totalSteps) + totalSteps) % totalSteps;
+
+  if (!loopEnabled) {
+    return {
+      step: normalizedStep,
+      nextStep: (normalizedStep + 1) % totalSteps,
+    };
+  }
+
+  const start = Number.isFinite(loopStartBar)
+    ? Math.max(0, Math.min(MUSIC_BARS - 1, Math.trunc(loopStartBar)))
+    : 0;
+  const end = Number.isFinite(loopEndBar)
+    ? Math.max(start, Math.min(MUSIC_BARS - 1, Math.trunc(loopEndBar)))
+    : MUSIC_BARS - 1;
+  const firstStep = start * MUSIC_STEPS;
+  const afterLastStep = (end + 1) * MUSIC_STEPS;
+  const step = normalizedStep < firstStep || normalizedStep >= afterLastStep
+    ? firstStep
+    : normalizedStep;
+
+  return {
+    step,
+    nextStep: step + 1 >= afterLastStep ? firstStep : step + 1,
+  };
 }
 
 export function getMusicTracksForStep(pattern: MusicPattern, stepIndex: number): MusicTrack[] {

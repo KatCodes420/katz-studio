@@ -13,6 +13,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  Image as ImageIcon,
   Lock,
   Unlock,
   Pipette,
@@ -27,7 +28,19 @@ import {
 import type { LucideIcon } from "lucide-react";
 
 import "./App.css";
+import CommandCenter from "./components/CommandCenter";
+import AssetBrowser from "./components/AssetBrowser";
+import {
+  STUDIO_ASSET_USE_EVENT,
+  fetchStudioAssetFile,
+  type StudioAssetUseRequest,
+} from "./studioAssetEvents";
+import {
+  STUDIO_COMMAND_EVENT,
+  type StudioCommandRequest,
+} from "./shortcuts/registry";
 import { eraseFreehandShape } from "./editor/eraser";
+import { cloneClipboardData } from "./shared/clipboard";
 import { createSymmetricFreehandShapes } from "./editor/symmetry";
 import {
   createSvgGradientDefinition,
@@ -81,9 +94,16 @@ import {
 const EMPTY_SHAPES: CanvasShape[] = [];
 
 import {
-  loadLocalDocument,
+  DRAWING_RECOVERY_KEY,
+  loadLocalDocumentRecord,
   saveLocalDocument,
 } from "./storage/localProject";
+import {
+  loadRecoverySnapshot,
+  saveRecoverySnapshot,
+  clearRecoverySnapshot,
+} from "./storage/recovery";
+import { isRecoveryNewer } from "./storage/recoveryModel";
 
 type Bounds = {
   x: number;
@@ -549,6 +569,11 @@ function createSvgDocument(shapes: CanvasShape[]): string {
 
     const common = `stroke="${escapeXml(shape.stroke)}" stroke-width="${shape.strokeWidth}"`;
 
+    if (shape.type === "image") {
+      const imageData = escapeXml(shape.imageData ?? "");
+      return `<g${layerAttributes}><image href="${imageData}" x="${shape.x}" y="${shape.y}" width="${shape.width}" height="${shape.height}" preserveAspectRatio="none"${transform} /></g>`;
+    }
+
     if (shape.type === "rect") {
       return `<g${layerAttributes}><defs>${gradientDefinition}</defs><rect x="${shape.x}" y="${shape.y}" width="${shape.width}" height="${shape.height}" fill="${fillValue}" ${common}${transform} /></g>`;
     }
@@ -657,6 +682,8 @@ function App() {
     try { window.localStorage.setItem("katz-studio.workspaceMode", workspaceMode); }
     catch { /* Local storage unavailable; keep the current session working. */ }
   }, [workspaceMode]);
+  const [commandCenterOpen, setCommandCenterOpen] = useState(false);
+  const [assetBrowserOpen, setAssetBrowserOpen] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [appTheme, setAppTheme] = useState<AppTheme>(() => {
     try {
@@ -937,6 +964,113 @@ function App() {
   const [ready, setReady] = useState(false);
   const [saveStatus, setSaveStatus] = useState("Loading...");
 
+  useEffect(() => {
+    const handleSharedDrawingImage = (event: Event) => {
+      const request = (event as CustomEvent<StudioAssetUseRequest>).detail;
+      if (
+        !request ||
+        request.workspace !== "drawing" ||
+        request.asset.kind !== "image"
+      ) {
+        return;
+      }
+
+      void (async () => {
+        try {
+          const downloadedFile = await fetchStudioAssetFile(request.asset);
+          const extension = downloadedFile.name.toLowerCase().split(".").pop() ?? "";
+          const mimeByExtension: Record<string, string> = {
+            png: "image/png",
+            jpg: "image/jpeg",
+            jpeg: "image/jpeg",
+            webp: "image/webp",
+          };
+          const allowedTypes = ["image/png", "image/jpeg", "image/webp"];
+          const mime = allowedTypes.includes(downloadedFile.type)
+            ? downloadedFile.type
+            : mimeByExtension[extension];
+
+          if (!mime) {
+            throw new Error("Drawing supports PNG, JPEG and WebP images.");
+          }
+          if (downloadedFile.size === 0 || downloadedFile.size > 25 * 1024 * 1024) {
+            throw new Error("Images must be between 1 byte and 25 MB.");
+          }
+
+          const file = downloadedFile.type === mime
+            ? downloadedFile
+            : new File([downloadedFile], downloadedFile.name, { type: mime });
+
+          const imageData = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => typeof reader.result === "string"
+              ? resolve(reader.result)
+              : reject(new Error("Could not read the selected image."));
+            reader.onerror = () => reject(new Error("Could not read the selected image."));
+            reader.readAsDataURL(file);
+          });
+
+          const image = new Image();
+          await new Promise<void>((resolve, reject) => {
+            image.onload = () => resolve();
+            image.onerror = () => reject(new Error("The selected file is not a valid image."));
+            image.src = imageData;
+          });
+
+          if (
+            image.naturalWidth < 1 ||
+            image.naturalHeight < 1 ||
+            image.naturalWidth * image.naturalHeight > 16000000
+          ) {
+            throw new Error("Image dimensions exceed the 16 megapixel limit.");
+          }
+
+          const scale = Math.min(
+            1,
+            (CANVAS_WIDTH * 0.9) / image.naturalWidth,
+            (CANVAS_HEIGHT * 0.9) / image.naturalHeight,
+          );
+          const width = Math.max(1, Math.round(image.naturalWidth * scale));
+          const height = Math.max(1, Math.round(image.naturalHeight * scale));
+
+          const imageShape: CanvasShape = {
+            id: crypto.randomUUID(),
+            type: "image",
+            x: (CANVAS_WIDTH - width) / 2,
+            y: (CANVAS_HEIGHT - height) / 2,
+            width,
+            height,
+            fill: "none",
+            stroke: "none",
+            strokeWidth: 0,
+            name: file.name,
+            imageData,
+            imageMime: mime,
+            visible: true,
+            locked: false,
+          };
+
+          // Read the latest store state after the asynchronous file load,
+          // so edits made while the image was loading are not overwritten.
+          const editor = useEditorStore.getState();
+          const currentShapes = editor.history[editor.historyIndex] ?? [];
+          editor.commitShapes([...currentShapes, imageShape]);
+          editor.setSelectedIds([imageShape.id]);
+          setSaveStatus(`Imported ${file.name} into Drawing`);
+        } catch (error) {
+          setSaveStatus(
+            error instanceof Error
+              ? `Image import failed: ${error.message}`
+              : "Image import failed.",
+          );
+        }
+      })();
+    };
+
+    window.addEventListener(STUDIO_ASSET_USE_EVENT, handleSharedDrawingImage);
+    return () => window.removeEventListener(STUDIO_ASSET_USE_EVENT, handleSharedDrawingImage);
+  }, []);
+
   const [colorTarget, setColorTarget] = useState<"fill" | "stroke">("fill");
 
   const [viewport, setViewport] = useState({
@@ -1067,48 +1201,80 @@ function App() {
     };
   }, []);
 
-  // Restore locally saved document.
+  // Restore the primary document or offer a newer interrupted-save snapshot.
   useEffect(() => {
     let active = true;
 
-    loadLocalDocument()
-      .then((saved) => {
+    async function restoreLocalDocument() {
+      try {
+        const saved = await loadLocalDocumentRecord();
+        const recovery = await loadRecoverySnapshot<CanvasShape[]>(
+          DRAWING_RECOVERY_KEY,
+        );
         if (!active) return;
 
-        if (saved !== null) {
-          replaceDocument(saved);
+        let document = saved?.shapes ?? null;
+        let recovered = false;
+
+        if (recovery && !Array.isArray(recovery.data)) {
+          void clearRecoverySnapshot(DRAWING_RECOVERY_KEY).catch(() => undefined);
+        } else if (
+          recovery &&
+          Array.isArray(recovery.data) &&
+          isRecoveryNewer(recovery, saved?.savedAt ?? 0)
+        ) {
+          const savedAt = new Date(recovery.savedAt).toLocaleString();
+          const shouldRecover = window.confirm(
+            `A newer Drawing recovery snapshot from ${savedAt} is available.\\n\\n` +
+            `Restore that version?`,
+          );
+
+          if (shouldRecover) {
+            document = recovery.data;
+            recovered = true;
+          } else {
+            void clearRecoverySnapshot(DRAWING_RECOVERY_KEY).catch(() => undefined);
+          }
         }
 
-        setSaveStatus("Saved locally");
-      })
-      .catch((error: unknown) => {
+        if (document !== null) replaceDocument(document);
+        setSaveStatus(recovered ? "Recovered drawing snapshot" : "Saved locally");
+      } catch (error) {
         console.error("Could not load local project:", error);
-
-        if (active) {
-          setSaveStatus("Storage unavailable");
-        }
-      })
-      .finally(() => {
+        if (active) setSaveStatus("Storage unavailable");
+      } finally {
         if (active) setReady(true);
-      });
+      }
+    }
+
+    void restoreLocalDocument();
 
     return () => {
       active = false;
     };
   }, [replaceDocument]);
 
-  // Autosave committed document changes.
+  // Save recovery first, then the primary document with the same timestamp.
   useEffect(() => {
     if (!ready) return;
 
-    const timeout = window.setTimeout(() => {
+    const timeout = window.setTimeout(async () => {
       setSaveStatus("Saving...");
-      saveLocalDocument(shapes)
-        .then(() => setSaveStatus("Saved locally"))
-        .catch((error: unknown) => {
-          console.error(error);
-          setSaveStatus("Save failed");
-        });
+      const savedAt = Date.now();
+
+      try {
+        await saveRecoverySnapshot(DRAWING_RECOVERY_KEY, shapes, savedAt);
+      } catch (error) {
+        console.warn("Drawing recovery snapshot could not be saved:", error);
+      }
+
+      try {
+        await saveLocalDocument(shapes, savedAt);
+        setSaveStatus("Saved locally");
+      } catch (error) {
+        console.error(error);
+        setSaveStatus("Save failed; recovery copy may be available");
+      }
     }, 400);
 
     return () => window.clearTimeout(timeout);
@@ -1117,6 +1283,15 @@ function App() {
   // Keyboard shortcuts.
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setCommandCenterOpen(true);
+        return;
+      }
+
+      // Drawing shortcuts must not run while another studio is active.
+      if (workspaceMode !== "drawing") return;
+
       const target = event.target as HTMLElement | null;
 
       if (
@@ -1163,10 +1338,7 @@ function App() {
             !shape.locked &&
             shape.visible !== false
           )
-          .map((shape) => ({
-            ...shape,
-            points: shape.points?.map((point) => ({ ...point })),
-          }));
+          .map((shape) => cloneClipboardData(shape));
 
         event.preventDefault();
         return;
@@ -1186,12 +1358,11 @@ function App() {
 
         if (source.length > 0) {
           const copies = source.map((shape) => ({
-            ...shape,
+            ...cloneClipboardData(shape),
             id: crypto.randomUUID(),
             name: shape.name ? `${shape.name} copy` : undefined,
             x: shape.x + 20,
             y: shape.y + 20,
-            points: shape.points?.map((point) => ({ ...point })),
           }));
 
           commitShapes([...shapes, ...copies]);
@@ -1282,7 +1453,75 @@ function App() {
     commitShapes,
     setSelectedIds,
     setActiveTool,
+    setCommandCenterOpen,
+    workspaceMode,
   ]);
+
+
+  useEffect(() => {
+    const handleStudioCommand = (event: Event) => {
+      const request = (event as CustomEvent<StudioCommandRequest>).detail;
+      if (!request || workspaceMode !== "drawing") return;
+
+      switch (request.id) {
+        case "drawing.select-all":
+          setSelectedIds(shapes.map((shape) => shape.id));
+          setActiveTool("select");
+          break;
+
+        case "drawing.copy":
+          clipboardRef.current = shapes
+            .filter((shape) =>
+              selectedIds.includes(shape.id) &&
+              !shape.locked &&
+              shape.visible !== false
+            )
+            .map((shape) => cloneClipboardData(shape));
+          break;
+
+        case "drawing.paste":
+        case "drawing.duplicate": {
+          const source = request.id === "drawing.duplicate"
+            ? shapes.filter((shape) =>
+                selectedIds.includes(shape.id) &&
+                !shape.locked &&
+                shape.visible !== false
+              )
+            : clipboardRef.current;
+
+          if (source.length === 0) break;
+
+          const copies = source.map((shape) => ({
+            ...cloneClipboardData(shape),
+            id: crypto.randomUUID(),
+            name: shape.name ? `${shape.name} copy` : undefined,
+            x: shape.x + 20,
+            y: shape.y + 20,
+          }));
+
+          commitShapes([...shapes, ...copies]);
+          setSelectedIds(copies.map((shape) => shape.id));
+          break;
+        }
+
+        case "drawing.delete": {
+          const idSet = new Set(selectedIds);
+          commitShapes(
+            shapes.filter((shape) => !idSet.has(shape.id) || shape.locked)
+          );
+          setSelectedIds(
+            selectedIds.filter((id) =>
+              shapes.some((shape) => shape.id === id && shape.locked)
+            )
+          );
+          break;
+        }
+      }
+    };
+
+    window.addEventListener(STUDIO_COMMAND_EVENT, handleStudioCommand);
+    return () => window.removeEventListener(STUDIO_COMMAND_EVENT, handleStudioCommand);
+  }, [workspaceMode, shapes, selectedIds, commitShapes, setSelectedIds, setActiveTool]);
 
   function applyPatch(patch: Partial<CanvasShape>) {
     const editableIds = selectedIds.filter((id) => {
@@ -2641,13 +2880,15 @@ function App() {
 
   function renderLayerRow(shape: CanvasShape, grouped = false) {
     const Icon =
-      shape.type === "rect"
-        ? Square
-        : shape.type === "ellipse"
-          ? Circle
-          : shape.type === "freehand"
-            ? Pencil
-            : Type;
+      shape.type === "image"
+        ? ImageIcon
+        : shape.type === "rect"
+          ? Square
+          : shape.type === "ellipse"
+            ? Circle
+            : shape.type === "freehand"
+              ? Pencil
+              : Type;
 
     const layerIndex = shapes.findIndex(
       (item) => item.id === shape.id
@@ -2657,11 +2898,13 @@ function App() {
     const locked = shape.locked === true;
 
     const fallbackName =
-      shape.type === "text"
-        ? shape.text || "Text"
-        : shape.type === "freehand"
-          ? `Brush stroke ${layerIndex + 1}`
-          : `${shape.type === "rect" ? "Rectangle" : "Ellipse"} ${layerIndex + 1}`;
+      shape.type === "image"
+        ? `Image ${layerIndex + 1}`
+        : shape.type === "text"
+          ? shape.text || "Text"
+          : shape.type === "freehand"
+            ? `Brush stroke ${layerIndex + 1}`
+            : `${shape.type === "rect" ? "Rectangle" : "Ellipse"} ${layerIndex + 1}`;
 
     const layerName = shape.name || fallbackName;
 
@@ -2990,6 +3233,15 @@ function App() {
         </div>
 
         <div className="topbar-actions">
+          <button
+            type="button"
+            className="kc-options-button"
+            title="Open shared Asset Browser"
+            onClick={() => setAssetBrowserOpen(true)}
+          >
+            <FolderOpen size={16} />
+            <span>Assets</span>
+          </button>
           <div className="kc-options-wrap">
             <button
               className={`kc-options-button ${optionsOpen ? "active" : ""}`}
@@ -3602,6 +3854,17 @@ function App() {
                             </radialGradient>
                           )}
                         </defs>
+                      )}
+
+                      {shape.type === "image" && shape.imageData && (
+                        <image
+                          href={shape.imageData}
+                          x={shape.x}
+                          y={shape.y}
+                          width={shape.width}
+                          height={shape.height}
+                          preserveAspectRatio="none"
+                        />
                       )}
 
                       {shape.type === "rect" && (
@@ -4797,6 +5060,24 @@ function App() {
         </Suspense>
       )}
 
+      {assetBrowserOpen && (
+        <AssetBrowser workspace={workspaceMode} onClose={() => setAssetBrowserOpen(false)} />
+      )}
+
+      {commandCenterOpen && (
+        <CommandCenter
+          workspace={workspaceMode}
+          onSwitchWorkspace={setWorkspaceMode}
+          onSetDrawingTool={(tool) => {
+            setActiveTool(tool);
+            if (tool === "freehand") setColorTarget("stroke");
+          }}
+          onUndo={undo}
+          onRedo={redo}
+          onOpenAssets={() => setAssetBrowserOpen(true)}
+          onClose={() => setCommandCenterOpen(false)}
+        />
+      )}
     </div>
   );
 }

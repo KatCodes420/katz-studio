@@ -73,3 +73,34 @@ declare global {
     };
   }
 }
+
+
+declare global {
+  interface MusicVaultBridgeStatus {
+    configured: boolean;
+    unlocked: boolean;
+    algorithms: {
+      kem: string;
+      kdf: string;
+      cipher: string;
+      passphraseKdf: string;
+    } | null;
+  }
+
+  interface Window {
+    katzMusicVault?: {
+      getStatus: () => Promise<MusicVaultBridgeStatus>;
+      setup: (passphrase: string) => Promise<MusicVaultBridgeStatus>;
+      unlock: (passphrase: string) => Promise<MusicVaultBridgeStatus>;
+      lock: () => Promise<{ configured: boolean; unlocked: boolean }>;
+      encryptText: (plaintext: string) => Promise<string>;
+      decryptText: (envelope: string) => Promise<string>;
+      exportBackup: () => Promise<{ ok: boolean; cancelled?: boolean }>;
+      restoreBackup: () => Promise<{
+        ok: boolean;
+        cancelled?: boolean;
+        status?: MusicVaultBridgeStatus;
+      }>;
+    };
+  }
+}

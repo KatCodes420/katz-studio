@@ -1,5 +1,15 @@
+import { recordHistorySnapshot, undoHistorySnapshot, redoHistorySnapshot } from "../shared/history";
+import { STUDIO_ASSET_USE_EVENT, fetchStudioAssetFile, type StudioAssetUseRequest } from "../studioAssetEvents";
+import { STUDIO_COMMAND_EVENT, type StudioCommandRequest } from "../shortcuts/registry";
 import { get as idbGet, set as idbSet } from "idb-keyval";
 import {
+  loadRecoverySnapshot,
+  saveRecoverySnapshot,
+  clearRecoverySnapshot,
+} from "../storage/recovery";
+import { isRecoveryNewer } from "../storage/recoveryModel";
+import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -102,6 +112,12 @@ type AnimationProject = {
   objects: AnimationObject[];
 };
 
+type StoredAnimationProject = {
+  storageVersion: 1;
+  savedAt: number;
+  project: AnimationProject;
+};
+
 type AnimationExportFormat =
   | "gif"
   | "webp"
@@ -144,6 +160,7 @@ function getAnimationCanvasPreset(width: number, height: number): string {
 }
 
 const STORAGE_KEY = "katz-studio.animationProject";
+const RECOVERY_KEY = "katz-studio.animationProject.recovery.v1";
 
 function createDefaultProject(): AnimationProject {
   return {
@@ -449,22 +466,85 @@ export default function AnimationStudio() {
 
     void (async () => {
       try {
-        const saved = await idbGet<unknown>(STORAGE_KEY);
+        const [saved, recovery] = await Promise.all([
+          idbGet<unknown>(STORAGE_KEY),
+          loadRecoverySnapshot<AnimationProject>(RECOVERY_KEY),
+        ]);
         if (!active) return;
 
-        if (
-          saved &&
-          typeof saved === "object" &&
-          (saved as AnimationProject).version === 1 &&
-          Array.isArray((saved as AnimationProject).objects)
-        ) {
-          const restored = saved as AnimationProject;
-          projectRef.current = restored;
-          setProject(restored);
-          setSaveStatus("Project restored");
-        } else {
-          await idbSet(STORAGE_KEY, legacyProject);
+        let restored = legacyProject;
+        let primarySavedAt = 0;
+        let hasStoredProject = false;
+
+        if (saved && typeof saved === "object" && !Array.isArray(saved)) {
+          const record = saved as Record<string, unknown>;
+          const isEnvelope =
+            record.storageVersion === 1 &&
+            record.project !== null &&
+            typeof record.project === "object";
+
+          const candidate = isEnvelope
+            ? record.project as AnimationProject
+            : saved as AnimationProject;
+
+          if (
+            candidate.version === 1 &&
+            Array.isArray(candidate.objects)
+          ) {
+            restored = candidate;
+            hasStoredProject = true;
+
+            if (isEnvelope && typeof record.savedAt === "number" &&
+                Number.isFinite(record.savedAt)) {
+              primarySavedAt = Math.max(0, record.savedAt);
+            }
+          }
         }
+
+        if (recovery) {
+          const candidate = recovery.data;
+          const validRecovery =
+            candidate !== null &&
+            typeof candidate === "object" &&
+            candidate.version === 1 &&
+            Array.isArray(candidate.objects) &&
+            Number.isFinite(candidate.width) &&
+            Number.isFinite(candidate.height) &&
+            isValidAnimationCanvasSize(candidate.width, candidate.height) &&
+            Number.isFinite(candidate.duration) &&
+            Number.isFinite(candidate.fps);
+
+          if (!validRecovery) {
+            void clearRecoverySnapshot(RECOVERY_KEY).catch(() => undefined);
+          } else if (isRecoveryNewer(recovery, primarySavedAt)) {
+            const savedAt = new Date(recovery.savedAt).toLocaleString();
+            const shouldRecover = window.confirm(
+              `An Animation recovery snapshot from ${savedAt} is available.\\n\\n` +
+              `Restore that version?`,
+            );
+
+            if (shouldRecover) {
+              restored = candidate;
+              setSaveStatus("Recovered animation snapshot");
+            } else {
+              void clearRecoverySnapshot(RECOVERY_KEY).catch(() => undefined);
+            }
+          }
+        }
+
+        projectRef.current = restored;
+        setProject(restored);
+
+        if (!hasStoredProject && restored === legacyProject) {
+          const savedAt = Date.now();
+          await idbSet(STORAGE_KEY, {
+            storageVersion: 1,
+            savedAt,
+            project: restored,
+          } satisfies StoredAnimationProject);
+        }
+
+        if (hasStoredProject) setSaveStatus("Project restored");
       } catch {
         setSaveStatus("Using local project copy");
       } finally {
@@ -479,20 +559,36 @@ export default function AnimationStudio() {
     if (!projectReady) return;
 
     const timeout = window.setTimeout(() => {
-      void idbSet(STORAGE_KEY, project).then(() => {
-        setSaveStatus("Saved on this device");
-      }).catch(() => {
+      const savedAt = Date.now();
+
+      void (async () => {
         try {
-          if (!project.objects.some(object => object.kind === "image")) {
-            window.localStorage.setItem(STORAGE_KEY, JSON.stringify(project));
-            setSaveStatus("Saved on this device");
-          } else {
-            setSaveStatus("Image project save failed");
-          }
-        } catch {
-          setSaveStatus("Project save unavailable");
+          await saveRecoverySnapshot(RECOVERY_KEY, project, savedAt);
+        } catch (error) {
+          console.warn("Animation recovery snapshot could not be saved:", error);
         }
-      });
+
+        try {
+          const stored: StoredAnimationProject = {
+            storageVersion: 1,
+            savedAt,
+            project,
+          };
+          await idbSet(STORAGE_KEY, stored);
+          setSaveStatus("Saved on this device");
+        } catch {
+          try {
+            if (!project.objects.some(object => object.kind === "image")) {
+              window.localStorage.setItem(STORAGE_KEY, JSON.stringify(project));
+              setSaveStatus("Saved on this device");
+            } else {
+              setSaveStatus("Image project save failed");
+            }
+          } catch {
+            setSaveStatus("Project save unavailable");
+          }
+        }
+      })();
     }, 300);
 
     return () => window.clearTimeout(timeout);
@@ -531,26 +627,23 @@ export default function AnimationStudio() {
     setPlayhead(next);
   }
 
-  function updateProject(
+  const updateProject = useCallback((
     updater: (current: AnimationProject) => AnimationProject,
     recordHistory = true
-  ) {
+  ) => {
     const current = projectRef.current;
     const next = updater(current);
     if (next === current) return;
 
     if (recordHistory) {
-      const nextHistory = {
-        past: [...historyRef.current.past, current].slice(-60),
-        future: []
-      };
+      const nextHistory = recordHistorySnapshot(historyRef.current, current);
       historyRef.current = nextHistory;
       setHistory(nextHistory);
     }
 
     projectRef.current = next;
     setProject(next);
-  }
+  }, []);
 
   function chooseCanvasPreset(value: string) {
     setCanvasPreset(value);
@@ -592,45 +685,30 @@ export default function AnimationStudio() {
   }
 
   function rememberHistory() {
-    const nextHistory = {
-      past: [...historyRef.current.past, projectRef.current].slice(-60),
-      future: []
-    };
+    const nextHistory = recordHistorySnapshot(historyRef.current, projectRef.current);
     historyRef.current = nextHistory;
     setHistory(nextHistory);
   }
 
   function undoProject() {
-    const currentHistory = historyRef.current;
-    if (!currentHistory.past.length) return;
+    const result = undoHistorySnapshot(historyRef.current, projectRef.current);
+    if (result.snapshot === null) return;
 
-    const previous = currentHistory.past[currentHistory.past.length - 1];
-    const nextHistory = {
-      past: currentHistory.past.slice(0, -1),
-      future: [...currentHistory.future, projectRef.current].slice(-60)
-    };
-
-    historyRef.current = nextHistory;
-    setHistory(nextHistory);
-    projectRef.current = previous;
-    setProject(previous);
+    historyRef.current = result.history;
+    setHistory(result.history);
+    projectRef.current = result.snapshot;
+    setProject(result.snapshot);
     setSaveStatus("Undo");
   }
 
   function redoProject() {
-    const currentHistory = historyRef.current;
-    if (!currentHistory.future.length) return;
+    const result = redoHistorySnapshot(historyRef.current, projectRef.current);
+    if (result.snapshot === null) return;
 
-    const next = currentHistory.future[currentHistory.future.length - 1];
-    const nextHistory = {
-      past: [...currentHistory.past, projectRef.current].slice(-60),
-      future: currentHistory.future.slice(0, -1)
-    };
-
-    historyRef.current = nextHistory;
-    setHistory(nextHistory);
-    projectRef.current = next;
-    setProject(next);
+    historyRef.current = result.history;
+    setHistory(result.history);
+    projectRef.current = result.snapshot;
+    setProject(result.snapshot);
     setSaveStatus("Redo");
   }
 
@@ -665,7 +743,7 @@ export default function AnimationStudio() {
     setPlaying(false);
   }
 
-  function deleteSelectedObject() {
+  const deleteSelectedObject = useCallback(() => {
     if (!selectedId) return;
 
     updateProject(current => ({
@@ -674,7 +752,7 @@ export default function AnimationStudio() {
     }));
 
     setSelectedId("");
-  }
+  }, [selectedId, updateProject]);
 
   function moveLayer(id: string, direction: -1 | 1) {
     updateProject(current => {
@@ -1188,7 +1266,31 @@ export default function AnimationStudio() {
     }
   }
 
-  function duplicateSelectedObject() {
+  const importAnimationImageRef = useRef(importAnimationImage);
+  useEffect(() => {
+    importAnimationImageRef.current = importAnimationImage;
+  });
+  useEffect(() => {
+    const handleSharedAsset = (event: Event) => {
+      const request = (event as CustomEvent<StudioAssetUseRequest>).detail;
+      if (!request || request.workspace !== "animating" || request.asset.kind !== "image") {
+        return;
+      }
+
+      void fetchStudioAssetFile(request.asset)
+        .then((file) => importAnimationImageRef.current(file))
+        .catch((error) => {
+          setSaveStatus(
+            error instanceof Error ? `Image import failed: ${error.message}` : "Image import failed"
+          );
+        });
+    };
+
+    window.addEventListener(STUDIO_ASSET_USE_EVENT, handleSharedAsset);
+    return () => window.removeEventListener(STUDIO_ASSET_USE_EVENT, handleSharedAsset);
+  }, []);
+
+  const duplicateSelectedObject = useCallback(() => {
     if (!selectedObject) return;
 
     const copy: AnimationObject = {
@@ -1209,7 +1311,7 @@ export default function AnimationStudio() {
       objects: [...current.objects, copy]
     }));
     setSelectedId(copy.id);
-  }
+  }, [selectedObject, updateProject, setSelectedId]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1245,7 +1347,38 @@ export default function AnimationStudio() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedId, history, selectedObject]);
+  }, [selectedId, history, selectedObject, deleteSelectedObject, duplicateSelectedObject]);
+
+
+  const studioCommandActionsRef = useRef({
+    undoProject, redoProject, duplicateSelectedObject, deleteSelectedObject, selectedId,
+  });
+  useEffect(() => {
+    studioCommandActionsRef.current = {
+      undoProject, redoProject, duplicateSelectedObject, deleteSelectedObject, selectedId,
+    };
+  });
+
+  useEffect(() => {
+    const handleStudioCommand = (event: Event) => {
+      const request = (event as CustomEvent<StudioCommandRequest>).detail;
+      if (!request) return;
+
+      const actions = studioCommandActionsRef.current;
+      switch (request.id) {
+        case "animation.undo": actions.undoProject(); break;
+        case "animation.redo":
+        case "animation.redo-y": actions.redoProject(); break;
+        case "animation.duplicate": actions.duplicateSelectedObject(); break;
+        case "animation.delete":
+          if (actions.selectedId) actions.deleteSelectedObject();
+          break;
+      }
+    };
+
+    window.addEventListener(STUDIO_COMMAND_EVENT, handleStudioCommand);
+    return () => window.removeEventListener(STUDIO_COMMAND_EVENT, handleStudioCommand);
+  }, []);
 
   function togglePlayback() {
     if (playing) {
