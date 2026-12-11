@@ -26,6 +26,16 @@ contextBridge.exposeInMainWorld("katzMusicVault", Object.freeze({
   lock: () => ipcRenderer.invoke("katz:music-vault:lock"),
   encryptText: plaintext => ipcRenderer.invoke("katz:music-vault:encrypt", plaintext),
   decryptText: envelope => ipcRenderer.invoke("katz:music-vault:decrypt", envelope),
+  encryptAudioChunk: (assetId, chunkIndex, chunkCount, bytes) =>
+    ipcRenderer.invoke(
+      "katz:music-vault:encrypt-audio-chunk",
+      assetId, chunkIndex, chunkCount, bytes,
+    ),
+  decryptAudioChunk: (assetId, chunkIndex, chunkCount, envelope) =>
+    ipcRenderer.invoke(
+      "katz:music-vault:decrypt-audio-chunk",
+      assetId, chunkIndex, chunkCount, envelope,
+    ),
   exportBackup: () => ipcRenderer.invoke("katz:music-vault:backup"),
   restoreBackup: () => ipcRenderer.invoke("katz:music-vault:restore")
 }));

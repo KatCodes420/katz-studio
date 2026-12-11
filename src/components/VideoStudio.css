@@ -1794,9 +1794,6 @@
   justify-content: center;
   gap: 4px;
   padding: 0 7px;
-  border-color: #78434b;
-  background: #38232a;
-  color: #ff929b;
   cursor: pointer;
 }
 
@@ -2302,6 +2299,7 @@
 .app-shell .vs-timeline-actions .vs-snap-toggle,
 .app-shell .vs-timeline-actions .vs-ripple-toggle,
 .app-shell .vs-timeline-actions .vs-ripple-scope,
+.app-shell .vs-timeline-actions .vs-ripple-delete,
 .app-shell .vs-timeline-actions .vs-marker-action,
 .app-shell .vs-timeline-actions .vs-marker-color,
 .app-shell .vs-timeline-actions .vs-edit-mode-toggle {
@@ -2318,6 +2316,7 @@
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 .app-shell .vs-timeline-actions .vs-marker-action:hover:not(:disabled),
+.app-shell .vs-timeline-actions .vs-ripple-delete:hover:not(:disabled),
 .app-shell .vs-timeline-actions .vs-edit-mode-toggle:hover {
   border-color: var(--accent);
   background: var(--accent-bg);

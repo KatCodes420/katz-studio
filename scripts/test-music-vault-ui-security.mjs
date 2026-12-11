@@ -45,4 +45,50 @@ assert.ok(
   "Input diagnostics must be opt-in",
 );
 
-console.log("Music vault UI security checks passed (8 checks).");
+
+const preload = readFileSync("electron/preload.cjs", "utf8");
+const declarations = readFileSync("src/electron.d.ts", "utf8");
+
+function assertTrustedAudioHandler(channel, method) {
+  const marker = `ipcMain.handle(\n  "${channel}"`;
+  const start = main.indexOf(marker);
+  const next = main.indexOf("\nipcMain.handle(", start + 1);
+  const handler = start < 0
+    ? ""
+    : main.slice(start, next < 0 ? undefined : next);
+
+  assert.ok(
+    handler.includes("assertTrustedMusicVaultSender(event);") &&
+    handler.includes(`getMusicVault().${method}(`),
+    `${channel} must authenticate its sender and call ${method}`,
+  );
+}
+
+assertTrustedAudioHandler(
+  "katz:music-vault:encrypt-audio-chunk",
+  "encryptAudioChunk",
+);
+assertTrustedAudioHandler(
+  "katz:music-vault:decrypt-audio-chunk",
+  "decryptAudioChunk",
+);
+console.log("PASS: binary audio IPC handlers require a trusted renderer");
+
+assert.ok(
+  preload.includes('"katz:music-vault:encrypt-audio-chunk"') &&
+  preload.includes('"katz:music-vault:decrypt-audio-chunk"'),
+  "Preload must expose both binary audio operations",
+);
+console.log("PASS: preload exposes the authenticated binary audio methods");
+
+assert.ok(
+  declarations.includes("encryptAudioChunk:") &&
+  declarations.includes("decryptAudioChunk:") &&
+  declarations.includes("bytes: Uint8Array") &&
+  declarations.includes("envelope: string") &&
+  declarations.includes("Promise<Uint8Array>"),
+  "Renderer declarations must describe binary audio encryption and decryption",
+);
+console.log("PASS: binary audio bridge types are declared");
+
+console.log("Music vault UI security checks passed (11 checks).");

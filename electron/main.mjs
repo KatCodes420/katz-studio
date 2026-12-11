@@ -2,6 +2,7 @@ import { app, BrowserWindow, Menu, dialog, ipcMain, shell } from "electron";
 import { once } from "node:events";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { configureLinuxXdgDirectories } from "./xdg-directories.mjs";
 import { assertTrustedRendererFrame } from "./ipc-security.mjs";
 import { createMusicVault } from "./music-vault.mjs";
 import {
@@ -38,11 +39,12 @@ function assertTrustedVst3Sender(event) {
 }
 
 let musicVault;
+let musicVaultFilePath;
 
 function getMusicVault() {
   if (!musicVault) {
     musicVault = createMusicVault({
-      vaultFilePath: path.join(app.getPath("userData"), "music-vault.v1.json"),
+      vaultFilePath: musicVaultFilePath,
     });
   }
   return musicVault;
@@ -81,6 +83,27 @@ ipcMain.handle("katz:music-vault:decrypt", async (event, envelope) => {
   assertTrustedMusicVaultSender(event);
   return getMusicVault().decryptText(envelope);
 });
+
+ipcMain.handle(
+  "katz:music-vault:encrypt-audio-chunk",
+  async (event, assetId, chunkIndex, chunkCount, bytes) => {
+    assertTrustedMusicVaultSender(event);
+    return getMusicVault().encryptAudioChunk(
+      assetId, chunkIndex, chunkCount, bytes,
+    );
+  },
+);
+
+ipcMain.handle(
+  "katz:music-vault:decrypt-audio-chunk",
+  async (event, assetId, chunkIndex, chunkCount, envelope) => {
+    assertTrustedMusicVaultSender(event);
+    return getMusicVault().decryptAudioChunk(
+      assetId, chunkIndex, chunkCount, envelope,
+    );
+  },
+);
+
 
 ipcMain.handle("katz:music-vault:backup", async event => {
   assertTrustedMusicVaultSender(event);
@@ -243,8 +266,26 @@ app.setName("KatZ Studio");
 app.setAppUserModelId("com.katcodes420.katzstudio");
 
 if (vaultE2EDir) {
-  app.setPath("userData", path.join(vaultE2EDir, "user-data"));
-  app.setPath("sessionData", path.join(vaultE2EDir, "session-data"));
+  // Keep the vault E2E test completely isolated from real user directories.
+  const e2eUserDataPath = path.join(vaultE2EDir, "user-data");
+  const e2eSessionDataPath = path.join(vaultE2EDir, "session-data");
+  app.setPath("userData", e2eUserDataPath);
+  app.setPath("sessionData", e2eSessionDataPath);
+  musicVaultFilePath = path.join(e2eUserDataPath, "music-vault.v1.json");
+} else if (process.platform === "linux") {
+  // Capture Electron's old defaults before overriding them, so the existing
+  // session profile and encrypted vault can be copied into their XDG locations.
+  const xdgPaths = configureLinuxXdgDirectories(app, {
+    legacyUserDataPath: app.getPath("userData"),
+    legacySessionDataPath: app.getPath("sessionData"),
+  });
+  musicVaultFilePath = xdgPaths.vaultFile;
+} else {
+  // Preserve the established Windows and macOS storage layout.
+  musicVaultFilePath = path.join(
+    app.getPath("userData"),
+    "music-vault.v1.json",
+  );
 }
 Menu.setApplicationMenu(null);
 

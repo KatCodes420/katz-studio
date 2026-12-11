@@ -76,11 +76,109 @@ try {
   );
   console.log("PASS: modified ciphertext is rejected");
 
+  const audioAssetId = "asset-test-01";
+  const audioChunkIndex = 1;
+  const audioChunkCount = 3;
+  const audioData = Buffer.alloc(64 * 1024);
+
+  for (let index = 0; index < audioData.length; index++) {
+    audioData[index] = (index * 37 + 11) & 0xff;
+  }
+
+  const encryptedAudioChunk = await vault.encryptAudioChunk(
+    audioAssetId,
+    audioChunkIndex,
+    audioChunkCount,
+    audioData,
+  );
+
+  const decryptedAudioChunk = await vault.decryptAudioChunk(
+    audioAssetId,
+    audioChunkIndex,
+    audioChunkCount,
+    encryptedAudioChunk,
+  );
+
+  assert.deepEqual(Buffer.from(decryptedAudioChunk), audioData);
+  console.log("PASS: binary audio chunk preserves arbitrary bytes");
+
+  await assert.rejects(
+    vault.decryptAudioChunk("another-asset", 1, 3, encryptedAudioChunk),
+    /metadata/i,
+  );
+  await assert.rejects(
+    vault.decryptAudioChunk(audioAssetId, 0, 3, encryptedAudioChunk),
+    /metadata/i,
+  );
+  await assert.rejects(
+    vault.decryptAudioChunk(audioAssetId, 1, 2, encryptedAudioChunk),
+    /metadata/i,
+  );
+  console.log("PASS: audio chunk authentication binds asset ID and position");
+
+  const secondAudioEnvelope = await vault.encryptAudioChunk(
+    audioAssetId,
+    audioChunkIndex,
+    audioChunkCount,
+    audioData,
+  );
+  assert.notEqual(secondAudioEnvelope, encryptedAudioChunk);
+  console.log("PASS: audio encryption uses fresh encapsulation and nonce");
+
+  await assert.rejects(
+    vault.encryptAudioChunk(audioAssetId, 0, 1, new DataView(new ArrayBuffer(8))),
+    /between 1 byte and 4 MiB/i,
+  );
+  await assert.rejects(
+    vault.encryptAudioChunk(
+      audioAssetId,
+      0,
+      1,
+      Buffer.alloc(4 * 1024 * 1024 + 1),
+    ),
+    /between 1 byte and 4 MiB/i,
+  );
+  await assert.rejects(
+    vault.encryptAudioChunk("invalid:asset", 0, 1, audioData),
+    /asset ID/i,
+  );
+  console.log("PASS: invalid audio payloads and oversized chunks are rejected");
+
+  const tamperedAudio = JSON.parse(encryptedAudioChunk);
+  const tamperedAudioBytes = Buffer.from(tamperedAudio.ciphertext, "base64");
+  tamperedAudioBytes[0] ^= 1;
+  tamperedAudio.ciphertext = tamperedAudioBytes.toString("base64");
+
+  await assert.rejects(
+    vault.decryptAudioChunk(
+      audioAssetId,
+      audioChunkIndex,
+      audioChunkCount,
+      JSON.stringify(tamperedAudio),
+    ),
+    /authentication failed/i,
+  );
+  console.log("PASS: modified audio ciphertext is rejected");
+
+  await assert.rejects(
+    vault.decryptAudioChunk(audioAssetId, 1, 3, encrypted),
+    /Unsupported|invalid encrypted audio chunk/i,
+  );
+  console.log("PASS: project envelopes cannot be used as audio chunk envelopes");
+
   await vault.lock();
   assert.equal((await vault.getStatus()).unlocked, false);
   await assert.rejects(vault.encryptText(plaintext), /Unlock/i);
   await assert.rejects(vault.decryptText(encrypted), /Unlock/i);
-  console.log("PASS: locked vault refuses encryption and decryption");
+  await assert.rejects(
+    vault.encryptAudioChunk(audioAssetId, 1, 3, audioData),
+    /Unlock/i,
+  );
+  await assert.rejects(
+    vault.decryptAudioChunk(audioAssetId, 1, 3, encryptedAudioChunk),
+    /Unlock/i,
+  );
+  console.log("PASS: locked vault refuses text and audio encryption/decryption");
 
   const restartedVault = createMusicVault({ vaultFilePath: vaultPath });
   assert.equal((await restartedVault.getStatus()).configured, true);
@@ -95,6 +193,16 @@ try {
   await restartedVault.unlock(passphrase);
   assert.equal(await restartedVault.decryptText(encrypted), plaintext);
   console.log("PASS: correct passphrase restores access after restart");
+  assert.deepEqual(
+    Buffer.from(await restartedVault.decryptAudioChunk(
+      audioAssetId,
+      audioChunkIndex,
+      audioChunkCount,
+      encryptedAudioChunk,
+    )),
+    audioData,
+  );
+  console.log("PASS: encrypted audio chunks survive vault restart");
 
   const backupPath = path.join(directory, "music-vault.backup.json");
   await restartedVault.exportBackup(backupPath);
@@ -117,6 +225,16 @@ try {
   await restoredVault.unlock(passphrase);
   assert.equal(await restoredVault.decryptText(encrypted), plaintext);
   console.log("PASS: restored backup decrypts projects with the original passphrase");
+  assert.deepEqual(
+    Buffer.from(await restoredVault.decryptAudioChunk(
+      audioAssetId,
+      audioChunkIndex,
+      audioChunkCount,
+      encryptedAudioChunk,
+    )),
+    audioData,
+  );
+  console.log("PASS: restored backup decrypts audio chunks with the original passphrase");
 
   const store = await readFile(vaultPath, "utf8");
   assert.equal(store.includes(passphrase), false);
@@ -139,7 +257,7 @@ try {
   );
   console.log("PASS: unsupported envelope versions are rejected");
 
-  console.log("\n15 music vault checks passed; 0 failed.");
+  console.log("\n24 music vault checks passed; 0 failed.");
 } finally {
   await rm(directory, { recursive: true, force: true });
 }

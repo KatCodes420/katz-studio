@@ -20,6 +20,7 @@ const CHANNELS: { track: MusicMixerTrack; label: string }[] = [
   { track: "snare", label: "SNARE" },
   { track: "hat", label: "HI-HAT" },
   { track: "melody", label: "MELODY" },
+  { track: "audioClips", label: "AUDIO CLIPS" },
 ];
 
 function formatDb(db: number): string {

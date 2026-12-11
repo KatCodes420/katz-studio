@@ -7,6 +7,8 @@ import { createWavBlob, downloadAudio, encodeFlac } from "../music/export";
 import { createStoredZip } from "../music/zip";
 import {
   MAX_MUSIC_BARS,
+  MAX_MUSIC_AUDIO_ASSETS,
+  MAX_MUSIC_AUDIO_CLIPS,
   MUSIC_STEPS as STEPS,
   MUSIC_TRACKS as TRACKS,
   appendMusicBar,
@@ -28,6 +30,11 @@ import {
   getMusicNotesForStep,
   getMusicStepDuration,
   getMusicStepTime,
+  moveMusicAudioClip,
+  trimMusicAudioClip,
+  splitMusicAudioClip,
+  setMusicAudioClipGain,
+  setMusicAudioClipFades,
   getMusicTapBpm,
   getMusicTracksForStep,
   getMusicSampleSliceBounds,
@@ -40,6 +47,8 @@ import {
   quantizeMusicNote,
   toggleMusicStep,
   updateMusicNote,
+  type MusicAudioAsset,
+  type MusicAudioClip,
   type MusicNote,
   type MusicBarClipboardItem,
   createVst3AutomationTarget,
@@ -52,7 +61,14 @@ import {
   type MusicProject as Project,
   type MusicTrack as Track,
 } from "../music/model";
+import {
+  createMusicAudioAssetStore,
+  MUSIC_AUDIO_ASSET_MAX_BYTES,
+  MUSIC_AUDIO_ASSET_MAX_DURATION_SECONDS,
+} from "../music/audioAssets";
 import { recordMusicAutomationValue } from "../music/automationRecording";
+import { clearMusicAudioClipBuffers, createMusicAudioClipGainEnvelope } from "../music/audioClipPlayback";
+import { createMusicAudioClipRenderEnvelope, getMusicAudioClipRenderWindow } from "../music/audioClipRender";
 import { createMusicVoicePlan } from "../music/synth";
 import {
   getMusicAudioLatencyMetrics,
@@ -190,7 +206,12 @@ type MusicMeterSources = {
   master: AnalyserNode;
 };
 
-const MIXER_TRACKS: MusicMixerTrack[] = ["kick", "snare", "hat", "melody"];
+const INSTRUMENT_MIXER_TRACKS: MusicMixerTrack[] = [
+  "kick", "snare", "hat", "melody",
+];
+const MIXER_TRACKS: MusicMixerTrack[] = [
+  ...INSTRUMENT_MIXER_TRACKS, "audioClips",
+];
 
 const AUTOMATION_TARGETS: {
   value: MusicAutomationTarget;
@@ -203,10 +224,12 @@ const AUTOMATION_TARGETS: {
   { value: "snareVolume", label: "Snare Volume", min: 0, max: 1 },
   { value: "hatVolume", label: "Closed Hat Volume", min: 0, max: 1 },
   { value: "melodyVolume", label: "Melody Volume", min: 0, max: 1 },
+  { value: "audioClipsVolume", label: "Audio Clips Volume", min: 0, max: 1 },
   { value: "kickPan", label: "Kick Pan", min: -1, max: 1 },
   { value: "snarePan", label: "Snare Pan", min: -1, max: 1 },
   { value: "hatPan", label: "Closed Hat Pan", min: -1, max: 1 },
   { value: "melodyPan", label: "Melody Pan", min: -1, max: 1 },
+  { value: "audioClipsPan", label: "Audio Clips Pan", min: -1, max: 1 },
   { value: "filterCutoff", label: "Synth Filter Cutoff", min: 100, max: 12000 },
 ];
 
@@ -365,7 +388,10 @@ function createMixerNodes(context: BaseAudioContext): MixerNodes {
   };
 
   return {
-    channels: { kick: channel(), snare: channel(), hat: channel(), melody: channel() },
+    channels: {
+      kick: channel(), snare: channel(), hat: channel(), melody: channel(),
+      audioClips: channel(),
+    },
     delay, delayFeedback, delayWet, reverb, reverbWet,
     eqLow, eqMid, eqHigh, compressor,
     vst3Input, vst3Output, vst3Worklet: null,
@@ -382,6 +408,7 @@ function getMusicMeterSources(nodes: MixerNodes): MusicMeterSources {
       snare: nodes.channels.snare.analyser,
       hat: nodes.channels.hat.analyser,
       melody: nodes.channels.melody.analyser,
+      audioClips: nodes.channels.audioClips.analyser,
     },
     master: nodes.masterAnalyser,
   };
@@ -891,6 +918,8 @@ type MusicRenderOptions = {
   sampleRate?: number;
   stemTrack?: MusicMixerTrack;
   barIndex?: number;
+  audioClipsOnly?: boolean;
+  audioClipAssetBytes?: Map<string, Uint8Array>;
   vst3Session?: Vst3OfflineRenderSession | null;
 };
 
@@ -996,16 +1025,62 @@ async function renderMusicProject(
   const sampleRate = options.sampleRate ?? 44100;
   const renderBarCount = options.barIndex === undefined ? project.bars.length : 1;
   const stepDuration = getMusicStepDuration(project.bpm);
-  const songDuration = renderBarCount * STEPS * stepDuration + stepDuration * clampMusicSwing(project.swing) / 300;
+  const barDuration = STEPS * stepDuration;
+  const baseSongDuration =
+    renderBarCount * barDuration +
+    stepDuration * clampMusicSwing(project.swing) / 300;
+  const audioAssetsById = new Map(
+    project.audioAssets.map((asset) => [asset.id, asset]),
+  );
+  const audioClipRenderWindows = options.stemTrack &&
+    options.stemTrack !== "audioClips" && !options.audioClipsOnly
+    ? []
+    : project.audioClips.flatMap((clip) => {
+    const asset = audioAssetsById.get(clip.assetId);
+    if (!asset) {
+      throw new Error(`Audio clip references missing asset "${clip.assetId}".`);
+    }
+    const renderWindow = getMusicAudioClipRenderWindow(
+      clip, asset.durationSeconds, project.bpm, project.swing, options.barIndex
+    );
+    return renderWindow ? [{ clip, renderWindow }] : [];
+  });
+  const audioClipRenderEnd = audioClipRenderWindows.reduce(
+    (end, item) => Math.max(
+      end,
+      item.renderWindow.startTime + item.renderWindow.durationSeconds,
+    ),
+    0,
+  );
+  const songDuration = Math.max(baseSongDuration, audioClipRenderEnd);
   const context = new OfflineAudioContext(
     2, Math.ceil((songDuration + 6) * sampleRate), sampleRate
   );
   const noise = makeNoise(context);
   const nodes = createMixerNodes(context);
   const decodedSamples = await decodeDrumSamples(context, project.drumSamples);
-  const renderMixer: MusicMixer = options.stemTrack
-    ? createMusicStemMixer(project.mixer, options.stemTrack)
-    : project.mixer;
+  const audioClipBuffers = new Map<string, AudioBuffer>();
+  for (const [assetId, bytes] of options.audioClipAssetBytes ?? []) {
+    let decodeBuffer: ArrayBuffer | null = new ArrayBuffer(bytes.byteLength);
+    try {
+      new Uint8Array(decodeBuffer).set(bytes);
+      const decoded = await context.decodeAudioData(decodeBuffer);
+      decodeBuffer = null;
+      audioClipBuffers.set(assetId, decoded);
+    } finally {
+      bytes.fill(0);
+      if (decodeBuffer?.byteLength) {
+        new Uint8Array(decodeBuffer).fill(0);
+      }
+    }
+  }
+
+  const renderMixer: MusicMixer = options.audioClipsOnly ||
+    options.stemTrack === "audioClips"
+    ? createMusicStemMixer(project.mixer, "audioClips")
+    : options.stemTrack
+      ? createMusicStemMixer(project.mixer, options.stemTrack)
+      : project.mixer;
   const vst3Events: ScheduledVst3OfflineEvent[] = [];
   const vst3ClassId = options.vst3Session?.classId.toLowerCase();
 
@@ -1059,11 +1134,11 @@ async function renderMusicProject(
         startStep: 0, endStep: STEPS,
       };
       const isClipStep = step >= clip.startStep && step < clip.endStep;
-      for (const track of isClipStep ? getMusicTracksForStep(clip.pattern, step) : []) {
+      for (const track of isClipStep && !options.audioClipsOnly ? getMusicTracksForStep(clip.pattern, step) : []) {
         playHit(context, noise, track, time, nodes.channels[track].gain, decodedSamples[track], project.drumSampleSettings[track], step);
       }
 
-      for (const note of isClipStep ? getMusicNotesForStep(clip.notes, step) : []) {
+      for (const note of isClipStep && !options.audioClipsOnly ? getMusicNotesForStep(clip.notes, step) : []) {
         const noteEnd = getMusicStepTime(
           barStartTime, Math.min(clip.endStep, step + note.length), project.bpm, project.swing
         );
@@ -1098,6 +1173,86 @@ async function renderMusicProject(
             { ...project.instrument, filterCutoff }
           );
         }
+      }
+    }
+  }
+
+  if (!options.stemTrack || options.stemTrack === "audioClips" || options.audioClipsOnly) {
+    for (const { clip } of audioClipRenderWindows) {
+      const buffer = audioClipBuffers.get(clip.assetId);
+      if (!buffer) {
+        throw new Error(`Audio clip asset "${clip.assetId}" could not be decoded for export.`);
+      }
+
+      const requestedDuration = clip.sourceEndSeconds - clip.sourceStartSeconds;
+      const availableDuration = Math.max(0, buffer.duration - clip.sourceStartSeconds);
+      const actualDuration = Math.min(requestedDuration, availableDuration);
+      if (!Number.isFinite(actualDuration) || actualDuration <= 0.005) continue;
+
+      const effectiveClip = actualDuration < requestedDuration
+        ? {
+            ...clip,
+            sourceEndSeconds: clip.sourceStartSeconds + actualDuration,
+            fadeInSeconds: Math.min(clip.fadeInSeconds, actualDuration),
+            fadeOutSeconds: Math.min(clip.fadeOutSeconds, actualDuration),
+          }
+        : clip;
+      const renderWindow = getMusicAudioClipRenderWindow(
+        effectiveClip,
+        buffer.duration,
+        project.bpm,
+        project.swing,
+        options.barIndex,
+      );
+      if (!renderWindow) continue;
+
+      const remainingRenderTime =
+        context.length / context.sampleRate - renderWindow.startTime;
+      const duration = Math.min(
+        renderWindow.durationSeconds,
+        remainingRenderTime,
+      );
+      if (!Number.isFinite(duration) || duration <= 0.005) continue;
+
+      const source = context.createBufferSource();
+      const gainNode = context.createGain();
+      source.buffer = buffer;
+      source.connect(gainNode);
+      gainNode.connect(nodes.channels.audioClips.gain);
+
+      if (effectiveClip.fadeInSeconds > 0 || effectiveClip.fadeOutSeconds > 0) {
+        const envelope = createMusicAudioClipRenderEnvelope(
+          effectiveClip,
+          renderWindow.clipElapsedSeconds,
+          duration,
+        );
+        if (envelope.length >= 2) {
+          gainNode.gain.setValueCurveAtTime(
+            envelope,
+            renderWindow.startTime,
+            duration,
+          );
+        } else {
+          gainNode.gain.setValueAtTime(effectiveClip.gain, renderWindow.startTime);
+        }
+      } else {
+        gainNode.gain.setValueAtTime(effectiveClip.gain, renderWindow.startTime);
+      }
+
+      source.onended = () => {
+        source.disconnect();
+        gainNode.disconnect();
+      };
+      try {
+        source.start(
+          renderWindow.startTime,
+          renderWindow.sourceOffset,
+          duration,
+        );
+      } catch (error) {
+        source.disconnect();
+        gainNode.disconnect();
+        throw error;
       }
     }
   }
@@ -1244,6 +1399,12 @@ const IS_ELECTRON_RUNTIME =
 
 export default function MusicStudio() {
   const [project, setProject] = useState<Project>(loadProject);
+  const audioAssetStore = useMemo(
+    () => createMusicAudioAssetStore({
+      requireEncryption: IS_ELECTRON_RUNTIME || Boolean(window.katzMusicVault),
+    }),
+    [],
+  );
   const [vaultGate, setVaultGate] = useState<
     "checking" | "setup" | "locked" | "unlocked" | "unavailable" | "error"
   >(window.katzMusicVault ? "checking" : (IS_ELECTRON_RUNTIME ? "error" : "unavailable"));
@@ -1282,6 +1443,19 @@ export default function MusicStudio() {
   const [sampleSliceTarget, setSampleSliceTarget] = useState<Track>("kick");
 
   const [audioError, setAudioError] = useState("");
+  const [audioAssetBusy, setAudioAssetBusy] = useState(false);
+  const [audioClipLoading, setAudioClipLoading] = useState(false);
+  const [selectedAudioAssetId, setSelectedAudioAssetId] = useState(
+    () => project.audioAssets[0]?.id ?? ""
+  );
+  const [selectedAudioClipId, setSelectedAudioClipId] = useState("");
+  const selectedAudioClip = project.audioClips.find(
+    (clip) => clip.id === selectedAudioClipId
+  );
+  const selectedAudioClipAsset = selectedAudioClip
+    ? project.audioAssets.find((asset) => asset.id === selectedAudioClip.assetId)
+    : undefined;
+  const audioTimelineSteps = Math.max(1, project.bars.length * STEPS);
   const [exporting, setExporting] = useState<"wav" | "flac" | "stem" | "stems" | "bar" | null>(null);
   const [exportBitDepth, setExportBitDepth] = useState<16 | 24 | 32>(16);
   const [exportStemTrack, setExportStemTrack] = useState<MusicMixerTrack>("kick");
@@ -1292,6 +1466,14 @@ export default function MusicStudio() {
     useState<MusicAudioPerformanceSnapshot | null>(null);
   const [historyAvailability, setHistoryAvailability] = useState({ canUndo: false, canRedo: false });
   const contextRef = useRef<AudioContext | null>(null);
+  const audioClipsRef = useRef<MusicAudioClip[]>(project.audioClips);
+  const audioClipBuffersRef = useRef(new Map<string, AudioBuffer>());
+  const audioClipSourcesRef = useRef(new Set<AudioBufferSourceNode>());
+  const activeAudioClipSourcesRef = useRef(
+    new Map<string, AudioBufferSourceNode>()
+  );
+  const audioClipLoadGenerationRef = useRef(0);
+  const audioClipStartInFlightRef = useRef(false);
   const studioRef = useRef<HTMLElement | null>(null);
   const noiseRef = useRef<AudioBuffer | null>(null);
   const drumSampleSettingsRef = useRef(project.drumSampleSettings);
@@ -1325,6 +1507,7 @@ export default function MusicStudio() {
   const uiTimersRef = useRef(new Set<number>());
   const projectFileInputRef = useRef<HTMLInputElement | null>(null);
   const midiFileInputRef = useRef<HTMLInputElement | null>(null);
+  const audioAssetFileInputRef = useRef<HTMLInputElement | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recordDestinationRef = useRef<MediaStreamAudioDestinationNode | null>(null);
   const projectHistoryRef = useRef<Project[]>([project]);
@@ -1462,6 +1645,7 @@ export default function MusicStudio() {
     barsRef.current = project.bars;
     instrumentRef.current = instrument;
     arrangementRef.current = arrangement;
+    audioClipsRef.current = project.audioClips;
     loopSettingsRef.current = {
       enabled: loopEnabled,
       start: loopStartBar,
@@ -1471,7 +1655,8 @@ export default function MusicStudio() {
     masterVolumeRef.current = masterVolume;
   }, [
     bpm, swing, metronome, project.bars, arrangement, instrument,
-    project.automation, masterVolume, loopEnabled, loopStartBar, loopEndBar,
+    project.audioClips, project.automation, masterVolume,
+    loopEnabled, loopStartBar, loopEndBar,
   ]);
 
   useEffect(() => {
@@ -2632,7 +2817,97 @@ export default function MusicStudio() {
     return movedKeys;
   }, [selectedBar, commitProject]);
 
+  const ensureAudioClipBuffers = async (
+    context: AudioContext,
+    targetProject: Project,
+    generation: number,
+  ) => {
+    const assetsById = new Map(
+      targetProject.audioAssets.map((asset) => [asset.id, asset])
+    );
+    const requiredIds = [...new Set(
+      targetProject.audioClips.map((clip) => clip.assetId)
+    )];
+    const bridge = window.katzMusicVault;
+    const vault = bridge ? {
+      encryptAudioChunk: (
+        id: string, index: number, count: number, bytes: Uint8Array
+      ) => bridge.encryptAudioChunk(id, index, count, bytes),
+      decryptAudioChunk: (
+        id: string, index: number, count: number, envelope: string
+      ) => bridge.decryptAudioChunk(id, index, count, envelope),
+    } : undefined;
+
+    for (const assetId of requiredIds) {
+      if (generation !== audioClipLoadGenerationRef.current) return;
+
+      const asset = assetsById.get(assetId);
+      if (!asset) {
+        throw new Error(`Audio clip references missing asset ${assetId}.`);
+      }
+      if (
+        (IS_ELECTRON_RUNTIME || Boolean(bridge) || asset.encrypted) &&
+        vaultGate !== "unlocked"
+      ) {
+        throw new Error("Unlock the Music Studio vault before playing encrypted audio clips.");
+      }
+      if (audioClipBuffersRef.current.has(assetId)) continue;
+
+      const bytes = await audioAssetStore.getAssetBytes(
+        assetId,
+        vault ? { vault } : {},
+      );
+      let decodeBuffer: ArrayBuffer | null = new ArrayBuffer(bytes.byteLength);
+
+      try {
+        if (generation !== audioClipLoadGenerationRef.current) return;
+        new Uint8Array(decodeBuffer).set(bytes);
+
+        const decoded = await context.decodeAudioData(decodeBuffer);
+        decodeBuffer = null;
+
+        if (generation !== audioClipLoadGenerationRef.current) return;
+        if (
+          !Number.isFinite(decoded.duration) ||
+          decoded.duration <= 0 ||
+          decoded.duration + 0.05 < asset.durationSeconds
+        ) {
+          throw new Error(`Decoded audio duration does not match "${asset.name}".`);
+        }
+
+        audioClipBuffersRef.current.set(assetId, decoded);
+      } finally {
+        bytes.fill(0);
+        if (decodeBuffer?.byteLength) {
+          new Uint8Array(decodeBuffer).fill(0);
+        }
+      }
+    }
+  };
+
+  const clearAudioClipPlayback = () => {
+    audioClipLoadGenerationRef.current += 1;
+
+    const sources = new Set([
+      ...audioClipSourcesRef.current,
+      ...activeAudioClipSourcesRef.current.values(),
+    ]);
+    for (const source of sources) {
+      try { source.stop(); } catch { /* Already stopped. */ }
+      try { source.disconnect(); } catch { /* Already disconnected. */ }
+    }
+
+    audioClipSourcesRef.current.clear();
+    activeAudioClipSourcesRef.current.clear();
+    clearMusicAudioClipBuffers(audioClipBuffersRef.current);
+  };
+
   const start = async () => {
+    if (audioClipStartInFlightRef.current || playingRef.current) return;
+    audioClipStartInFlightRef.current = true;
+    const generation = ++audioClipLoadGenerationRef.current;
+    setAudioClipLoading(project.audioClips.length > 0);
+
     try {
       let context = contextRef.current;
       if (!context || context.state === "closed") {
@@ -2642,6 +2917,12 @@ export default function MusicStudio() {
         mixerNodesRef.current = createMixerNodes(context);
       }
       if (!mixerNodesRef.current) mixerNodesRef.current = createMixerNodes(context);
+
+      if (project.audioClips.length) {
+        await ensureAudioClipBuffers(context, project, generation);
+        if (generation !== audioClipLoadGenerationRef.current) return;
+      }
+
       const meterNodes = mixerNodesRef.current;
       if (meterNodes) setMeterSources(getMusicMeterSources(meterNodes));
       if (context.state === "suspended") await context.resume();
@@ -2658,6 +2939,9 @@ export default function MusicStudio() {
       setAudioError(error instanceof Error
         ? `Audio could not start: ${error.message}`
         : "Audio could not start. Check the system audio output and try again.");
+    } finally {
+      audioClipStartInFlightRef.current = false;
+      setAudioClipLoading(false);
     }
   };
 
@@ -2792,7 +3076,19 @@ export default function MusicStudio() {
   }, []);
 
   const stop = () => {
+    audioClipLoadGenerationRef.current += 1;
+    setAudioClipLoading(false);
+
     const context = contextRef.current;
+    const stopTime = context && context.state !== "closed"
+      ? context.currentTime
+      : 0;
+
+    for (const source of audioClipSourcesRef.current) {
+      try { source.stop(stopTime); } catch { /* Already stopped. */ }
+    }
+    audioClipSourcesRef.current.clear();
+    activeAudioClipSourcesRef.current.clear();
     const worklet = mixerNodesRef.current?.vst3Worklet;
     if (context && worklet) {
       worklet.port.postMessage({
@@ -2894,6 +3190,169 @@ export default function MusicStudio() {
     window.addEventListener(STUDIO_COMMAND_EVENT, handleStudioCommand);
     return () => window.removeEventListener(STUDIO_COMMAND_EVENT, handleStudioCommand);
   }, []);
+
+  const importAudioAsset = async (file: File) => {
+    if (audioAssetBusy) return;
+
+    setAudioAssetBusy(true);
+    let sourceBytes: Uint8Array | null = null;
+    let decodeBuffer: ArrayBuffer | null = null;
+
+    try {
+      const isWav = file.name.toLowerCase().endsWith(".wav") ||
+        ["audio/wav", "audio/x-wav", "audio/wave"].includes(file.type.toLowerCase());
+      if (!isWav) throw new Error("Please choose a WAV audio file.");
+      if (file.size < 1 || file.size > MUSIC_AUDIO_ASSET_MAX_BYTES) {
+        throw new Error("Audio files must be between 1 byte and 512 MiB.");
+      }
+      if (project.audioAssets.length >= MAX_MUSIC_AUDIO_ASSETS) {
+        throw new Error(`A project can contain at most ${MAX_MUSIC_AUDIO_ASSETS} audio assets.`);
+      }
+
+      const bridge = window.katzMusicVault;
+      if ((IS_ELECTRON_RUNTIME || bridge) && vaultGate !== "unlocked") {
+        throw new Error("Unlock the Music Studio vault before importing audio.");
+      }
+
+      const fileBuffer = await file.arrayBuffer();
+      sourceBytes = new Uint8Array(fileBuffer);
+      decodeBuffer = fileBuffer.slice(0);
+
+      const decodeContext = contextRef.current && contextRef.current.state !== "closed"
+        ? contextRef.current
+        : new OfflineAudioContext(1, 1, 44100);
+      const decoded = await decodeContext.decodeAudioData(decodeBuffer);
+      decodeBuffer = null; // decodeAudioData may detach its input buffer.
+
+      if (
+        !Number.isFinite(decoded.duration) ||
+        decoded.duration <= 0 ||
+        decoded.duration > MUSIC_AUDIO_ASSET_MAX_DURATION_SECONDS
+      ) {
+        throw new Error("Audio duration must be greater than 0 and no more than 24 hours.");
+      }
+
+      const assetId = `audio_${globalThis.crypto.randomUUID()}`;
+      const vault = bridge ? {
+        encryptAudioChunk: (
+          id: string,
+          chunkIndex: number,
+          chunkCount: number,
+          bytes: Uint8Array,
+        ) => bridge.encryptAudioChunk(id, chunkIndex, chunkCount, bytes),
+        decryptAudioChunk: (
+          id: string,
+          chunkIndex: number,
+          chunkCount: number,
+          envelope: string,
+        ) => bridge.decryptAudioChunk(id, chunkIndex, chunkCount, envelope),
+      } : undefined;
+
+      const stored = await audioAssetStore.putAsset(
+        {
+          assetId,
+          name: file.name,
+          mimeType: "audio/wav",
+          durationSeconds: decoded.duration,
+          bytes: sourceBytes,
+        },
+        vault ? { vault, requireEncryption: true } : {},
+      );
+
+      const audioAsset: MusicAudioAsset = {
+        id: stored.id,
+        name: stored.name,
+        mimeType: stored.mimeType,
+        byteLength: stored.byteLength,
+        durationSeconds: stored.durationSeconds,
+        sha256: stored.sha256,
+        encrypted: stored.encrypted,
+        createdAt: stored.createdAt,
+      };
+
+      commitProject((current) =>
+        current.audioAssets.some((asset) => asset.id === audioAsset.id)
+          ? current
+          : { ...current, audioAssets: [...current.audioAssets, audioAsset] }
+      );
+      setSelectedAudioAssetId(audioAsset.id);
+      setAudioError("");
+    } catch (error) {
+      setAudioError(error instanceof Error ? error.message : "Could not import audio file.");
+    } finally {
+      sourceBytes?.fill(0);
+      if (decodeBuffer?.byteLength) new Uint8Array(decodeBuffer).fill(0);
+      setAudioAssetBusy(false);
+    }
+  };
+
+  const loadAudioAsset = async (event: ChangeEvent<HTMLInputElement>) => {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return;
+
+    try {
+      await importAudioAsset(file);
+    } finally {
+      input.value = "";
+    }
+  };
+
+  const addAudioClipToTimeline = () => {
+    const asset = project.audioAssets.find(
+      (item) => item.id === selectedAudioAssetId
+    );
+    if (!asset || project.audioClips.length >= MAX_MUSIC_AUDIO_CLIPS) return;
+
+    const id = `clip_${globalThis.crypto.randomUUID()}`;
+    const startStep = Math.min(selectedBar * STEPS, audioTimelineSteps - 1);
+
+    const clip: MusicAudioClip = {
+      id,
+      assetId: asset.id,
+      startStep,
+      sourceStartSeconds: 0,
+      sourceEndSeconds: asset.durationSeconds,
+      gain: 1,
+      fadeInSeconds: 0,
+      fadeOutSeconds: 0,
+    };
+
+    commitProject((current) => ({
+      ...current,
+      audioClips: [...current.audioClips, clip],
+    }));
+    setSelectedAudioClipId(id);
+  };
+
+  const splitSelectedAudioClip = () => {
+    if (!selectedAudioClip) return;
+
+    const duration = selectedAudioClip.sourceEndSeconds -
+      selectedAudioClip.sourceStartSeconds;
+    const midpointOffset = Math.max(
+      1,
+      Math.round(duration / 2 / getMusicStepDuration(project.bpm))
+    );
+    const splitAtStep = selectedAudioClip.startStep + midpointOffset;
+    const nextId = `clip_${globalThis.crypto.randomUUID()}`;
+    let didSplit = false;
+
+    commitProject((current) => {
+      const next = splitMusicAudioClip(
+        current.audioClips,
+        selectedAudioClip.id,
+        splitAtStep,
+        current.bpm,
+        nextId,
+      );
+      if (next === current.audioClips) return current;
+      didSplit = true;
+      return { ...current, audioClips: next };
+    });
+
+    if (didSplit) setSelectedAudioClipId(nextId);
+  };
 
   const importDrumSample = async (track: Track, file: File) => {
     try {
@@ -3242,6 +3701,8 @@ export default function MusicStudio() {
     setVaultBusy(true);
     setVaultError("");
     try {
+      stop();
+      clearAudioClipPlayback();
       // Prevent an autosave using the old vault key from finishing
       // after a replacement vault has been restored.
       autosaveRevisionRef.current += 1;
@@ -3378,6 +3839,8 @@ export default function MusicStudio() {
     setVaultBusy(true);
     setVaultError("");
     try {
+      stop();
+      clearAudioClipPlayback();
       autosaveRevisionRef.current += 1;
       await autosaveQueueRef.current;
 
@@ -3661,20 +4124,84 @@ export default function MusicStudio() {
   };
 
   const renderProjectForExport = async (
-    renderOptions: Omit<MusicRenderOptions, "vst3Session">,
+    renderOptions: Omit<MusicRenderOptions, "vst3Session" | "audioClipAssetBytes">,
   ): Promise<AudioBuffer> => {
-    const session = await beginMusicVst3OfflineRender(
-      project,
-      renderOptions.sampleRate ?? 44100,
+    const assetMetadataById = new Map(
+      project.audioAssets.map((asset) => [asset.id, asset]),
     );
+    const audioAssetIds = new Set<string>();
+
+    if (!renderOptions.stemTrack) {
+      for (const clip of project.audioClips) {
+        const asset = assetMetadataById.get(clip.assetId);
+        if (!asset) {
+          throw new Error(`Audio clip references missing asset "${clip.assetId}".`);
+        }
+        const renderWindow = getMusicAudioClipRenderWindow(
+          clip,
+          asset.durationSeconds,
+          project.bpm,
+          project.swing,
+          renderOptions.barIndex,
+        );
+        if (renderWindow) audioAssetIds.add(asset.id);
+      }
+    }
+
+    const bridge = window.katzMusicVault;
+    const assetsToRead = project.audioAssets.filter((asset) =>
+      audioAssetIds.has(asset.id)
+    );
+    if (
+      assetsToRead.length > 0 &&
+      (IS_ELECTRON_RUNTIME || Boolean(bridge) || assetsToRead.some((asset) => asset.encrypted)) &&
+      vaultGate !== "unlocked"
+    ) {
+      throw new Error("Unlock the Music Studio vault before exporting audio clips.");
+    }
+
+    const vault = bridge ? {
+      encryptAudioChunk: (
+        id: string, index: number, count: number, bytes: Uint8Array
+      ) => bridge.encryptAudioChunk(id, index, count, bytes),
+      decryptAudioChunk: (
+        id: string, index: number, count: number, envelope: string
+      ) => bridge.decryptAudioChunk(id, index, count, envelope),
+    } : undefined;
+
+    const audioClipAssetBytes = new Map<string, Uint8Array>();
+    let session: Vst3OfflineRenderSession | null = null;
 
     try {
+      for (const assetId of audioAssetIds) {
+        audioClipAssetBytes.set(
+          assetId,
+          await audioAssetStore.getAssetBytes(
+            assetId,
+            vault ? { vault } : {},
+          ),
+        );
+      }
+
+      session = renderOptions.audioClipsOnly
+        ? null
+        : await beginMusicVst3OfflineRender(
+            project,
+            renderOptions.sampleRate ?? 44100,
+          );
+
       return await renderMusicProject(project, {
         ...renderOptions,
+        audioClipAssetBytes,
         vst3Session: session,
       });
     } finally {
-      await endMusicVst3OfflineRender(session);
+      try {
+        if (session) await endMusicVst3OfflineRender(session);
+      } finally {
+        for (const bytes of audioClipAssetBytes.values()) bytes.fill(0);
+        audioClipAssetBytes.clear();
+      }
     }
   };
 
@@ -3702,13 +4229,17 @@ export default function MusicStudio() {
     setExporting("stem");
     setExportError("");
     try {
+      const audioClipsOnly = exportStemTrack === "audioClips";
       const rendered = await renderProjectForExport({
         sampleRate: exportSampleRate,
-        stemTrack: exportStemTrack,
+        ...(audioClipsOnly
+          ? { audioClipsOnly: true }
+          : { stemTrack: exportStemTrack }),
       });
+      const stemName = audioClipsOnly ? "audio-clips" : exportStemTrack;
       downloadAudio(
         createWavBlob(rendered, exportBitDepth),
-        `katz-studio-${exportStemTrack}-stem.wav`,
+        `katz-studio-${stemName}-stem.wav`,
       );
     } catch (error) {
       setExportError(error instanceof Error ? error.message : "Stem export failed.");
@@ -3723,7 +4254,7 @@ export default function MusicStudio() {
     setExportError("");
 
     try {
-      const tracks: MusicMixerTrack[] = ["kick", "snare", "hat", "melody"];
+      const tracks = INSTRUMENT_MIXER_TRACKS;
       const entries: Array<{ name: string; data: Uint8Array }> = [];
 
       for (const track of tracks) {
@@ -3734,6 +4265,18 @@ export default function MusicStudio() {
         const wav = createWavBlob(rendered, exportBitDepth);
         entries.push({
           name: `${track}.wav`,
+          data: new Uint8Array(await wav.arrayBuffer()),
+        });
+      }
+
+      if (project.audioClips.length > 0) {
+        const rendered = await renderProjectForExport({
+          sampleRate: exportSampleRate,
+          audioClipsOnly: true,
+        });
+        const wav = createWavBlob(rendered, exportBitDepth);
+        entries.push({
+          name: "audio-clips.wav",
           data: new Uint8Array(await wav.arrayBuffer()),
         });
       }
@@ -3862,11 +4405,20 @@ export default function MusicStudio() {
     if (!context || !noise || !mixerNodes || context.state === "closed") return;
 
     const uiTimers = uiTimersRef.current;
+    const audioClipSources = audioClipSourcesRef.current;
+    const activeAudioClipSources = activeAudioClipSourcesRef.current;
     const initialLoop = loopSettingsRef.current;
     let songStep = initialLoop.enabled ? initialLoop.start * STEPS : 0;
     let nextTime = context.currentTime + 0.05;
     const schedulerSamples: number[] = [];
     let lastPerformanceReportAt = performance.now();
+    const audioClipsByStep = new Map<number, MusicAudioClip[]>();
+
+    for (const clip of audioClipsRef.current) {
+      const startingHere = audioClipsByStep.get(clip.startStep) ?? [];
+      startingHere.push(clip);
+      audioClipsByStep.set(clip.startStep, startingHere);
+    }
 
     const scheduleAhead = () => {
       const schedulerPassStartedAt = performance.now();
@@ -3944,6 +4496,75 @@ export default function MusicStudio() {
           playMetronomeClick(
             context, scheduledTime, currentStep === 0, mixerNodes.master
           );
+        }
+
+        // The audio lane is independent of the drum/pattern bar mute state.
+        // Each clip is scheduled once, at its musical start step.
+        const startingAudioClips = audioClipsByStep.get(songStep) ?? [];
+
+        for (const audioClip of startingAudioClips) {
+          const buffer = audioClipBuffersRef.current.get(audioClip.assetId);
+          if (!buffer) continue;
+
+          const sourceOffset = audioClip.sourceStartSeconds;
+          const availableDuration = Math.max(0, buffer.duration - sourceOffset);
+          const clipDuration = audioClip.sourceEndSeconds - sourceOffset;
+          const duration = Math.min(clipDuration, availableDuration);
+
+          if (!Number.isFinite(duration) || duration <= 0.005) continue;
+
+          const source = context.createBufferSource();
+          const gainNode = context.createGain();
+          source.buffer = buffer;
+          source.connect(gainNode);
+          gainNode.connect(mixerNodes.channels.audioClips.gain);
+
+          const effectiveClip = duration < clipDuration
+            ? {
+                ...audioClip,
+                sourceEndSeconds: sourceOffset + duration,
+                fadeInSeconds: Math.min(audioClip.fadeInSeconds, duration),
+                fadeOutSeconds: Math.min(audioClip.fadeOutSeconds, duration),
+              }
+            : audioClip;
+
+          if (effectiveClip.fadeInSeconds > 0 || effectiveClip.fadeOutSeconds > 0) {
+            gainNode.gain.setValueCurveAtTime(
+              createMusicAudioClipGainEnvelope(effectiveClip),
+              scheduledTime,
+              duration,
+            );
+          } else {
+            gainNode.gain.setValueAtTime(audioClip.gain, scheduledTime);
+          }
+
+          source.onended = () => {
+            audioClipSourcesRef.current.delete(source);
+            if (activeAudioClipSourcesRef.current.get(audioClip.id) === source) {
+              activeAudioClipSourcesRef.current.delete(audioClip.id);
+            }
+            source.disconnect();
+            gainNode.disconnect();
+          };
+
+          try {
+            const previous = activeAudioClipSourcesRef.current.get(audioClip.id);
+            if (previous) {
+              try { previous.stop(scheduledTime); } catch { /* Already stopped. */ }
+            }
+
+            source.start(scheduledTime, sourceOffset, duration);
+            audioClipSourcesRef.current.add(source);
+            activeAudioClipSourcesRef.current.set(audioClip.id, source);
+          } catch (error) {
+            source.disconnect();
+            gainNode.disconnect();
+            setAudioError(
+              error instanceof Error
+                ? `Audio clip could not play: ${error.message}`
+                : "Audio clip could not play."
+            );
+          }
         }
 
         if (arrangementRef.current[currentBar]) {
@@ -4067,6 +4688,12 @@ export default function MusicStudio() {
       window.clearInterval(interval);
       uiTimers.forEach((timer) => window.clearTimeout(timer));
       uiTimers.clear();
+
+      for (const source of audioClipSources) {
+        try { source.stop(context.currentTime); } catch { /* Already stopped. */ }
+      }
+      audioClipSources.clear();
+      activeAudioClipSources.clear();
     };
   }, [playing]);
 
@@ -4200,7 +4827,7 @@ export default function MusicStudio() {
         </div>
 
         <div className="music-transport">
-          <button className={`music-play-button ${playing ? "is-playing" : ""}`} onClick={playing ? stop : start} type="button" aria-label={playing ? "Stop playback" : "Start playback"} title="Play / Stop (Space)">
+          <button className={`music-play-button ${playing ? "is-playing" : ""}`} onClick={playing || audioClipLoading ? stop : start} type="button" aria-label={playing ? "Stop playback" : audioClipLoading ? "Cancel audio loading" : "Start playback"} title="Play / Stop (Space)">
             {playing ? <Square size={14} fill="currentColor" /> : <Play size={15} fill="currentColor" />}
             {playing ? "Stop" : "Play"}
           </button>
@@ -4326,11 +4953,14 @@ export default function MusicStudio() {
             onChange={(event) => setExportStemTrack(event.currentTarget.value as MusicMixerTrack)}
             aria-label="Stem track"
           >
-            {MIXER_TRACKS.map((track) => (
+            {INSTRUMENT_MIXER_TRACKS.map((track) => (
               <option key={track} value={track}>
                 {track.charAt(0).toUpperCase() + track.slice(1)}
               </option>
             ))}
+            <option value="audioClips" disabled={!project.audioClips.length}>
+              Audio Clips
+            </option>
           </select>
         </label>
         <button type="button" disabled={exporting !== null || recording}
@@ -4486,6 +5116,55 @@ export default function MusicStudio() {
               );
             })}
           </div>
+
+          <section className="music-slicer music-audio-library">
+            <div className="music-slicer-heading">
+              <div>
+                <span className="music-eyebrow">AUDIO LIBRARY</span>
+                <h3>Audio Assets</h3>
+              </div>
+              <div className="music-audio-library-actions">
+                <span>{project.audioAssets.length} ASSETS</span>
+                <button
+                  type="button"
+                  className="music-slicer-load"
+                  disabled={
+                    audioAssetBusy || vaultBusy || exporting !== null || recording ||
+                    ((IS_ELECTRON_RUNTIME || Boolean(window.katzMusicVault)) && vaultGate !== "unlocked")
+                  }
+                  onClick={() => audioAssetFileInputRef.current?.click()}
+                >
+                  {audioAssetBusy ? "IMPORTING…" : "IMPORT WAV"}
+                </button>
+              </div>
+            </div>
+            <input
+              ref={audioAssetFileInputRef}
+              type="file"
+              accept=".wav,audio/wav,audio/x-wav"
+              hidden
+              onChange={(event) => void loadAudioAsset(event)}
+            />
+            {project.audioAssets.length === 0 ? (
+              <p className="music-audio-library-empty">
+                No audio assets yet. Import a WAV to add it to this project’s library.
+              </p>
+            ) : (
+              <div className="music-audio-library-list">
+                {project.audioAssets.map((asset) => (
+                  <div className="music-audio-library-item" key={asset.id}>
+                    <div>
+                      <strong>{asset.name}</strong>
+                      <small>
+                        {asset.mimeType.toUpperCase()} · {(asset.byteLength / (1024 * 1024)).toFixed(2)} MiB · {asset.encrypted ? "VAULT ENCRYPTED" : "LOCAL · UNENCRYPTED"}
+                      </small>
+                    </div>
+                    <span>{asset.durationSeconds.toFixed(2)} s</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
 
           <section className="music-slicer">
             <div className="music-slicer-heading">
@@ -4829,6 +5508,304 @@ export default function MusicStudio() {
           </div>
         </section>
 
+        <section className="music-slicer music-audio-timeline">
+          <div className="music-slicer-heading">
+            <div>
+              <span className="music-eyebrow">ARRANGEMENT · AUDIO LANE</span>
+              <h3>Audio Clips</h3>
+            </div>
+            <div className="music-audio-timeline-toolbar">
+              <select
+                value={selectedAudioAssetId}
+                onChange={(event) => setSelectedAudioAssetId(event.currentTarget.value)}
+                aria-label="Choose an audio asset"
+              >
+                <option value="">Choose audio asset…</option>
+                {project.audioAssets.map((asset) => (
+                  <option value={asset.id} key={asset.id}>{asset.name}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="music-slicer-load"
+                disabled={
+                  !selectedAudioAssetId ||
+                  project.audioClips.length >= MAX_MUSIC_AUDIO_CLIPS ||
+                  playing || audioClipLoading || audioAssetBusy
+                }
+                onClick={addAudioClipToTimeline}
+              >
+                ADD AT BAR {selectedBar + 1}
+              </button>
+            </div>
+          </div>
+
+          {project.audioAssets.length === 0 ? (
+            <p className="music-audio-library-empty">
+              Import a WAV in Audio Assets before adding timeline clips.
+            </p>
+          ) : project.audioClips.length === 0 ? (
+            <p className="music-audio-library-empty">
+              Choose an asset and add it to the selected bar to create your first clip.
+            </p>
+          ) : (
+            <div className="music-audio-timeline-scroll">
+              <div
+                className="music-audio-timeline-track"
+                style={{
+                  minWidth: `${Math.max(720, project.bars.length * 56)}px`,
+                  backgroundSize: `${100 / project.bars.length}% 100%`,
+                }}
+                onDragOver={(event) => event.preventDefault()}
+                onDrop={(event) => {
+                  event.preventDefault();
+                  if (playing || audioClipLoading) return;
+
+                  const clipId = event.dataTransfer.getData("text/plain");
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  const fraction = Math.max(
+                    0,
+                    Math.min(1, (event.clientX - rect.left) / rect.width)
+                  );
+                  const step = Math.max(
+                    0,
+                    Math.min(audioTimelineSteps - 1, Math.round(fraction * audioTimelineSteps))
+                  );
+
+                  commitProject((current) => {
+                    const next = moveMusicAudioClip(current.audioClips, clipId, step);
+                    return next === current.audioClips
+                      ? current
+                      : { ...current, audioClips: next };
+                  });
+                }}
+              >
+                {project.audioClips.map((clip) => {
+                  const asset = project.audioAssets.find(
+                    (item) => item.id === clip.assetId
+                  );
+                  const durationSteps =
+                    (clip.sourceEndSeconds - clip.sourceStartSeconds) /
+                    getMusicStepDuration(bpm);
+                  const left = clip.startStep / audioTimelineSteps * 100;
+                  const width = Math.max(
+                    0.8,
+                    Math.min(
+                      durationSteps,
+                      Math.max(0, audioTimelineSteps - clip.startStep)
+                    ) / audioTimelineSteps * 100
+                  );
+
+                  return (
+                    <button
+                      type="button"
+                      key={clip.id}
+                      draggable={!playing && !audioClipLoading}
+                      className={`music-audio-timeline-clip ${selectedAudioClipId === clip.id ? "is-selected" : ""}`}
+                      style={{ left: `${left}%`, width: `${width}%` }}
+                      title={`${asset?.name ?? "Missing asset"} · ${clip.sourceStartSeconds.toFixed(2)}–${clip.sourceEndSeconds.toFixed(2)} s · Drag to move`}
+                      aria-pressed={selectedAudioClipId === clip.id}
+                      onClick={() => setSelectedAudioClipId(clip.id)}
+                      onDragStart={(event) => {
+                        event.dataTransfer.effectAllowed = "move";
+                        event.dataTransfer.setData("text/plain", clip.id);
+                      }}
+                    >
+                      <span>{asset?.name ?? "Missing audio asset"}</span>
+                      <small>{(clip.sourceEndSeconds - clip.sourceStartSeconds).toFixed(2)} s</small>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {selectedAudioClip && selectedAudioClipAsset && (
+            <div className="music-audio-clip-inspector">
+              <div className="music-audio-clip-inspector-heading">
+                <strong>{selectedAudioClipAsset.name}</strong>
+                <span>
+                  BAR {Math.floor(selectedAudioClip.startStep / STEPS) + 1}
+                  {" · "}
+                  STEP {selectedAudioClip.startStep % STEPS + 1}
+                </span>
+              </div>
+
+              <label>
+                <span>Timeline position</span>
+                <input
+                  type="range"
+                  min="0"
+                  max={audioTimelineSteps - 1}
+                  step="1"
+                  value={Math.min(selectedAudioClip.startStep, audioTimelineSteps - 1)}
+                  disabled={playing || audioClipLoading}
+                  onChange={(event) => {
+                    const step = Number(event.currentTarget.value);
+                    commitProject((current) => {
+                      const next = moveMusicAudioClip(current.audioClips, selectedAudioClip.id, step);
+                      return next === current.audioClips
+                        ? current
+                        : { ...current, audioClips: next };
+                    });
+                  }}
+                />
+              </label>
+
+              <label>
+                <span>Trim start <output>{selectedAudioClip.sourceStartSeconds.toFixed(2)} s</output></span>
+                <input
+                  type="range"
+                  min="0"
+                  max={Math.max(0, selectedAudioClip.sourceEndSeconds - 0.01)}
+                  step="0.01"
+                  value={selectedAudioClip.sourceStartSeconds}
+                  disabled={playing || audioClipLoading}
+                  onChange={(event) => {
+                    const startSeconds = Number(event.currentTarget.value);
+                    commitProject((current) => {
+                      const next = trimMusicAudioClip(
+                        current.audioClips,
+                        selectedAudioClip.id,
+                        startSeconds,
+                        selectedAudioClip.sourceEndSeconds,
+                        selectedAudioClipAsset.durationSeconds,
+                        current.bpm,
+                      );
+                      return next === current.audioClips
+                        ? current
+                        : { ...current, audioClips: next };
+                    });
+                  }}
+                />
+              </label>
+
+              <label>
+                <span>Trim end <output>{selectedAudioClip.sourceEndSeconds.toFixed(2)} s</output></span>
+                <input
+                  type="range"
+                  min={selectedAudioClip.sourceStartSeconds + 0.01}
+                  max={selectedAudioClipAsset.durationSeconds}
+                  step="0.01"
+                  value={selectedAudioClip.sourceEndSeconds}
+                  disabled={playing || audioClipLoading}
+                  onChange={(event) => {
+                    const endSeconds = Number(event.currentTarget.value);
+                    commitProject((current) => {
+                      const next = trimMusicAudioClip(
+                        current.audioClips,
+                        selectedAudioClip.id,
+                        selectedAudioClip.sourceStartSeconds,
+                        endSeconds,
+                        selectedAudioClipAsset.durationSeconds,
+                        current.bpm,
+                      );
+                      return next === current.audioClips
+                        ? current
+                        : { ...current, audioClips: next };
+                    });
+                  }}
+                />
+              </label>
+
+              <label>
+                <span>Clip gain <output>{selectedAudioClip.gain.toFixed(2)}×</output></span>
+                <input
+                  type="range"
+                  min="0"
+                  max="4"
+                  step="0.01"
+                  value={selectedAudioClip.gain}
+                  disabled={playing || audioClipLoading}
+                  onChange={(event) => {
+                    const gain = Number(event.currentTarget.value);
+                    commitProject((current) => ({
+                      ...current,
+                      audioClips: setMusicAudioClipGain(
+                        current.audioClips, selectedAudioClip.id, gain
+                      ),
+                    }));
+                  }}
+                />
+              </label>
+
+              <label>
+                <span>Fade in <output>{selectedAudioClip.fadeInSeconds.toFixed(2)} s</output></span>
+                <input
+                  type="range"
+                  min="0"
+                  max={selectedAudioClip.sourceEndSeconds - selectedAudioClip.sourceStartSeconds}
+                  step="0.01"
+                  value={selectedAudioClip.fadeInSeconds}
+                  disabled={playing || audioClipLoading}
+                  onChange={(event) => {
+                    const fade = Number(event.currentTarget.value);
+                    commitProject((current) => ({
+                      ...current,
+                      audioClips: setMusicAudioClipFades(
+                        current.audioClips,
+                        selectedAudioClip.id,
+                        fade,
+                        selectedAudioClip.fadeOutSeconds,
+                      ),
+                    }));
+                  }}
+                />
+              </label>
+
+              <label>
+                <span>Fade out <output>{selectedAudioClip.fadeOutSeconds.toFixed(2)} s</output></span>
+                <input
+                  type="range"
+                  min="0"
+                  max={selectedAudioClip.sourceEndSeconds - selectedAudioClip.sourceStartSeconds}
+                  step="0.01"
+                  value={selectedAudioClip.fadeOutSeconds}
+                  disabled={playing || audioClipLoading}
+                  onChange={(event) => {
+                    const fade = Number(event.currentTarget.value);
+                    commitProject((current) => ({
+                      ...current,
+                      audioClips: setMusicAudioClipFades(
+                        current.audioClips,
+                        selectedAudioClip.id,
+                        selectedAudioClip.fadeInSeconds,
+                        fade,
+                      ),
+                    }));
+                  }}
+                />
+              </label>
+
+              <div className="music-audio-clip-actions">
+                <button
+                  type="button"
+                  className="music-playlist-action"
+                  disabled={playing || audioClipLoading}
+                  onClick={splitSelectedAudioClip}
+                >
+                  SPLIT AT MIDPOINT
+                </button>
+                <button
+                  type="button"
+                  className="music-playlist-action"
+                  disabled={playing || audioClipLoading}
+                  onClick={() => {
+                    const id = selectedAudioClip.id;
+                    commitProject((current) => ({
+                      ...current,
+                      audioClips: current.audioClips.filter((clip) => clip.id !== id),
+                    }));
+                    setSelectedAudioClipId("");
+                  }}
+                >
+                  REMOVE CLIP
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+
         <section className="music-control-panel music-automation-panel">
           <div className="music-playlist-header">
             <div><span className="music-eyebrow">TIMELINE CONTROL</span><h2>Automation</h2></div>
@@ -5130,7 +6107,7 @@ export default function MusicStudio() {
               return (
                 <div className="music-mixer-channel" key={track}>
                   <div className="music-mixer-channel-title">
-                    <strong>{track === "hat" ? "Closed Hat" : track[0].toUpperCase() + track.slice(1)}</strong>
+                    <strong>{track === "hat" ? "Closed Hat" : track === "audioClips" ? "Audio Clips" : track[0].toUpperCase() + track.slice(1)}</strong>
                     <span>{Math.round(settings.volume * 100)}%</span>
                   </div>
                   <label className="music-mixer-control">

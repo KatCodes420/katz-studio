@@ -118,9 +118,9 @@ function connected(from, to) {
   return from.connections.includes(to);
 }
 
-const tracks = ["kick", "snare", "hat", "melody"];
+const tracks = ["kick", "snare", "hat", "melody", "audioClips"];
 
-test("Creates exactly four independent channel analysers", () => {
+test("Creates exactly five independent channel analysers", () => {
   assert.deepEqual(Object.keys(nodes.channels).sort(), [...tracks].sort());
 
   for (const track of tracks) {
@@ -188,7 +188,7 @@ test("Playback and both sample-preview paths register meter sources", () => {
   assert.equal((studio.match(/new AudioContext\(/g) || []).length, 3);
 });
 
-test("Mixer UI displays master and all four channel analysers", () => {
+test("Mixer UI displays master and all five channel analysers", () => {
   assert.ok(studio.includes("<MusicLevelMeters"));
   assert.ok(studio.includes("channels={meterSources?.channels ?? null}"));
   assert.ok(studio.includes("master={meterSources?.master ?? null}"));

@@ -175,20 +175,23 @@ Long-term capabilities:
 
 ### Music Studio
 
-Long-term capabilities:
-- Complete Piano Roll editing.
-- Longer arrangements and clip editing.
-- Sample browser and slicing.
-- Additional instruments.
-- Real-time channel meters.
-- Automation recording.
-- Audio recording and editing.
-- Individual stem export.
-- Sample-rate and bit-depth controls.
-- VST3 processing, routing, state and automation.
+Implemented foundation:
+- [x] Piano Roll editing, including multi-note clipboard, duplication, keyboard shortcuts, undo and redo.
+- [x] Multi-bar arrangement editing, automation lanes and non-destructive audio-clip editing.
+- [x] Sample browser, custom drum samples and slicing.
+- [x] Real-time channel meters and automation recording.
+- [x] Live audio recording and imported WAV clip playback.
+- [x] Individual instrument stems, all-instrument stem ZIP export and a dedicated audio-clips stem.
+- [x] Sample-rate and WAV bit-depth controls.
+- [x] VST3 hosting, scanning, routing, state restoration, live automation and offline rendering.
+
+Remaining Music Studio work:
+- [ ] Additional instruments and deeper preset coverage.
+- [ ] Route audio clips through a dedicated mixer channel, with channel processing and independent stem behavior.
+- [ ] Continue improving audio arrangement and editing workflows.
+- [ ] Validate native-plugin export compatibility with real third-party plugin smoke tests.
 
 Detailed Music Studio milestones and implementation tracking are maintained in [MUSIC_STUDIO_ROADMAP.md](./MUSIC_STUDIO_ROADMAP.md).
-
 ## 5. Shared platform roadmap
 
 These capabilities should make the four studios feel like parts of one application.
@@ -341,7 +344,7 @@ Verification: 109/109 timeline tests and 33/33 Video multi-selection/nesting int
 
 Known limits: nesting is limited to four levels and 10,000 flattened clips. Strict resolution rejects missing sequence references, cycles, invalid timing and source windows outside the referenced sequence duration. Parent inheritance currently covers transform, opacity and volume keyframes; broader effect types remain future work.
 
-### Current active milestone — Nested transforms and full rendering
+### Completed milestone — Nested transforms and full rendering
 
 - [x] Composite all simultaneously active visual tracks in the live preview, including nested child layers.
 - [x] Apply parent transform, opacity and volume keyframes to nested child media.
@@ -382,7 +385,7 @@ Verification: 113/113 timeline tests and 33/33 Video nesting tests passed. Produ
 
 Verification: 114/114 timeline tests and 34/34 Video multi-selection/nesting tests passed. The real FFmpeg nested export passed, including fade-in, fade-out, inherited opacity, position, scale and volume animation. Production build succeeded. Lint has zero errors and one existing VST3 Panel warning. `git diff --check` passed.
 
-### Next Video timeline milestones
+### Completed Video timeline milestones
 
 - [x] Cross-dissolves, fade-through-black and directional wipes.
 - [x] Editable title clips with styling, live preview, nesting and FFmpeg export.
@@ -409,32 +412,51 @@ Verification: 114/114 timeline tests and 34/34 Video multi-selection/nesting tes
 ### Strategic investment status after 0.5.0
 
 - **Unified commands and discovery — foundation complete.** The Command Center and shortcut registry exist; contextual shortcut coverage in individual tools remains.
-- **Shared editing behavior — foundation complete, continued work required.** Shared selection, clipboard and history primitives exist. Specialized workflows such as Piano Roll note copy/paste remain incomplete.
+- **Shared editing behavior — foundation complete, specialist workflows advancing.** Shared selection, clipboard and history primitives are implemented. Piano Roll note copy/paste, duplication, keyboard handling and undo/redo are complete.
 - **Project reliability — foundations complete.** Recovery foundations span the studios, and Music Studio has its encrypted desktop vault. Reliability, migration and recovery coverage should continue to expand.
 - **Asset and media browser — foundation complete.** The Asset Browser and supported media handoff are implemented; richer management capabilities remain future work.
-- **Timeline editing — major Video milestone complete.** Video grouping, nesting, ripple editing and related workflows are implemented. Animation and Music timeline workflows still need specialist improvements.
-- **Non-destructive editing — partially complete.** Video clip effects and keyframes, plus Drawing layer opacity and blend modes, are available. Broader masks and adjustment-layer workflows remain.
-- **Export and rendering — partially complete.** Video render-queue and export-preset work is implemented. Music stem export and sample-rate/bit-depth controls are implemented; offline VST3 rendering remains open.
+- **Timeline editing — major Video milestone complete.** Video grouping, nesting, ripple editing and related workflows are implemented. Music now has non-destructive audio clips with live playback and offline export; mixer-channel routing remains. Animation timeline workflows still need specialist improvements.
+- **Non-destructive editing — partially complete.** Video clip effects and keyframes, Drawing layer opacity and blend modes, and Music audio-clip trims/gain/fades are available. Broader masks and adjustment-layer workflows remain.
+- **Export and rendering — advanced Music foundation complete; wider work remains.** Music supports WAV/FLAC mix export, selected-bar export, instrument stems, audio-clip stems, sample-rate/bit-depth controls and offline VST3 processing. Video render-queue and export-preset work is implemented; broader cross-studio export workflows can continue to improve.
 - **Drawing and Animation specialist tools — ongoing.** Continue toward the long-term capabilities in their studio roadmaps.
 - **Music instruments and sample management — foundation complete.** Sample browsing, slicing and presets are implemented; additional instruments remain.
 - **Video specialist capabilities — substantially advanced.** Proxy/relinking, transitions, color tools and render management are checked off in the Video milestone list.
-- **VST3 — live hosting and automation implemented.** Inspection, scanning, instantiation, native audio processing, mixer routing, editor/state restoration and live parameter automation are implemented. Offline VST3 rendering for WAV/FLAC and stem exports remains open.
+- **VST3 — live and offline hosting implemented.** Inspection, scanning, instantiation, native audio processing, mixer routing, editor/state restoration, live parameter automation and offline WAV/FLAC/stem rendering are implemented. Automated integration coverage exists; real third-party plugin export smoke tests remain advisable.
 - **Collaboration, advanced AI and expensive rigging/multicamera systems — postponed.** Keep these behind reliable core workflows.
 
-### Next major milestone — Piano Roll clipboard and keyboard workflow
+### Completed milestone — Music offline rendering and audio-clip exports
 
-The next shared-editing investment is to complete the missing Piano Roll note operations:
+- [x] Host native VST3 plugins in separate offline render sessions for WAV/FLAC and instrument-stem exports.
+- [x] Restore plugin state and process MIDI plus sample-offset parameter automation during offline rendering.
+- [x] Process native plugin audio before render-tail measurement and trimming.
+- [x] Include imported audio clips in full-mix WAV/FLAC exports.
+- [x] Preserve clip arrangement positions, source trims, gain and fades in full-song and selected-bar renders.
+- [x] Export audio clips as a separate WAV stem and include that stem in the all-stems ZIP.
+- [x] Add automated model, timing, fade, export-routing and VST3 integration coverage.
 
-- [ ] Copy, paste and duplicate selected MIDI notes.
-- [ ] Preserve relative timing, pitch, note length and velocity when copying groups.
-- [ ] Assign fresh note identities to pasted copies.
-- [ ] Integrate contextual Piano Roll keyboard shortcuts with the shared shortcut registry.
-- [ ] Ensure shortcuts do not interfere with text-entry controls or unrelated workspace commands.
-- [ ] Make each copy, paste or duplicate operation a coherent undoable edit.
-- [ ] Add regression tests for single notes, multi-note selections, timing, velocity, duplicate placement, undo and redo.
+Automated tests and the production build pass. A real desktop export smoke test with imported audio and third-party VST3 plugins is still advisable.
 
-The detailed Music Studio checklist remains in `MUSIC_STUDIO_ROADMAP.md`. These tasks stay open until implementation and verification are complete.
+### Completed milestone — Audio clip mixer integration
 
+- [x] Add a backward-compatible Audio Clips mixer channel to new and existing projects.
+- [x] Expose channel volume, pan, mute/solo, delay/reverb sends and live metering.
+- [x] Route live audio clip playback and offline clip rendering through the dedicated channel.
+- [x] Preserve non-destructive source trims, fades and per-clip gain.
+- [x] Keep instrument stems and the Audio Clips stem isolated, without duplicate audio.
+- [x] Add regression tests for model parsing, mixer routing, automation, metering and exports.
+
+Automated Music tests, production build and lint pass. Real Electron desktop export and vault lock/unlock smoke testing remains open.
+
+### Next Music validation milestone — Desktop audio export smoke testing
+
+- [ ] Import WAV assets in the Electron desktop app and verify playback through the Audio Clips mixer channel.
+- [ ] Check channel volume, pan, mute/solo and delay/reverb sends during playback.
+- [ ] Smoke-test full-mix, selected-bar, four instrument-stem and Audio Clips stem exports.
+- [ ] Verify all-stems ZIP contents and confirm no duplicate or missing audio.
+- [ ] Repeat export checks after vault lock and unlock.
+- [ ] Smoke-test offline rendering with real third-party VST3 plugins where available.
+
+The broader cross-studio priority remains non-destructive masks and adjustment-layer workflows. See the specialist studio roadmaps before selecting their implementation scope.
 ## Related roadmaps
 
 - [Music Studio Roadmap](./MUSIC_STUDIO_ROADMAP.md)

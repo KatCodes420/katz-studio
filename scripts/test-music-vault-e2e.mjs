@@ -412,6 +412,7 @@ try {
     throw new Error(`Renderer errors: ${pageErrors.join("; ")}`);
   }
 
+  e2eCompleted = true;
   console.log("\nALL ELECTRON VAULT E2E TESTS PASSED");
 } catch (error) {
   console.error("\nELECTRON VAULT E2E TEST FAILED");

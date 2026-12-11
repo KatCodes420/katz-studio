@@ -132,6 +132,9 @@ async function main() {
     tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "katz-assets-test-"));
     const tempHome = path.join(tempRoot, "home");
     const fixtureDir = path.join(tempRoot, "fixtures");
+    const videoDataRoot = path.join(
+      tempHome, ".local", "share", "katz-studio", "video-studio"
+    );
     fs.mkdirSync(tempHome, { recursive: true });
     fs.mkdirSync(fixtureDir, { recursive: true });
 
@@ -143,6 +146,7 @@ async function main() {
       env: {
         ...process.env,
         HOME: tempHome,
+        XDG_DATA_HOME: path.join(tempHome, ".local", "share"),
         KATZ_API_PORT: String(port),
         KATZ_FFMPEG_PATH: process.env.KATZ_FFMPEG_PATH || "ffmpeg",
         KATZ_FFPROBE_PATH: process.env.KATZ_FFPROBE_PATH || "ffprobe",
@@ -304,8 +308,8 @@ async function main() {
       "-v", "error",
       "-show_entries", "stream=codec_name,width,height",
       "-of", "json",
-      path.join(tempHome, ".katz-studio", "video-studio", "proxies",
-        fs.readdirSync(path.join(tempHome, ".katz-studio", "video-studio", "proxies"))
+      path.join(videoDataRoot, "proxies",
+        fs.readdirSync(path.join(videoDataRoot, "proxies"))
           .find(name => name.endsWith(".mp4")))
     ], { encoding: "utf8" });
     const proxyInfo = JSON.parse(proxyProbe).streams[0];
@@ -438,9 +442,7 @@ async function main() {
       "Video preview returns the requested byte range"
     );
 
-    const mediaDir = path.join(
-      tempHome, ".katz-studio", "video-studio", "media"
-    );
+    const mediaDir = path.join(videoDataRoot, "media");
     const storedFiles = fs.readdirSync(mediaDir)
       .filter((name) => !name.startsWith("."));
     check(storedFiles.length === 3,

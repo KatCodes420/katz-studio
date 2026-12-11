@@ -92,7 +92,7 @@ Updated: 10 December 2026
 - [x] Plugin scanning and management: scan standard platform locations or a selected folder, inspect bundles in isolated processes, deduplicate results and report per-plugin errors.
 - [x] Save and restore plugin state in Music Studio projects.
 - [x] Live VST3 parameter automation: persist per-plugin/per-parameter lanes, record selected controls with WRITE, and apply normalized sample-offset automation during playback and live mix recording.
-- [ ] Offline VST3 rendering for WAV/FLAC and stem exports; the current offline renderer does not host native VST3 plugins.
+- [x] Offline VST3 rendering for full-mix WAV/FLAC and instrument-stem exports, including plugin state restoration, MIDI, sample-offset automation and native processing before tail trimming.
 - [x] Package the native VST3 audio server and inspection utility with desktop builds.
 
 ### VST3 real-time transport hardening
@@ -105,6 +105,18 @@ Updated: 10 December 2026
 - [x] Test delayed, reordered, duplicate, malformed and overflowing responses.
 - [x] Preserve sample-accurate MIDI event offsets in the worklet.
 
+### Completed milestone — Offline VST3 rendering
+
+- [x] Start a native offline plugin session separate from the live host and restore the current saved plugin state.
+- [x] Render native plugin audio for full-mix WAV/FLAC and instrument-stem exports.
+- [x] Send instrument MIDI note events and sample-offset parameter automation to the native host.
+- [x] Process audio using the plugin's negotiated native block size.
+- [x] Process plugin audio before measuring silence and trimming the final render tail.
+- [x] Close offline sessions after rendering and during application shutdown.
+- [x] Add automated coverage for offline session isolation, state restoration, block size, MIDI, automation, IPC trust and cleanup.
+
+The integration checks validate the renderer's wiring and lifecycle. They do not replace smoke testing with real third-party plugins on supported desktop platforms.
+
 ## Phase 6 — Professional workflow
 - [x] Autosave and crash recovery
 - [x] Project templates
@@ -116,7 +128,7 @@ Updated: 10 December 2026
 - [x] Export individual stems (single-track WAV and all-stems ZIP)
 - [x] Export sample-rate selection (44.1/48/96 kHz) and WAV bit-depth options (16/24/32-bit)
 - [x] Main-thread audio scheduler-load and browser AudioContext latency monitoring (sample rate and base/output latency where supported; does not report audio-render-thread CPU).
-- [x] Targeted live-scheduler allocation reduction using direct drum-lane checks and melody-note iteration; offline rendering remains unchanged.
+- [x] Targeted live-scheduler allocation reduction using direct drum-lane checks and melody-note iteration; live and offline scheduling remain separate paths.
 
 ### Completed milestone — Music Studio 0.5.0 encrypted desktop vault
 
@@ -154,6 +166,31 @@ The cryptographic implementation has not received an independent external securi
 - [x] Select 16-, 24- or 32-bit integer PCM for WAV output; FLAC remains encoded by the existing 16-bit encoder.
 - [x] Add byte-level WAV and ZIP integrity tests and stem-render integration checks.
 
+### Completed milestone — Audio clip arrangement and offline export
+
+- [x] Store imported WAV assets separately from project JSON in integrity-checked chunks.
+- [x] Support encrypted audio-asset storage through the Electron Music Studio vault.
+- [x] Represent clips non-destructively with arrangement position, source start/end, gain and fade metadata.
+- [x] Import, add, move, trim, split, adjust, select and remove audio clips in the arrangement workflow.
+- [x] Decode and schedule audio clips during live arrangement playback.
+- [x] Include audio clips in full-song WAV/FLAC mix exports.
+- [x] Include clips in selected-bar renders, including clips crossing the bar boundary with their source offset and fade progress preserved.
+- [x] Export a dedicated Audio Clips WAV stem and include it in the all-stems ZIP.
+- [x] Add automated coverage for asset storage, project validation, playback envelopes, buffer clearing, render timing, fades and export routing.
+
+### Completed milestone — Audio clip mixer integration
+
+- [x] Add a backward-compatible `audioClips` mixer channel to new and existing projects.
+- [x] Route live audio clips through dedicated channel gain, pan, mute/solo, delay/reverb sends and analyser.
+- [x] Expose Audio Clips mixer controls and live peak/RMS/clipping metering.
+- [x] Support volume and pan automation for the Audio Clips channel.
+- [x] Route full-mix, selected-bar and Audio Clips stem renders through the dedicated channel while preserving non-destructive clip trims and fades.
+- [x] Keep Kick, Snare, Hat and Melody stems isolated from the Audio Clips stem and include the Audio Clips stem once in the all-stems ZIP.
+- [x] Add regression coverage for mixer defaults, legacy project parsing, stem isolation, automation, metering and offline routing.
+
+The Music test suite, production build and lint pass. Real Electron desktop smoke testing with imported audio assets and vault lock/unlock remains outstanding.
+
 ### Updated next priorities
 
-1. Offline VST3 rendering: host native plugins during WAV/FLAC and stem exports and apply saved parameter automation. Live playback and live mix recording automation are implemented; offline exports are not.
+1. **End-to-end desktop export validation.** Smoke-test full-mix, selected-bar, instrument-stem and Audio Clips stem exports with imported audio assets, including vault lock/unlock and third-party VST3 plugins.
+2. **Additional instruments.** Expand the built-in instrument and preset library.

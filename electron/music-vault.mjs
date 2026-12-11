@@ -31,6 +31,19 @@ const MAX_ENVELOPE_BYTES = 220 * 1024 * 1024;
 const PRIVATE_KEY_AAD = Buffer.from("katz-studio:music-vault:v2:private-key");
 const PROJECT_AAD = Buffer.from("katz-studio:music-vault:v2:project");
 
+const AUDIO_CHUNK_FORMAT = "katz-studio-encrypted-audio-chunk";
+const AUDIO_CHUNK_VERSION = 1;
+const MAX_AUDIO_CHUNK_BYTES = 4 * 1024 * 1024;
+const MAX_AUDIO_CHUNKS = 16384;
+const MAX_AUDIO_ENVELOPE_BYTES =
+  Math.ceil(MAX_AUDIO_CHUNK_BYTES / 3) * 4 + 16 * 1024;
+const AUDIO_CHUNK_KEY_INFO = Buffer.from(
+  "katz-studio:music-vault:v2:audio-chunk-key:v1",
+);
+const AUDIO_CHUNK_AAD_PREFIX = Buffer.from(
+  "katz-studio:music-vault:v2:audio-chunk:v1",
+);
+
 function assertPassphrase(passphrase) {
   if (
     typeof passphrase !== "string" ||
@@ -57,6 +70,36 @@ function decodeBase64(value, label, maxBytes) {
     throw new Error(`Invalid ${label} in encrypted data.`);
   }
   return decoded;
+}
+
+function validateAudioChunkCoordinates(assetId, chunkIndex, chunkCount) {
+  if (
+    typeof assetId !== "string" ||
+    !/^[A-Za-z0-9_-]{1,128}$/.test(assetId)
+  ) {
+    throw new Error("Invalid audio asset ID.");
+  }
+
+  if (
+    !Number.isSafeInteger(chunkCount) ||
+    chunkCount < 1 ||
+    chunkCount > MAX_AUDIO_CHUNKS ||
+    !Number.isSafeInteger(chunkIndex) ||
+    chunkIndex < 0 ||
+    chunkIndex >= chunkCount
+  ) {
+    throw new Error("Invalid audio chunk position.");
+  }
+}
+
+function createAudioChunkAad(assetId, chunkIndex, chunkCount) {
+  return Buffer.concat([
+    AUDIO_CHUNK_AAD_PREFIX,
+    Buffer.from(
+      `\0${assetId}\0${chunkIndex}\0${chunkCount}`,
+      "utf8",
+    ),
+  ]);
 }
 
 async function deriveWrappingKey(passphrase, salt) {
@@ -317,6 +360,179 @@ export function createMusicVault({ vaultFilePath }) {
     return { configured: true, unlocked: false };
   }
 
+  async function encryptAudioChunk(
+    assetId,
+    chunkIndex,
+    chunkCount,
+    bytes,
+  ) {
+    if (!unlockedPrivateKey) {
+      throw new Error("Unlock the Music Studio vault before encrypting audio assets.");
+    }
+
+    validateAudioChunkCoordinates(assetId, chunkIndex, chunkCount);
+
+    if (
+      !(bytes instanceof Uint8Array) ||
+      bytes.byteLength < 1 ||
+      bytes.byteLength > MAX_AUDIO_CHUNK_BYTES
+    ) {
+      throw new Error("Audio chunks must contain between 1 byte and 4 MiB.");
+    }
+
+    const input = Buffer.from(bytes);
+    let sharedSecret;
+    let key;
+
+    try {
+      const store = await readStore();
+      if (!store) throw new Error("No Music Studio vault has been configured.");
+
+      const publicKey = getValidatedMlKemPublicKey(
+        unlockedPrivateKey,
+        store.publicKey,
+      );
+
+      const encapsulated = encapsulate(publicKey);
+      sharedSecret = Buffer.from(encapsulated.sharedKey);
+      const salt = randomBytes(32);
+      key = Buffer.from(hkdfSync(
+        "sha512",
+        sharedSecret,
+        salt,
+        AUDIO_CHUNK_KEY_INFO,
+        32,
+      ));
+
+      const encrypted = encryptAesGcm(
+        key,
+        input,
+        createAudioChunkAad(assetId, chunkIndex, chunkCount),
+      );
+
+      return JSON.stringify({
+        format: AUDIO_CHUNK_FORMAT,
+        version: AUDIO_CHUNK_VERSION,
+        kem: "ML-KEM-1024",
+        kdf: "HKDF-SHA-512",
+        cipher: "AES-256-GCM",
+        assetId,
+        chunkIndex,
+        chunkCount,
+        encapsulation: Buffer.from(encapsulated.ciphertext).toString("base64"),
+        salt: salt.toString("base64"),
+        ...encrypted,
+      });
+    } finally {
+      sharedSecret?.fill(0);
+      key?.fill(0);
+      input.fill(0);
+    }
+  }
+
+  async function decryptAudioChunk(
+    assetId,
+    chunkIndex,
+    chunkCount,
+    serializedEnvelope,
+  ) {
+    if (!unlockedPrivateKey) {
+      throw new Error("Unlock the Music Studio vault before decrypting audio assets.");
+    }
+
+    validateAudioChunkCoordinates(assetId, chunkIndex, chunkCount);
+
+    if (
+      typeof serializedEnvelope !== "string" ||
+      Buffer.byteLength(serializedEnvelope, "utf8") > MAX_AUDIO_ENVELOPE_BYTES
+    ) {
+      throw new Error("Encrypted audio chunk is invalid or too large.");
+    }
+
+    let envelope;
+    try {
+      envelope = JSON.parse(serializedEnvelope);
+    } catch {
+      throw new Error("Encrypted audio chunk is not valid JSON.");
+    }
+
+    if (
+      !envelope ||
+      typeof envelope !== "object" ||
+      envelope.format !== AUDIO_CHUNK_FORMAT ||
+      envelope.version !== AUDIO_CHUNK_VERSION ||
+      envelope.kem !== "ML-KEM-1024" ||
+      envelope.kdf !== "HKDF-SHA-512" ||
+      envelope.cipher !== "AES-256-GCM"
+    ) {
+      throw new Error("Unsupported or invalid encrypted audio chunk format.");
+    }
+
+    if (
+      envelope.assetId !== assetId ||
+      envelope.chunkIndex !== chunkIndex ||
+      envelope.chunkCount !== chunkCount
+    ) {
+      throw new Error("Audio chunk metadata does not match the requested asset and position.");
+    }
+
+    const encapsulation = decodeBase64(
+      envelope.encapsulation,
+      "audio ML-KEM encapsulation",
+      4096,
+    );
+    const salt = decodeBase64(envelope.salt, "audio HKDF salt", 32);
+    if (salt.length !== 32) throw new Error("Invalid audio HKDF salt.");
+
+    const ciphertext = decodeBase64(
+      envelope.ciphertext,
+      "audio ciphertext",
+      MAX_AUDIO_CHUNK_BYTES,
+    );
+    if (!ciphertext.length) throw new Error("Audio chunk ciphertext is empty.");
+
+    let sharedSecret;
+    let key;
+    let plaintext;
+
+    try {
+      sharedSecret = Buffer.from(
+        decapsulate(unlockedPrivateKey, encapsulation),
+      );
+      key = Buffer.from(hkdfSync(
+        "sha512",
+        sharedSecret,
+        salt,
+        AUDIO_CHUNK_KEY_INFO,
+        32,
+      ));
+
+      plaintext = decryptAesGcm(
+        key,
+        envelope,
+        createAudioChunkAad(assetId, chunkIndex, chunkCount),
+      );
+
+      if (
+        plaintext.length < 1 ||
+        plaintext.length > MAX_AUDIO_CHUNK_BYTES
+      ) {
+        throw new Error("Decrypted audio chunk has an invalid size.");
+      }
+
+      return new Uint8Array(plaintext);
+    } catch {
+      throw new Error(
+        "Audio chunk authentication failed: wrong key or modified data.",
+      );
+    } finally {
+      plaintext?.fill(0);
+      sharedSecret?.fill(0);
+      key?.fill(0);
+      ciphertext.fill(0);
+    }
+  }
+
   async function encryptText(plaintext) {
     if (!unlockedPrivateKey) {
       throw new Error("Unlock the Music Studio vault before encrypting projects.");
@@ -496,6 +712,8 @@ export function createMusicVault({ vaultFilePath }) {
     lock,
     encryptText,
     decryptText,
+    encryptAudioChunk,
+    decryptAudioChunk,
     exportBackup,
     restoreBackup,
   });

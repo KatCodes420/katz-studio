@@ -14,7 +14,8 @@ import { createRenderSnapshot } from "../video/renderQueue";
 import {
   clampVideoTimelineHeight,
   readVideoWorkspacePreferences,
-  saveVideoWorkspacePreferences
+  saveVideoWorkspacePreferences,
+  type VideoScopeVisibility
 } from "../video/workspacePreferences";
 import { combineColorCorrectionGains, colorCorrectionMatrixValues } from "../video/color";
 import { VideoScopes } from "./VideoScopes";
@@ -1192,6 +1193,9 @@ export default function VideoStudio() {
   const [workspacePreferences] = useState(readVideoWorkspacePreferences);
   const [previewZoom, setPreviewZoom] = useState(workspacePreferences.previewZoom);
   const [previewMaximized, setPreviewMaximized] = useState(false);
+  const [scopeVisibility, setScopeVisibility] = useState<VideoScopeVisibility>(
+    workspacePreferences.scopes
+  );
 
   useEffect(() => {
     if (!previewMaximized) return;
@@ -1236,11 +1240,15 @@ export default function VideoStudio() {
 
   useEffect(() => {
     const timeout = window.setTimeout(() => {
-      saveVideoWorkspacePreferences({ previewZoom, timelineHeight });
+      saveVideoWorkspacePreferences({
+        previewZoom,
+        timelineHeight,
+        scopes: scopeVisibility
+      });
     }, 180);
 
     return () => window.clearTimeout(timeout);
-  }, [previewZoom, timelineHeight]);
+  }, [previewZoom, timelineHeight, scopeVisibility]);
 
   const beginTimelineResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
@@ -6281,7 +6289,12 @@ export default function VideoStudio() {
               )}
               </div>
             </div>
-            <VideoScopes stageRef={previewStageRef} playing={playing}/>
+            <VideoScopes
+              stageRef={previewStageRef}
+              playing={playing}
+              visibility={scopeVisibility}
+              onVisibilityChange={setScopeVisibility}
+            />
             <div className="vs-play-controls">
               <button onClick={() => setPlayhead(0)} title="Go to start"><RefreshCw size={15}/></button>
               <button onClick={() => setPlaying(value => !value)} title={playing ? "Pause timeline" : "Play timeline"}>

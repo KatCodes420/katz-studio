@@ -13,10 +13,52 @@
   min-width: 0;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   color: #dce5f8;
   font-size: 10px;
+}
+
+.vs-scopes-status {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.vs-scopes-toggles {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.vs-scopes-toggles button {
+  min-height: 19px;
+  padding: 1px 7px;
+  border: 1px solid #40506a;
+  border-radius: 4px;
+  background: #172338;
+  color: #94a4bd;
+  font: inherit;
+  font-size: 8px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.vs-scopes-toggles button[aria-pressed="true"] {
+  border-color: #6684b4;
+  background: #263c5c;
+  color: #edf4ff;
+}
+
+.vs-scopes-toggles button:focus-visible {
+  outline: 2px solid #8bb9ff;
+  outline-offset: 2px;
+}
+
+.vs-scopes-panel.vs-scopes-panel-empty {
+  flex-basis: 31px;
+  min-height: 31px;
+  grid-template-rows: 22px;
 }
 
 .vs-scopes-heading span {
@@ -31,7 +73,7 @@
 .vs-scopes-grid {
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(100px, 0.72fr);
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
   gap: 10px;
 }
 
@@ -73,8 +115,25 @@
     padding-inline: 6px;
   }
 
+  .vs-scopes-heading {
+    gap: 5px;
+  }
+
+  .vs-scopes-toggles {
+    gap: 3px;
+  }
+
+  .vs-scopes-toggles button {
+    padding-inline: 5px;
+  }
+
   .vs-scopes-grid {
     gap: 5px;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(74px, 0.72fr);
+    grid-template-columns: repeat(auto-fit, minmax(74px, 1fr));
+  }
+
+  .vs-scopes-panel.vs-scopes-panel-empty {
+    flex-basis: 31px;
+    min-height: 31px;
   }
 }

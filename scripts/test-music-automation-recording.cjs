@@ -67,6 +67,7 @@ test("Master and channel volume values are clamped to zero through one", () => {
   assert.equal(getMusicAutomationRecordingPoint(armed, "snareVolume", 0.6).value, 0.6);
   assert.equal(getMusicAutomationRecordingPoint(armed, "hatVolume", 0.4).value, 0.4);
   assert.equal(getMusicAutomationRecordingPoint(armed, "melodyVolume", 0.8).value, 0.8);
+  assert.equal(getMusicAutomationRecordingPoint(armed, "audioClipsVolume", 0.65).value, 0.65);
 });
 
 test("Pan values are clamped to minus one through one", () => {
@@ -74,6 +75,7 @@ test("Pan values are clamped to minus one through one", () => {
   assert.equal(getMusicAutomationRecordingPoint(armed, "snarePan", 2).value, 1);
   assert.equal(getMusicAutomationRecordingPoint(armed, "hatPan", 0.25).value, 0.25);
   assert.equal(getMusicAutomationRecordingPoint(armed, "melodyPan", -0.5).value, -0.5);
+  assert.equal(getMusicAutomationRecordingPoint(armed, "audioClipsPan", 0.4).value, 0.4);
 });
 
 test("Filter cutoff is clamped to its supported frequency range", () => {

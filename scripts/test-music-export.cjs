@@ -298,24 +298,30 @@ function readStoredZip(bytes) {
   await test("Single-stem and all-stems exports share the same isolated render path", async () => {
     assert.match(
       studio,
-      /const renderMixer: MusicMixer = options\.stemTrack\s*\?\s*createMusicStemMixer\(project\.mixer, options\.stemTrack\)\s*:\s*project\.mixer;/,
+      /const renderMixer: MusicMixer = options\.audioClipsOnly\s*\|\|\s*options\.stemTrack === "audioClips"\s*\?\s*createMusicStemMixer\(project\.mixer, "audioClips"\)\s*:\s*options\.stemTrack\s*\?\s*createMusicStemMixer\(project\.mixer, options\.stemTrack\)\s*:\s*project\.mixer;/,
     );
     assert.match(
       studio,
-      /renderProjectForExport\(\{\s*sampleRate: exportSampleRate,\s*stemTrack: exportStemTrack,/,
+      /const audioClipsOnly = exportStemTrack === "audioClips";/,
+    );
+    assert.match(
+      studio,
+      /renderProjectForExport\(\{\s*sampleRate: exportSampleRate,\s*\.\.\.\(audioClipsOnly/,
     );
     assert.match(
       studio,
       /renderProjectForExport\(\{\s*sampleRate: exportSampleRate,\s*stemTrack: track,/,
     );
+    assert.match(studio, /audioClipsOnly: true/);
+    assert.match(studio, /name: "audio-clips\.wav"/);
     assert.match(studio, /const renderProjectForExport = async/);
-    assert.match(studio, /finally \{\s*await endMusicVst3OfflineRender\(session\)/);
+    assert.match(studio, /finally \{\s*try \{\s*if \(session\) await endMusicVst3OfflineRender\(session\)/);
     assert.match(studio, /await processOfflineVst3Buffer\([\s\S]*?vst3Events,/);
     assert.doesNotMatch(studio, /const stemProject: Project/);
   });
 
   await test("Selected sample rate reaches WAV and FLAC rendering", async () => {
-    assert.equal((studio.match(/sampleRate: exportSampleRate/g) || []).length, 4);
+    assert.equal((studio.match(/sampleRate: exportSampleRate/g) || []).length, 5);
     assert.match(
       preferences,
       /exportSampleRate: raw\.exportSampleRate === 96000 \? 96000 : raw\.exportSampleRate === 48000 \? 48000 : 44100/,

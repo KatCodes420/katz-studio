@@ -296,11 +296,11 @@ test("Step validation requires exactly sixteen booleans", () => {
 });
 
 test("Missing saved project loads the default 110 BPM pattern", () => {
-  assert.deepEqual(parseMusicProject(null), { bpm: 110, swing: 0, metronome: false, masterVolume: 1, drumSamples: { kick: null, snare: null, hat: null }, drumSampleSettings: expectedDrumSampleSettings, pattern: expectedDefault, notes: [], bars: createMusicBars(expectedDefault), arrangement: expectedArrangement, mixer: createDefaultMusicMixer(), instrument: createDefaultMusicInstrument(), effects: createDefaultMusicEffects(), automation: [] });
+  assert.deepEqual(parseMusicProject(null), { bpm: 110, swing: 0, metronome: false, masterVolume: 1, drumSamples: { kick: null, snare: null, hat: null }, drumSampleSettings: expectedDrumSampleSettings, pattern: expectedDefault, notes: [], bars: createMusicBars(expectedDefault), arrangement: expectedArrangement, mixer: createDefaultMusicMixer(), instrument: createDefaultMusicInstrument(), effects: createDefaultMusicEffects(), automation: [], audioAssets: [], audioClips: [] });
 });
 
 test("Malformed saved JSON safely falls back to defaults", () => {
-  assert.deepEqual(parseMusicProject("{not valid json"), { bpm: 110, swing: 0, metronome: false, masterVolume: 1, drumSamples: { kick: null, snare: null, hat: null }, drumSampleSettings: expectedDrumSampleSettings, pattern: expectedDefault, notes: [], bars: createMusicBars(expectedDefault), arrangement: expectedArrangement, mixer: createDefaultMusicMixer(), instrument: createDefaultMusicInstrument(), effects: createDefaultMusicEffects(), automation: [] });
+  assert.deepEqual(parseMusicProject("{not valid json"), { bpm: 110, swing: 0, metronome: false, masterVolume: 1, drumSamples: { kick: null, snare: null, hat: null }, drumSampleSettings: expectedDrumSampleSettings, pattern: expectedDefault, notes: [], bars: createMusicBars(expectedDefault), arrangement: expectedArrangement, mixer: createDefaultMusicMixer(), instrument: createDefaultMusicInstrument(), effects: createDefaultMusicEffects(), automation: [], audioAssets: [], audioClips: [] });
 });
 
 test("Valid saved project restores tempo and all three channels", () => {
@@ -336,13 +336,13 @@ test("Invalid saved channels fall back independently without discarding valid da
 });
 
 test("Invalid top-level saved values safely use defaults", () => {
-  assert.deepEqual(parseMusicProject("null"), { bpm: 110, swing: 0, metronome: false, masterVolume: 1, drumSamples: { kick: null, snare: null, hat: null }, drumSampleSettings: expectedDrumSampleSettings, pattern: expectedDefault, notes: [], bars: createMusicBars(expectedDefault), arrangement: expectedArrangement, mixer: createDefaultMusicMixer(), instrument: createDefaultMusicInstrument(), effects: createDefaultMusicEffects(), automation: [] });
-  assert.deepEqual(parseMusicProject("[]"), { bpm: 110, swing: 0, metronome: false, masterVolume: 1, drumSamples: { kick: null, snare: null, hat: null }, drumSampleSettings: expectedDrumSampleSettings, pattern: expectedDefault, notes: [], bars: createMusicBars(expectedDefault), arrangement: expectedArrangement, mixer: createDefaultMusicMixer(), instrument: createDefaultMusicInstrument(), effects: createDefaultMusicEffects(), automation: [] });
+  assert.deepEqual(parseMusicProject("null"), { bpm: 110, swing: 0, metronome: false, masterVolume: 1, drumSamples: { kick: null, snare: null, hat: null }, drumSampleSettings: expectedDrumSampleSettings, pattern: expectedDefault, notes: [], bars: createMusicBars(expectedDefault), arrangement: expectedArrangement, mixer: createDefaultMusicMixer(), instrument: createDefaultMusicInstrument(), effects: createDefaultMusicEffects(), automation: [], audioAssets: [], audioClips: [] });
+  assert.deepEqual(parseMusicProject("[]"), { bpm: 110, swing: 0, metronome: false, masterVolume: 1, drumSamples: { kick: null, snare: null, hat: null }, drumSampleSettings: expectedDrumSampleSettings, pattern: expectedDefault, notes: [], bars: createMusicBars(expectedDefault), arrangement: expectedArrangement, mixer: createDefaultMusicMixer(), instrument: createDefaultMusicInstrument(), effects: createDefaultMusicEffects(), automation: [], audioAssets: [], audioClips: [] });
 });
 
-test("Mixer defaults create four centered unmuted channels", () => {
+test("Mixer defaults create five centered unmuted channels", () => {
   const mixer = createDefaultMusicMixer();
-  assert.deepEqual(Object.keys(mixer), ["kick", "snare", "hat", "melody"]);
+  assert.deepEqual(Object.keys(mixer), ["kick", "snare", "hat", "melody", "audioClips"]);
   for (const channel of Object.values(mixer)) {
     assert.deepEqual(channel, { volume: 0.8, pan: 0, muted: false, solo: false, delaySend: 1, reverbSend: 1 });
   }
@@ -949,7 +949,8 @@ test("Stem mixer isolates one track and preserves its channel settings", () => {
   assert.equal(stem.snare.muted, false);
   assert.equal(stem.hat.muted, true);
   assert.equal(stem.melody.muted, true);
-  for (const track of ["kick", "snare", "hat", "melody"]) {
+  assert.equal(stem.audioClips.muted, true);
+  for (const track of ["kick", "snare", "hat", "melody", "audioClips"]) {
     assert.equal(stem[track].solo, false);
   }
   assert.equal(stem.kick.volume, 0.3);
@@ -959,6 +960,20 @@ test("Stem mixer isolates one track and preserves its channel settings", () => {
   assert.equal(stem.snare.reverbSend, 0.7);
 });
 
+test("Audio Clips stem isolates the audio channel", () => {
+  const mixer = createDefaultMusicMixer();
+  mixer.audioClips = { ...mixer.audioClips, volume: 0.42, pan: 0.35, delaySend: 0.2 };
+  const stem = createMusicStemMixer(mixer, "audioClips");
+  for (const track of ["kick", "snare", "hat", "melody"]) {
+    assert.equal(stem[track].muted, true);
+    assert.equal(stem[track].solo, false);
+  }
+  assert.equal(stem.audioClips.muted, false);
+  assert.equal(stem.audioClips.solo, false);
+  assert.equal(stem.audioClips.volume, 0.42);
+  assert.equal(stem.audioClips.pan, 0.35);
+  assert.equal(stem.audioClips.delaySend, 0.2);
+});
 
 test("Piano Roll note-group placement preserves relative timing and note properties", () => {
   const source = [

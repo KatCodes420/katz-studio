@@ -27,7 +27,7 @@ export type MusicNote = {
   velocity: number;
 };
 export type MusicBar = { pattern: MusicPattern; notes: MusicNote[]; startStep: number; endStep: number };
-export type MusicMixerTrack = "kick" | "snare" | "hat" | "melody";
+export type MusicMixerTrack = "kick" | "snare" | "hat" | "melody" | "audioClips";
 export type MusicMixerChannel = {
   volume: number;
   pan: number;
@@ -40,8 +40,8 @@ export type MusicMixer = Record<MusicMixerTrack, MusicMixerChannel>;
 
 export type MusicBuiltInAutomationTarget =
   | "masterVolume"
-  | "kickVolume" | "snareVolume" | "hatVolume" | "melodyVolume"
-  | "kickPan" | "snarePan" | "hatPan" | "melodyPan"
+  | "kickVolume" | "snareVolume" | "hatVolume" | "melodyVolume" | "audioClipsVolume"
+  | "kickPan" | "snarePan" | "hatPan" | "melodyPan" | "audioClipsPan"
   | "filterCutoff";
 
 export type Vst3AutomationTarget = `vst3:${string}:${number}`;
@@ -89,6 +89,36 @@ export function parseVst3AutomationTarget(value: unknown): {
   return target ? { target, pluginClassId, pluginParameterId } : null;
 }
 
+export const MAX_MUSIC_AUDIO_ASSETS = 512;
+export const MAX_MUSIC_AUDIO_CLIPS = 2048;
+export const MAX_MUSIC_AUDIO_ASSET_BYTES = 512 * 1024 * 1024;
+export const MAX_MUSIC_AUDIO_DURATION_SECONDS = 24 * 60 * 60;
+export const MAX_MUSIC_AUDIO_GAIN = 4;
+
+/** Metadata for audio stored separately from the project JSON. */
+export type MusicAudioAsset = {
+  id: string;
+  name: string;
+  mimeType: string;
+  byteLength: number;
+  durationSeconds: number;
+  sha256: string;
+  encrypted: boolean;
+  createdAt: number;
+};
+
+/** A non-destructive reference to a region of an audio asset. */
+export type MusicAudioClip = {
+  id: string;
+  assetId: string;
+  startStep: number;
+  sourceStartSeconds: number;
+  sourceEndSeconds: number;
+  gain: number;
+  fadeInSeconds: number;
+  fadeOutSeconds: number;
+};
+
 export type MusicProject = {
   bpm: number;
   swing: number;
@@ -104,6 +134,8 @@ export type MusicProject = {
   instrument: MusicInstrument;
   effects: MusicEffects;
   automation: MusicAutomationLane[];
+  audioAssets: MusicAudioAsset[];
+  audioClips: MusicAudioClip[];
 };
 
 export function createDefaultMusicMixer(): MusicMixer {
@@ -115,7 +147,10 @@ export function createDefaultMusicMixer(): MusicMixer {
     delaySend: 1,
     reverbSend: 1,
   });
-  return { kick: channel(), snare: channel(), hat: channel(), melody: channel() };
+  return {
+    kick: channel(), snare: channel(), hat: channel(), melody: channel(),
+    audioClips: channel(),
+  };
 }
 
 /** Creates a clean single-channel mixer for rendering an individual stem. */
@@ -128,6 +163,11 @@ export function createMusicStemMixer(
     snare: { ...mixer.snare, muted: stemTrack !== "snare", solo: false },
     hat: { ...mixer.hat, muted: stemTrack !== "hat", solo: false },
     melody: { ...mixer.melody, muted: stemTrack !== "melody", solo: false },
+    audioClips: {
+      ...mixer.audioClips,
+      muted: stemTrack !== "audioClips",
+      solo: false,
+    },
   };
 }
 
@@ -158,6 +198,7 @@ export function parseMusicMixer(value: unknown): MusicMixer {
     snare: parseMixerChannel(raw.snare),
     hat: parseMixerChannel(raw.hat),
     melody: parseMixerChannel(raw.melody),
+    audioClips: parseMixerChannel(raw.audioClips),
   };
 }
 
@@ -510,10 +551,12 @@ const AUTOMATION_RANGES: Record<
   snareVolume: { min: 0, max: 1 },
   hatVolume: { min: 0, max: 1 },
   melodyVolume: { min: 0, max: 1 },
+  audioClipsVolume: { min: 0, max: 1 },
   kickPan: { min: -1, max: 1 },
   snarePan: { min: -1, max: 1 },
   hatPan: { min: -1, max: 1 },
   melodyPan: { min: -1, max: 1 },
+  audioClipsPan: { min: -1, max: 1 },
   filterCutoff: { min: 100, max: 12000 },
 };
 
@@ -1159,6 +1202,340 @@ function parseMusicBars(
   });
 }
 
+/** Moves an audio clip to another sixteenth-note timeline step. */
+export function moveMusicAudioClip(
+  clips: MusicAudioClip[],
+  clipId: string,
+  startStep: number,
+): MusicAudioClip[] {
+  if (
+    !Number.isInteger(startStep) ||
+    startStep < 0 ||
+    startStep >= MUSIC_STEPS * MAX_MUSIC_BARS
+  ) return clips;
+
+  const clip = clips.find((item) => item.id === clipId);
+  if (!clip || clip.startStep === startStep) return clips;
+
+  return clips.map((item) =>
+    item.id === clipId ? { ...item, startStep } : item
+  );
+}
+
+/**
+ * Changes the source region of a clip.
+ * Trimming its leading edge also moves its timeline start by the nearest
+ * sixteenth-note step, preserving the approximate musical position of the
+ * remaining source audio.
+ */
+export function trimMusicAudioClip(
+  clips: MusicAudioClip[],
+  clipId: string,
+  sourceStartSeconds: number,
+  sourceEndSeconds: number,
+  assetDurationSeconds: number,
+  bpm: number,
+): MusicAudioClip[] {
+  const clip = clips.find((item) => item.id === clipId);
+  if (!clip) return clips;
+
+  if (
+    !Number.isFinite(sourceStartSeconds) ||
+    !Number.isFinite(sourceEndSeconds) ||
+    !Number.isFinite(assetDurationSeconds) ||
+    !Number.isFinite(bpm) ||
+    bpm <= 0 ||
+    sourceStartSeconds < 0 ||
+    sourceEndSeconds <= sourceStartSeconds ||
+    sourceEndSeconds > assetDurationSeconds
+  ) return clips;
+
+  const stepDuration = getMusicStepDuration(bpm);
+  const stepShift = Math.round(
+    (sourceStartSeconds - clip.sourceStartSeconds) / stepDuration,
+  );
+  const startStep = clip.startStep + stepShift;
+
+  if (
+    startStep < 0 ||
+    startStep >= MUSIC_STEPS * MAX_MUSIC_BARS
+  ) return clips;
+
+  const duration = sourceEndSeconds - sourceStartSeconds;
+  const next = {
+    ...clip,
+    startStep,
+    sourceStartSeconds,
+    sourceEndSeconds,
+    fadeInSeconds: Math.min(clip.fadeInSeconds, duration),
+    fadeOutSeconds: Math.min(clip.fadeOutSeconds, duration),
+  };
+
+  if (
+    next.startStep === clip.startStep &&
+    next.sourceStartSeconds === clip.sourceStartSeconds &&
+    next.sourceEndSeconds === clip.sourceEndSeconds &&
+    next.fadeInSeconds === clip.fadeInSeconds &&
+    next.fadeOutSeconds === clip.fadeOutSeconds
+  ) return clips;
+
+  return clips.map((item) => item.id === clipId ? next : item);
+}
+
+/**
+ * Splits a clip at a musical step. The new right-hand clip receives a new ID.
+ * Both sides retain their source positions and outer fades; the split itself
+ * does not introduce a fade.
+ */
+export function splitMusicAudioClip(
+  clips: MusicAudioClip[],
+  clipId: string,
+  splitAtStep: number,
+  bpm: number,
+  newClipId: string,
+): MusicAudioClip[] {
+  const index = clips.findIndex((item) => item.id === clipId);
+  if (index < 0 || clips.length >= MAX_MUSIC_AUDIO_CLIPS) return clips;
+
+  const clip = clips[index];
+  if (
+    !Number.isInteger(splitAtStep) ||
+    splitAtStep <= clip.startStep ||
+    !Number.isFinite(bpm) ||
+    bpm <= 0 ||
+    typeof newClipId !== "string" ||
+    !/^[A-Za-z0-9_-]{1,128}$/.test(newClipId) ||
+    clips.some((item) => item.id === newClipId)
+  ) return clips;
+
+  const splitOffsetSeconds =
+    (splitAtStep - clip.startStep) * getMusicStepDuration(bpm);
+  const sourceDuration = clip.sourceEndSeconds - clip.sourceStartSeconds;
+
+  if (
+    splitOffsetSeconds <= 0 ||
+    splitOffsetSeconds >= sourceDuration ||
+    splitAtStep >= MUSIC_STEPS * MAX_MUSIC_BARS
+  ) return clips;
+
+  const splitSourceSeconds = clip.sourceStartSeconds + splitOffsetSeconds;
+  const leftDuration = splitOffsetSeconds;
+  const rightDuration = sourceDuration - splitOffsetSeconds;
+
+  const left: MusicAudioClip = {
+    ...clip,
+    sourceEndSeconds: splitSourceSeconds,
+    fadeInSeconds: Math.min(clip.fadeInSeconds, leftDuration),
+    fadeOutSeconds: 0,
+  };
+
+  const right: MusicAudioClip = {
+    ...clip,
+    id: newClipId,
+    startStep: splitAtStep,
+    sourceStartSeconds: splitSourceSeconds,
+    fadeInSeconds: 0,
+    fadeOutSeconds: Math.min(clip.fadeOutSeconds, rightDuration),
+  };
+
+  return [
+    ...clips.slice(0, index),
+    left,
+    right,
+    ...clips.slice(index + 1),
+  ];
+}
+
+/** Sets a clip's linear gain, from silence through four times unity. */
+export function setMusicAudioClipGain(
+  clips: MusicAudioClip[],
+  clipId: string,
+  gain: number,
+): MusicAudioClip[] {
+  if (
+    !Number.isFinite(gain) ||
+    gain < 0 ||
+    gain > MAX_MUSIC_AUDIO_GAIN
+  ) return clips;
+
+  const clip = clips.find((item) => item.id === clipId);
+  if (!clip || clip.gain === gain) return clips;
+
+  return clips.map((item) => item.id === clipId ? { ...item, gain } : item);
+}
+
+/** Sets fade lengths in seconds, constrained to the clip's source duration. */
+export function setMusicAudioClipFades(
+  clips: MusicAudioClip[],
+  clipId: string,
+  fadeInSeconds: number,
+  fadeOutSeconds: number,
+): MusicAudioClip[] {
+  const clip = clips.find((item) => item.id === clipId);
+  if (!clip) return clips;
+
+  const duration = clip.sourceEndSeconds - clip.sourceStartSeconds;
+  if (
+    !Number.isFinite(fadeInSeconds) ||
+    !Number.isFinite(fadeOutSeconds) ||
+    fadeInSeconds < 0 ||
+    fadeOutSeconds < 0 ||
+    fadeInSeconds > duration ||
+    fadeOutSeconds > duration
+  ) return clips;
+
+  if (
+    clip.fadeInSeconds === fadeInSeconds &&
+    clip.fadeOutSeconds === fadeOutSeconds
+  ) return clips;
+
+  return clips.map((item) =>
+    item.id === clipId
+      ? { ...item, fadeInSeconds, fadeOutSeconds }
+      : item
+  );
+}
+
+export function parseMusicAudioAssets(value: unknown): MusicAudioAsset[] {
+  if (!Array.isArray(value)) return [];
+
+  const assets: MusicAudioAsset[] = [];
+  const seen = new Set<string>();
+
+  for (const candidate of value.slice(0, MAX_MUSIC_AUDIO_ASSETS)) {
+    if (!isRecord(candidate)) continue;
+
+    const {
+      id,
+      name,
+      mimeType,
+      byteLength,
+      durationSeconds,
+      sha256,
+      encrypted,
+      createdAt,
+    } = candidate;
+
+    if (
+      typeof id !== "string" ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(id) ||
+      seen.has(id) ||
+      typeof name !== "string" ||
+      !name.trim() ||
+      name.length > 255 ||
+      typeof mimeType !== "string" ||
+      !mimeType.startsWith("audio/") ||
+      mimeType.length > 100 ||
+      !Number.isInteger(byteLength) ||
+      (byteLength as number) < 1 ||
+      (byteLength as number) > MAX_MUSIC_AUDIO_ASSET_BYTES ||
+      typeof durationSeconds !== "number" ||
+      !Number.isFinite(durationSeconds) ||
+      durationSeconds <= 0 ||
+      durationSeconds > MAX_MUSIC_AUDIO_DURATION_SECONDS ||
+      typeof sha256 !== "string" ||
+      !/^[a-f0-9]{64}$/i.test(sha256) ||
+      typeof encrypted !== "boolean" ||
+      typeof createdAt !== "number" ||
+      !Number.isFinite(createdAt) ||
+      createdAt < 0
+    ) {
+      continue;
+    }
+
+    seen.add(id);
+    assets.push({
+      id,
+      name: name.trim(),
+      mimeType: mimeType.toLowerCase(),
+      byteLength: byteLength as number,
+      durationSeconds,
+      sha256: sha256.toLowerCase(),
+      encrypted,
+      createdAt,
+    });
+  }
+
+  return assets;
+}
+
+export function parseMusicAudioClips(
+  value: unknown,
+  assets: MusicAudioAsset[],
+): MusicAudioClip[] {
+  if (!Array.isArray(value)) return [];
+
+  const assetsById = new Map(assets.map((asset) => [asset.id, asset]));
+  const clips: MusicAudioClip[] = [];
+  const seen = new Set<string>();
+  const maxStartStep = MUSIC_STEPS * MAX_MUSIC_BARS;
+
+  for (const candidate of value.slice(0, MAX_MUSIC_AUDIO_CLIPS)) {
+    if (!isRecord(candidate)) continue;
+
+    const {
+      id,
+      assetId,
+      startStep,
+      sourceStartSeconds,
+      sourceEndSeconds,
+    } = candidate;
+
+    const asset = typeof assetId === "string"
+      ? assetsById.get(assetId)
+      : undefined;
+
+    const gain = candidate.gain ?? 1;
+    const fadeInSeconds = candidate.fadeInSeconds ?? 0;
+    const fadeOutSeconds = candidate.fadeOutSeconds ?? 0;
+
+    if (
+      typeof id !== "string" ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(id) ||
+      seen.has(id) ||
+      !asset ||
+      !Number.isInteger(startStep) ||
+      (startStep as number) < 0 ||
+      (startStep as number) >= maxStartStep ||
+      typeof sourceStartSeconds !== "number" ||
+      !Number.isFinite(sourceStartSeconds) ||
+      sourceStartSeconds < 0 ||
+      typeof sourceEndSeconds !== "number" ||
+      !Number.isFinite(sourceEndSeconds) ||
+      sourceEndSeconds <= sourceStartSeconds ||
+      sourceEndSeconds > asset.durationSeconds ||
+      typeof gain !== "number" ||
+      !Number.isFinite(gain) ||
+      gain < 0 ||
+      gain > MAX_MUSIC_AUDIO_GAIN ||
+      typeof fadeInSeconds !== "number" ||
+      !Number.isFinite(fadeInSeconds) ||
+      fadeInSeconds < 0 ||
+      fadeInSeconds > sourceEndSeconds - sourceStartSeconds ||
+      typeof fadeOutSeconds !== "number" ||
+      !Number.isFinite(fadeOutSeconds) ||
+      fadeOutSeconds < 0 ||
+      fadeOutSeconds > sourceEndSeconds - sourceStartSeconds
+    ) {
+      continue;
+    }
+
+    seen.add(id);
+    clips.push({
+      id,
+      assetId: asset.id,
+      startStep: startStep as number,
+      sourceStartSeconds,
+      sourceEndSeconds,
+      gain,
+      fadeInSeconds,
+      fadeOutSeconds,
+    });
+  }
+
+  return clips;
+}
+
 export function parseMusicProject(serialized: string | null): MusicProject {
   const defaults = () => {
     const pattern = createDefaultMusicPattern();
@@ -1178,6 +1555,8 @@ export function parseMusicProject(serialized: string | null): MusicProject {
       instrument: createDefaultMusicInstrument(),
       effects: createDefaultMusicEffects(),
       automation: [],
+      audioAssets: [],
+      audioClips: [],
     };
   };
 
@@ -1201,6 +1580,8 @@ export function parseMusicProject(serialized: string | null): MusicProject {
       ? clampMusicMasterVolume(parsed.masterVolume) : 1;
     const drumSamples = parseMusicDrumSamples(parsed.drumSamples);
     const drumSampleSettings = parseMusicDrumSampleSettings(parsed.drumSampleSettings);
+    const audioAssets = parseMusicAudioAssets(parsed.audioAssets);
+    const audioClips = parseMusicAudioClips(parsed.audioClips, audioAssets);
 
     return {
       bpm,
@@ -1218,6 +1599,8 @@ export function parseMusicProject(serialized: string | null): MusicProject {
       instrument: parseMusicInstrument(parsed.instrument),
       effects: parseMusicEffects(parsed.effects),
       automation: parseMusicAutomation(parsed.automation, bars.length),
+      audioAssets,
+      audioClips,
     };
   } catch {
     return defaults();

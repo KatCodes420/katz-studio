@@ -7,6 +7,7 @@ import { zipSync } from "fflate";
 import { spawn, spawnSync } from "node:child_process";
 import { pipeline } from "node:stream/promises";
 import { backupValidAutosave, readAutosaveWithBackup } from "./projectStorage.mjs";
+import { migrateLegacyVideoStorage, resolveVideoStorageRoot } from "./video-storage.mjs";
 
 const PORT = Number(process.env.KATZ_API_PORT || 4318);
 const FFMPEG = process.env.KATZ_FFMPEG_PATH || "ffmpeg";
@@ -14,7 +15,14 @@ const FFPROBE = process.env.KATZ_FFPROBE_PATH || "ffprobe";
 const WEB_ROOT = process.env.KATZ_WEB_ROOT
   ? path.resolve(process.env.KATZ_WEB_ROOT)
   : null;
-const ROOT = path.join(os.homedir(), ".katz-studio", "video-studio");
+const ROOT = resolveVideoStorageRoot();
+
+if (process.platform === "linux") {
+  migrateLegacyVideoStorage({
+    legacyRoot: path.join(os.homedir(), ".katz-studio", "video-studio"),
+    destinationRoot: ROOT,
+  });
+}
 const MEDIA = path.join(ROOT, "media");
 const PROXIES = path.join(ROOT, "proxies");
 const EXPORTS = path.join(ROOT, "exports");

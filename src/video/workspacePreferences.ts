@@ -1,14 +1,26 @@
 export const VIDEO_WORKSPACE_PREFERENCES_KEY =
   "katz-studio.video.workspace-preferences.v1";
 
+export type VideoScopeVisibility = {
+  histogram: boolean;
+  waveform: boolean;
+  vectorscope: boolean;
+};
+
 export type VideoWorkspacePreferences = {
   previewZoom: number;
   timelineHeight: number;
+  scopes: VideoScopeVisibility;
 };
 
 export const DEFAULT_VIDEO_WORKSPACE_PREFERENCES: VideoWorkspacePreferences = {
   previewZoom: 100,
-  timelineHeight: 280
+  timelineHeight: 280,
+  scopes: {
+    histogram: false,
+    waveform: false,
+    vectorscope: false
+  }
 };
 
 type PreferenceStorage = Pick<Storage, "getItem" | "setItem">;
@@ -41,12 +53,28 @@ export function normalizeVideoWorkspacePreferences(
       ? values.timelineHeight
       : DEFAULT_VIDEO_WORKSPACE_PREFERENCES.timelineHeight;
 
+  const rawScopes =
+    typeof values.scopes === "object" && values.scopes !== null
+      ? values.scopes as Record<string, unknown>
+      : {};
+
   return {
     previewZoom: Math.min(
       200,
       Math.max(25, Math.round(rawZoom / 25) * 25)
     ),
-    timelineHeight: Math.min(4000, Math.max(190, Math.round(rawHeight)))
+    timelineHeight: Math.min(4000, Math.max(190, Math.round(rawHeight))),
+    scopes: {
+      histogram: typeof rawScopes.histogram === "boolean"
+        ? rawScopes.histogram
+        : DEFAULT_VIDEO_WORKSPACE_PREFERENCES.scopes.histogram,
+      waveform: typeof rawScopes.waveform === "boolean"
+        ? rawScopes.waveform
+        : DEFAULT_VIDEO_WORKSPACE_PREFERENCES.scopes.waveform,
+      vectorscope: typeof rawScopes.vectorscope === "boolean"
+        ? rawScopes.vectorscope
+        : DEFAULT_VIDEO_WORKSPACE_PREFERENCES.scopes.vectorscope
+    }
   };
 }
 

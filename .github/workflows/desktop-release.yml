@@ -3,7 +3,7 @@ name: Desktop Build Artifacts
 on:
   push:
     branches:
-      - "feature/unified-daw-vst3"
+      - "feature/music-audio-clip-editing"
     tags:
       - "v*"
   workflow_dispatch:
@@ -178,7 +178,7 @@ jobs:
           name: KatZ Studio ${{ github.ref_name }}
           draft: true
           generate_release_notes: false
-          body_path: RELEASE_NOTES_0.5.0.md
+          body_path: RELEASE_NOTES_0.5.5.md
           files: release-assets/*
           fail_on_unmatched_files: true
         env:

@@ -16,10 +16,12 @@ const AUTOMATION_RANGES: Record<
   snareVolume: { min: 0, max: 1 },
   hatVolume: { min: 0, max: 1 },
   melodyVolume: { min: 0, max: 1 },
+  audioClipsVolume: { min: 0, max: 1 },
   kickPan: { min: -1, max: 1 },
   snarePan: { min: -1, max: 1 },
   hatPan: { min: -1, max: 1 },
   melodyPan: { min: -1, max: 1 },
+  audioClipsPan: { min: -1, max: 1 },
   filterCutoff: { min: 100, max: 12000 },
 };
 

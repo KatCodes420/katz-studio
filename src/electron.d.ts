@@ -165,6 +165,18 @@ declare global {
       lock: () => Promise<{ configured: boolean; unlocked: boolean }>;
       encryptText: (plaintext: string) => Promise<string>;
       decryptText: (envelope: string) => Promise<string>;
+      encryptAudioChunk: (
+        assetId: string,
+        chunkIndex: number,
+        chunkCount: number,
+        bytes: Uint8Array,
+      ) => Promise<string>;
+      decryptAudioChunk: (
+        assetId: string,
+        chunkIndex: number,
+        chunkCount: number,
+        envelope: string,
+      ) => Promise<Uint8Array>;
       exportBackup: () => Promise<{ ok: boolean; cancelled?: boolean }>;
       restoreBackup: () => Promise<{
         ok: boolean;

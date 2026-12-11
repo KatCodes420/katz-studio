@@ -1,7 +1,7 @@
 {
   "name": "katz-studio",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.5.5",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -22,7 +22,7 @@
     "test:brush-presets": "node scripts/test-brush-presets.cjs",
     "test:layers": "node scripts/test-layers.cjs",
     "test:appearance": "node scripts/test-appearance.cjs",
-    "test:music": "node scripts/test-music.cjs && node scripts/test-music-export.cjs && node scripts/test-midi.cjs && node scripts/test-music-metering.cjs && node scripts/test-music-metering-integration.cjs && node scripts/test-music-automation-recording.cjs && node scripts/test-music-vst3-automation.cjs && node scripts/test-music-vst3-automation-ui.cjs && node scripts/test-music-automation-recording-integration.cjs && npm run test:vst3-audio",
+    "test:music": "node scripts/test-music.cjs && node scripts/test-music-audio-clip-model.cjs && node scripts/test-music-export.cjs && node scripts/test-midi.cjs && node scripts/test-music-metering.cjs && node scripts/test-music-metering-integration.cjs && node scripts/test-music-automation-recording.cjs && node scripts/test-music-vst3-automation.cjs && node scripts/test-music-vst3-automation-ui.cjs && node scripts/test-music-automation-recording-integration.cjs && npm run test:vst3-audio && node scripts/test-music-audio-clip-render.cjs",
     "test:midi": "node scripts/test-midi.cjs",
     "test:assets": "node scripts/test-assets.cjs",
     "test:asset-handoff": "node scripts/test-asset-handoff.cjs",
@@ -91,7 +91,7 @@
     "files": [
       "dist/**/*",
       "electron/**/*",
-      "server/video-server.mjs",
+      "server/*.mjs",
       "package.json",
       "README.md",
       "LICENSE"

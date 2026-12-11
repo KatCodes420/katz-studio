@@ -12,6 +12,10 @@ const componentPath = path.join(
 
 const source = fs.readFileSync(modulePath, "utf8");
 const component = fs.readFileSync(componentPath, "utf8");
+const scopesComponent = fs.readFileSync(
+  path.join(__dirname, "..", "src", "components", "VideoScopes.tsx"),
+  "utf8"
+);
 
 const compiled = ts.transpileModule(source, {
   compilerOptions: {
@@ -61,6 +65,31 @@ const defaults = DEFAULT_VIDEO_WORKSPACE_PREFERENCES;
 
 check("empty storage returns default preferences", () => {
   assert.deepEqual(readVideoWorkspacePreferences(storage), defaults);
+});
+
+check("all three scopes are hidden by default", () => {
+  assert.deepEqual(defaults.scopes, {
+    histogram: false,
+    waveform: false,
+    vectorscope: false
+  });
+});
+
+check("legacy preferences default to all scopes hidden", () => {
+  assert.deepEqual(normalizeVideoWorkspacePreferences({
+    previewZoom: 125,
+    timelineHeight: 320
+  }).scopes, defaults.scopes);
+});
+
+check("invalid scope values default independently", () => {
+  assert.deepEqual(normalizeVideoWorkspacePreferences({
+    scopes: { histogram: false, waveform: "hidden", vectorscope: false }
+  }).scopes, {
+    histogram: false,
+    waveform: false,
+    vectorscope: false
+  });
 });
 
 check("the preference key is versioned", () => {
@@ -129,8 +158,19 @@ check("saving preferences succeeds", () => {
 check("saved zoom and timeline height survive reload", () => {
   assert.deepEqual(readVideoWorkspacePreferences(storage), {
     previewZoom: 175,
-    timelineHeight: 420
+    timelineHeight: 420,
+    scopes: defaults.scopes
   });
+});
+
+check("scope visibility choices survive reload", () => {
+  const scopes = { histogram: false, waveform: true, vectorscope: false };
+  saveVideoWorkspacePreferences({
+    previewZoom: 150,
+    timelineHeight: 360,
+    scopes
+  }, storage);
+  assert.deepEqual(readVideoWorkspacePreferences(storage).scopes, scopes);
 });
 
 check("saved values are normalized before writing", () => {
@@ -141,7 +181,8 @@ check("saved values are normalized before writing", () => {
 
   assert.deepEqual(readVideoWorkspacePreferences(storage), {
     previewZoom: 200,
-    timelineHeight: 190
+    timelineHeight: 190,
+    scopes: defaults.scopes
   });
 });
 
@@ -185,7 +226,7 @@ check("Video Studio initializes from the tested preference reader", () => {
 });
 
 check("Video Studio saves preferences when zoom or height changes", () => {
-  assert.match(component, /saveVideoWorkspacePreferences\(\{\s*previewZoom,\s*timelineHeight\s*\}\)/);
+  assert.match(component, /saveVideoWorkspacePreferences\(\{[\s\S]*?previewZoom,[\s\S]*?timelineHeight,[\s\S]*?scopes:\s*scopeVisibility/);
 });
 
 check("Video Studio uses the tested timeline-height clamp", () => {
@@ -193,3 +234,27 @@ check("Video Studio uses the tested timeline-height clamp", () => {
 });
 
 console.log(`\n${checks}/${checks} video workspace preference checks passed.`);
+
+
+check("Video Studio passes persisted visibility to VideoScopes", () => {
+  assert.match(component, /useState<VideoScopeVisibility>\(\s*workspacePreferences\.scopes\s*\)/);
+  assert.match(component, /visibility=\{scopeVisibility\}/);
+  assert.match(component, /onVisibilityChange=\{setScopeVisibility\}/);
+});
+
+check("all scope controls are independent and accessible", () => {
+  assert.match(scopesComponent, /aria-label="Toggle video scopes"/);
+  assert.match(scopesComponent, /toggleScope\("histogram"\)/);
+  assert.match(scopesComponent, /toggleScope\("waveform"\)/);
+  assert.match(scopesComponent, /toggleScope\("vectorscope"\)/);
+  assert.match(scopesComponent, /aria-pressed=\{visibility\.histogram\}/);
+  assert.match(scopesComponent, /aria-pressed=\{visibility\.waveform\}/);
+  assert.match(scopesComponent, /aria-pressed=\{visibility\.vectorscope\}/);
+});
+
+check("hidden scopes are removed from the layout and drawing work", () => {
+  assert.match(scopesComponent, /visibility\.histogram && \(/);
+  assert.match(scopesComponent, /visibility\.waveform && \(/);
+  assert.match(scopesComponent, /visibility\.vectorscope && \(/);
+  assert.match(scopesComponent, /if \(!hasVisibleScope\)/);
+});
