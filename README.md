@@ -4,18 +4,18 @@
 
 A local-first creative workspace for music composition, vector drawing, 2D animation, and multitrack video and audio editing.
 
-**Application version: 0.5.0** · [Downloads](https://github.com/KatCodes420/katz-studio/releases)
+**Application version: 0.5.5 — AVAILABLE NOW** · [Download KatZ Studio 0.5.5](https://github.com/KatCodes420/katz-studio/releases/tag/v0.5.5) · [Release notes](RELEASE_NOTES_0.5.5.md)
 
-## What's New in 0.5.0
+## What's New in 0.5.5
 
-- **Asset workflow:** New Asset Browser and Command Center, with shared asset handoff between creative workspaces.
-- **Drawing and animation:** Improved selection, clipboard, history, image placement, layer appearance controls, and animation workflows.
-- **Music Studio security:** Native desktop vault with ML-KEM-1024 key encapsulation, HKDF-SHA-512, AES-256-GCM encryption, and scrypt-based passphrase protection.
-- **Encrypted recovery:** Encrypted autosaves, recovery snapshots, project exports, and portable vault backup and restore in the desktop app.
-- **Video Studio:** Multi-clip editing, transitions, nested sequences, color scopes, and render-queue improvements.
-- **Persistent video workspace:** Preview zoom and timeline height preferences survive application restarts.
-- **Mobile appearance:** Blossom, a light white-and-pink theme, plus improved phone-width workspace layout and touch targets.
-- **Desktop distribution:** Linux x64 AppImage, Windows x64 installer and portable EXE, macOS Intel x64 DMG, and Apple Silicon ARM64 DMG.
+- **Music Studio audio clips:** Add audio clips to arrangements with non-destructive movement, trimming, splitting, gain and fades.
+- **Dedicated mixer channel:** Route Audio Clips through their own channel with volume, pan, mute, solo, effects sends and independent metering.
+- **Automation and exports:** Automate Audio Clips volume and pan; export full songs, selected bars, instrument stems and Audio Clips stems.
+- **VST3 workflows:** Discover installed plugins, automate live parameters and use offline plugin rendering.
+- **Encrypted Music Vault:** Protect project autosaves, portable backups and authenticated audio-asset chunks using ML-KEM-1024, HKDF-SHA-512 and AES-256-GCM.
+- **Video Studio:** Improve shared asset handling, proxies, preview, media relinking, scopes and persistent workspace preferences.
+- **Linux storage:** Use XDG directories and copy existing application and Video Studio data without deleting the original directories.
+- **Localization:** Update the catalogue to 236 unique phrases across 29 languages.
 
 ## Other creative tools
 
@@ -24,16 +24,18 @@ A local-first creative workspace for music composition, vector drawing, 2D anima
 - **Layers and gradients:** Layer groups; per-layer opacity and blend modes; linear and radial gradients; draggable on-canvas gradient handles, including rotated objects.
 - **Video and audio:** Multitrack timeline; split, trim, ripple edit; snapping; track locking; paired A/V edge snapping; FFmpeg export.
 
-## Desktop downloads
+## Desktop downloads — 0.5.5
 
-Choose an asset from the [GitHub Releases page](https://github.com/KatCodes420/katz-studio/releases).
+All five official KatZ Studio 0.5.5 desktop builds are available now:
 
-| Platform | Assets |
+| Platform | Download |
 | --- | --- |
-| Windows x64 | Installer and portable executable |
-| Linux x64 | AppImage |
-| macOS Intel | x64 DMG |
-| macOS Apple Silicon | ARM64 DMG |
+| Windows x64 | [Installer (NSIS)](https://github.com/KatCodes420/katz-studio/releases/download/v0.5.5/KatZ.Studio.Setup.0.5.5.exe) · [Portable EXE](https://github.com/KatCodes420/katz-studio/releases/download/v0.5.5/KatZ.Studio.0.5.5.exe) |
+| Linux x64 | [AppImage](https://github.com/KatCodes420/katz-studio/releases/download/v0.5.5/KatZ.Studio-0.5.5.AppImage) |
+| macOS Intel x64 | [DMG](https://github.com/KatCodes420/katz-studio/releases/download/v0.5.5/KatZ.Studio-0.5.5-x64.dmg) |
+| macOS Apple Silicon ARM64 | [DMG](https://github.com/KatCodes420/katz-studio/releases/download/v0.5.5/KatZ.Studio-0.5.5-arm64.dmg) |
+
+[View KatZ Studio 0.5.5 on GitHub](https://github.com/KatCodes420/katz-studio/releases/tag/v0.5.5) for release notes and asset details.
 
 Builds are not code-signed or notarized. Windows may show a SmartScreen warning; macOS may require approval in Privacy & Security. Review `THIRD_PARTY_NOTICES.md` and bundled licence files.
 
@@ -60,7 +62,7 @@ Open http://localhost:5173.
 
 ## Local data
 
-Projects, local media, and exports are stored outside the repository at `~/.katz-studio/video-studio/`. Back up this directory separately. Never commit credentials or private media.
+Projects, local media and exports are stored outside the repository. On Linux, KatZ Studio uses the XDG configuration, data, state and cache directories. The 0.5.5 migration copies the existing Electron profile and Video Studio data into their new locations without deleting the legacy source directories. Keep separate backups of important projects and media.
 
 ## License
 

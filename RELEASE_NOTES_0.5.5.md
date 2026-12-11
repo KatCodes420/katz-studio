@@ -1,5 +1,7 @@
 # KatZ Studio 0.5.5
 
+**AVAILABLE NOW** — [Download KatZ Studio 0.5.5](https://github.com/KatCodes420/katz-studio/releases/tag/v0.5.5).
+
 KatZ Studio 0.5.5 brings substantial Music Studio improvements, Video Studio refinements, Linux storage migration, and desktop packaging fixes.
 
 ## Music Studio
