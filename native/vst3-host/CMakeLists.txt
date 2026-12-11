@@ -121,7 +121,10 @@ function(configure_katz_vst3_host target source)
     endif()
 
     if(APPLE)
-        target_link_libraries(${target} PRIVATE "-framework CoreFoundation")
+        target_link_libraries(${target} PRIVATE
+            "-framework Foundation"
+            "-framework CoreFoundation"
+        )
     endif()
 
     if(WIN32)
