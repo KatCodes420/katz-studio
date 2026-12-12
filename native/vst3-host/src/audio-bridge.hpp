@@ -79,9 +79,9 @@ public:
     static constexpr uint32_t MaxMidiEvents = 1024;
     static constexpr uint32_t MaxParameterQueues = 2048;
     static constexpr double SampleRate = 48000.0;
-    static constexpr size_t TransportHeaderBytes = 60;
+    static constexpr size_t TransportHeaderBytes = 64;
     static constexpr uint32_t AudioPacketMagic = 0x33565A4B;
-    static constexpr uint32_t AudioPacketVersion = 2;
+    static constexpr uint32_t AudioPacketVersion = 3;
     static constexpr uint32_t TransportPlaying = 1u << 0;
     static constexpr uint32_t TransportMusicValid = 1u << 1;
     static constexpr uint32_t TransportBarValid = 1u << 2;
@@ -123,8 +123,8 @@ public:
         const Steinberg::int32 outputBusCount = component_->getBusCount(
             MediaTypes::kAudio, BusDirections::kOutput);
 
-        if (inputBusCount_ < 0 || inputBusCount_ > 1 || outputBusCount != 1) {
-            error = "This host supports zero or one input bus and one output bus.";
+        if (inputBusCount_ < 0 || inputBusCount_ > 16 || outputBusCount != 1) {
+            error = "This host supports one stereo main input, optional auxiliary inputs, and one output bus.";
             return false;
         }
 
@@ -133,26 +133,95 @@ public:
             return false;
         }
 
-        SpeakerArrangement inputArrangement = SpeakerArr::kStereo;
-        SpeakerArrangement outputArrangement = SpeakerArr::kStereo;
+        // Retain every declared bus index. The wire protocol carries one
+        // stereo pair per auxiliary bus; mono plugin buses are downmixed by
+        // the native host. Wider auxiliary layouts are rejected explicitly.
+        std::vector<SpeakerArrangement> inputArrangements(
+            static_cast<size_t>(inputBusCount_));
+        std::vector<uint8_t> inputBusActive(
+            static_cast<size_t>(inputBusCount_), 0);
+        inputBusChannelCounts_.assign(
+            static_cast<size_t>(inputBusCount_), 0);
 
-        const auto arrangementResult = inputBusCount_ == 1
-            ? processor_->setBusArrangements(
-                &inputArrangement, 1, &outputArrangement, 1)
-            : processor_->setBusArrangements(
-                nullptr, 0, &outputArrangement, 1);
+        bool hasMainInput = false;
+        activeInputBusCount_ = 0;
 
-        if (arrangementResult != kResultTrue && arrangementResult != kResultOk) {
-            error = "Plugin does not support stereo input and output.";
+        for (Steinberg::int32 i = 0; i < inputBusCount_; ++i) {
+            BusInfo busInfo {};
+            if (component_->getBusInfo(
+                    MediaTypes::kAudio, BusDirections::kInput, i, busInfo) != kResultOk) {
+                error = "Could not inspect a plugin audio input bus.";
+                return false;
+            }
+
+            if (busInfo.busType == kMain) {
+                if (i != 0 || hasMainInput || busInfo.channelCount != 2 ||
+                    (busInfo.flags & BusInfo::kIsControlVoltage)) {
+                    error = "This host supports one stereo main audio input bus.";
+                    return false;
+                }
+
+                hasMainInput = true;
+                ++activeInputBusCount_;
+                inputBusActive[static_cast<size_t>(i)] = 1;
+                inputBusChannelCounts_[static_cast<size_t>(i)] = 2;
+                inputArrangements[static_cast<size_t>(i)] = SpeakerArr::kStereo;
+            } else if (busInfo.busType == kAux) {
+                if (!hasMainInput) {
+                    error = "Auxiliary input buses must follow the main input bus.";
+                    return false;
+                }
+                if (busInfo.channelCount < 1 || busInfo.channelCount > 2) {
+                    error = "Auxiliary buses must use mono or stereo layouts.";
+                    return false;
+                }
+
+                if (processor_->getBusArrangement(
+                        BusDirections::kInput, i,
+                        inputArrangements[static_cast<size_t>(i)]) != kResultOk) {
+                    error = "Could not inspect an auxiliary input bus arrangement.";
+                    return false;
+                }
+
+                inputBusActive[static_cast<size_t>(i)] = 1;
+                inputBusChannelCounts_[static_cast<size_t>(i)] =
+                    busInfo.channelCount;
+                ++activeInputBusCount_;
+            } else {
+                error = "This host encountered an unsupported input bus type.";
+                return false;
+            }
+        }
+
+        if (inputBusCount_ > 0 && !hasMainInput) {
+            error = "This host requires a stereo main input for audio effects.";
             return false;
         }
 
-        if ((inputBusCount_ == 1 &&
-             component_->activateBus(
-                 MediaTypes::kAudio, BusDirections::kInput, 0, true) != kResultOk) ||
-            component_->activateBus(
+        SpeakerArrangement outputArrangement = SpeakerArr::kStereo;
+        const auto arrangementResult = processor_->setBusArrangements(
+            inputBusCount_ > 0 ? inputArrangements.data() : nullptr,
+            inputBusCount_,
+            &outputArrangement,
+            1);
+
+        if (arrangementResult != kResultTrue && arrangementResult != kResultOk) {
+            error = "Plugin does not support the requested stereo bus arrangements.";
+            return false;
+        }
+
+        for (Steinberg::int32 i = 0; i < inputBusCount_; ++i) {
+            const bool active = inputBusActive[static_cast<size_t>(i)] != 0;
+            if (component_->activateBus(
+                    MediaTypes::kAudio, BusDirections::kInput, i, active) != kResultOk) {
+                error = "Could not configure a plugin audio input bus.";
+                return false;
+            }
+        }
+
+        if (component_->activateBus(
                 MediaTypes::kAudio, BusDirections::kOutput, 0, true) != kResultOk) {
-            error = "Could not activate the plugin audio buses.";
+            error = "Could not activate the plugin audio output bus.";
             return false;
         }
 
@@ -174,7 +243,12 @@ public:
         }
         active_ = true;
 
-        if (processor_->setProcessing(true) != kResultOk) {
+        // Some VST3 effects inherit AudioEffect::setProcessing(), whose
+        // default result is kNotImplemented. The SDK reference host treats
+        // that notification as non-fatal. Other failure codes remain fatal.
+        const auto processingResult = processor_->setProcessing(true);
+        if (processingResult != kResultOk &&
+            processingResult != kNotImplemented) {
             error = "Could not start VST3 audio processing.";
             stop();
             return false;
@@ -380,6 +454,36 @@ private:
     void run() {
         SocketHandle client = InvalidSocket;
 
+        std::vector<std::vector<std::vector<float>>> inputBusSamples(
+            static_cast<size_t>(inputBusCount_));
+        std::vector<std::vector<float*>> inputBusPointers(
+            static_cast<size_t>(inputBusCount_));
+        std::vector<Steinberg::Vst::AudioBusBuffers> inputBusBuffers(
+            static_cast<size_t>(inputBusCount_));
+
+        for (Steinberg::int32 bus = 0; bus < inputBusCount_; ++bus) {
+            const size_t index = static_cast<size_t>(bus);
+            const size_t channelCount =
+                static_cast<size_t>(inputBusChannelCounts_[index]);
+
+            inputBusSamples[index].resize(channelCount);
+            inputBusPointers[index].resize(channelCount);
+
+            for (size_t channel = 0; channel < channelCount; ++channel) {
+                inputBusSamples[index][channel].resize(MaxFrames, 0.0f);
+                inputBusPointers[index][channel] =
+                    inputBusSamples[index][channel].data();
+            }
+
+            inputBusBuffers[index].numChannels =
+                static_cast<Steinberg::int32>(channelCount);
+            inputBusBuffers[index].channelBuffers32 =
+                inputBusPointers[index].data();
+        }
+
+        std::array<float, MaxFrames> sidechainLeft {};
+        std::array<float, MaxFrames> sidechainRight {};
+
         while (running_.load()) {
             const SocketHandle watched = client == InvalidSocket
                 ? listenFd_
@@ -449,6 +553,11 @@ private:
             const double tempo = readDoubleLE(packetHeader.data() + 44);
             const uint32_t timeSigNumerator = readUInt32LE(packetHeader.data() + 52);
             const uint32_t timeSigDenominator = readUInt32LE(packetHeader.data() + 56);
+            const uint32_t auxiliaryBusCount = readUInt32LE(packetHeader.data() + 60);
+            const uint32_t expectedAuxiliaryBusCount =
+                inputBusCount_ > 0
+                    ? static_cast<uint32_t>(inputBusCount_ - 1)
+                    : 0;
 
             const uint32_t knownTransportFlags =
                 TransportPlaying | TransportMusicValid | TransportBarValid |
@@ -477,6 +586,8 @@ private:
                 packetMagic != AudioPacketMagic ||
                 packetVersion != AudioPacketVersion ||
                 frames == 0 || frames > maxFrames_ || eventCount > MaxEvents ||
+                auxiliaryBusCount != expectedAuxiliaryBusCount ||
+                auxiliaryBusCount > 15 ||
                 !validTransport
             ) {
                 disconnectClient(client);
@@ -587,9 +698,42 @@ private:
                 continue;
             }
 
-            if (inputBusCount_ == 1) {
+            if (activeInputBusCount_ > 0) {
+                std::copy_n(inputLeft.data(), frames,
+                            inputBusSamples[0][0].data());
+                std::copy_n(inputRight.data(), frames,
+                            inputBusSamples[0][1].data());
                 std::copy_n(inputLeft.data(), frames, outputLeft.data());
                 std::copy_n(inputRight.data(), frames, outputRight.data());
+            }
+
+            bool validSidechainAudio = true;
+            for (uint32_t bus = 0; bus < auxiliaryBusCount; ++bus) {
+                if (!readExact(client, sidechainLeft.data(), channelBytes) ||
+                    !readExact(client, sidechainRight.data(), channelBytes)) {
+                    validSidechainAudio = false;
+                    break;
+                }
+
+                const size_t inputIndex = static_cast<size_t>(bus + 1);
+                if (inputBusChannelCounts_[inputIndex] == 2) {
+                    std::copy_n(sidechainLeft.data(), frames,
+                                inputBusSamples[inputIndex][0].data());
+                    std::copy_n(sidechainRight.data(), frames,
+                                inputBusSamples[inputIndex][1].data());
+                } else {
+                    auto& mono = inputBusSamples[inputIndex][0];
+                    for (uint32_t frame = 0; frame < frames; ++frame) {
+                        mono[frame] =
+                            (sidechainLeft[frame] + sidechainRight[frame]) * 0.5f;
+                    }
+                }
+            }
+
+            if (!validSidechainAudio) {
+                disconnectClient(client);
+                client = InvalidSocket;
+                continue;
             }
 
             {
@@ -645,16 +789,9 @@ private:
                 }
 
 
-                float* inputChannels[2] = {
-                    inputLeft.data(), inputRight.data()
-                };
                 float* outputChannels[2] = {
                     outputLeft.data(), outputRight.data()
                 };
-
-                Steinberg::Vst::AudioBusBuffers inputBus {};
-                inputBus.numChannels = 2;
-                inputBus.channelBuffers32 = inputChannels;
 
                 Steinberg::Vst::AudioBusBuffers outputBus {};
                 outputBus.numChannels = 2;
@@ -664,9 +801,10 @@ private:
                 data.processMode = processMode_;
                 data.symbolicSampleSize = Steinberg::Vst::kSample32;
                 data.numSamples = static_cast<Steinberg::int32>(frames);
-                data.numInputs = inputBusCount_;
+                data.numInputs = activeInputBusCount_;
                 data.numOutputs = 1;
-                data.inputs = inputBusCount_ == 1 ? &inputBus : nullptr;
+                data.inputs = activeInputBusCount_ > 0
+                    ? inputBusBuffers.data() : nullptr;
                 data.outputs = &outputBus;
 
                 Steinberg::Vst::ProcessContext processContext {};
@@ -699,11 +837,11 @@ private:
                 if (processResult != Steinberg::kResultOk) {
                     std::fill_n(outputLeft.data(), frames, 0.0f);
                     std::fill_n(outputRight.data(), frames, 0.0f);
-                    if (inputBusCount_ == 1) {
+                    if (activeInputBusCount_ > 0) {
                         std::copy_n(inputLeft.data(), frames, outputLeft.data());
                         std::copy_n(inputRight.data(), frames, outputRight.data());
                     }
-                } else if (inputBusCount_ == 0) {
+                } else if (activeInputBusCount_ == 0) {
                     // Preserve drums and other tracks while the instrument
                     // generates its own stereo output.
                     for (uint32_t i = 0; i < frames; ++i) {
@@ -731,6 +869,8 @@ private:
     Steinberg::Vst::ProcessModes processMode_;
     uint32_t maxFrames_;
     Steinberg::int32 inputBusCount_ = 0;
+    Steinberg::int32 activeInputBusCount_ = 0;
+    std::vector<Steinberg::int32> inputBusChannelCounts_;
     SocketHandle listenFd_ = InvalidSocket;
     std::atomic<SocketHandle> clientFd_ {InvalidSocket};
     std::atomic<bool> running_ {false};

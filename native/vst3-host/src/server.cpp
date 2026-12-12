@@ -334,6 +334,8 @@ static std::string parametersJson(IEditController& controller)
             << ",\"plain\":"
             << controller.normalizedParamToPlain(info.id, normalized)
             << ",\"flags\":" << info.flags
+            << ",\"automatable\":"
+            << ((info.flags & ParameterInfo::kCanAutomate) ? "true" : "false")
             << ",\"readOnly\":"
             << ((info.flags & ParameterInfo::kIsReadOnly) ? "true" : "false")
             << '}';
@@ -480,32 +482,73 @@ static bool savePluginState(
 
 static bool loadPluginState(
     IComponent& component, IEditController& controller,
-    const std::string& componentData, const std::string& controllerData)
+    const std::string& componentData, const std::string& controllerData,
+    std::string& error)
 {
     std::vector<char> componentBytes, controllerBytes;
-    if (!decodeState(componentData, componentBytes) ||
-        !decodeState(controllerData, controllerBytes)) return false;
+
+    if (!decodeState(componentData, componentBytes)) {
+        error = "Component state Base64 decoding failed";
+        return false;
+    }
+    if (!decodeState(controllerData, controllerBytes)) {
+        error = "Controller state Base64 decoding failed";
+        return false;
+    }
 
     constexpr size_t MaxStateBytes = 64 * 1024 * 1024;
     if (componentBytes.size() > MaxStateBytes ||
-        controllerBytes.size() > MaxStateBytes - componentBytes.size())
+        controllerBytes.size() > MaxStateBytes - componentBytes.size()) {
+        error = "Plugin state exceeds the 64 MiB limit";
         return false;
+    }
 
     if (!componentBytes.empty()) {
         MemoryStream stream(componentBytes.data(),
                             static_cast<TSize>(componentBytes.size()));
-        if (component.setState(&stream) != kResultOk) return false;
-        if (stream.seek(0, IBStream::kIBSeekSet, nullptr) != kResultOk)
+
+        const tresult result = component.setState(&stream);
+        if (result != kResultOk) {
+            error = "IComponent::setState returned " +
+                    std::to_string(static_cast<int>(result));
             return false;
-        if (controller.setComponentState(&stream) != kResultOk)
+        }
+
+        const tresult seekResult =
+            stream.seek(0, IBStream::kIBSeekSet, nullptr);
+        if (seekResult != kResultOk) {
+            error = "Component state stream seek returned " +
+                    std::to_string(static_cast<int>(seekResult));
             return false;
+        }
+
+        const tresult controllerResult =
+            controller.setComponentState(&stream);
+        // Some VST3 controllers use the SDK default implementation,
+        // which returns kNotImplemented. Steinberg also documents that
+        // kResultFalse from setComponentState should be ignored.
+        // Continue with the controller's own saved state below; the host
+        // verifies the final parameter values after restoration.
+        if (controllerResult != kResultOk &&
+            controllerResult != kResultFalse &&
+            controllerResult != kNotImplemented) {
+            error = "IEditController::setComponentState returned " +
+                    std::to_string(static_cast<int>(controllerResult));
+            return false;
+        }
     }
 
     if (!controllerBytes.empty()) {
         MemoryStream stream(controllerBytes.data(),
                             static_cast<TSize>(controllerBytes.size()));
-        if (controller.setState(&stream) != kResultOk) return false;
+        const tresult result = controller.setState(&stream);
+        if (result != kResultOk) {
+            error = "IEditController::setState returned " +
+                    std::to_string(static_cast<int>(result));
+            return false;
+        }
     }
+
     return true;
 }
 
@@ -638,7 +681,38 @@ static int runServer(
                   << ",\"audio\":true,\"audioPort\":" << audioBridge.port()
                   << ",\"sampleRate\":" << sampleRate
                   << ",\"maxBlock\":" << audioBridge.maxBlock()
-                  << ",\"offline\":"
+                  << ",\"inputBuses\":[";
+        const auto reportedInputBusCount =
+            component->getBusCount(MediaTypes::kAudio, BusDirections::kInput);
+        bool firstInputBus = true;
+
+        for (Steinberg::int32 index = 0;
+             index < reportedInputBusCount; ++index) {
+            BusInfo bus {};
+            if (component->getBusInfo(
+                    MediaTypes::kAudio, BusDirections::kInput,
+                    index, bus) != kResultOk) {
+                continue;
+            }
+
+            if (!firstInputBus) std::cout << ',';
+            firstInputBus = false;
+
+            const char* busType =
+                bus.busType == kMain ? "main" :
+                bus.busType == kAux ? "aux" : "unknown";
+
+            std::cout << "{\"index\":" << index
+                      << ",\"name\":\""
+                      << escapeJson(StringConvert::convert(bus.name, 128))
+                      << "\",\"type\":\"" << busType
+                      << "\",\"channels\":" << bus.channelCount
+                      << ",\"defaultActive\":"
+                      << ((bus.flags & BusInfo::kDefaultActive) ? "true" : "false")
+                      << '}';
+        }
+
+        std::cout << "],\"offline\":"
                   << (processMode == Steinberg::Vst::kOffline ? "true" : "false")
                   << "}" << std::endl;
 
@@ -1008,16 +1082,20 @@ static int runServer(
                 }
 
                 bool restored;
+                std::string restoreError;
                 {
                     std::lock_guard<std::mutex> lock(processorMutex);
                     restored = loadPluginState(
-                        *component, *controller, componentData, controllerData);
+                        *component, *controller, componentData, controllerData,
+                        restoreError);
                 }
 
-                std::cout << (restored
-                    ? "{\"ok\":true}"
-                    : "{\"ok\":false,\"error\":\"Invalid or unsupported plugin state\"}")
-                          << std::endl;
+                if (restored) {
+                    std::cout << "{\"ok\":true}" << std::endl;
+                } else {
+                    std::cout << "{\"ok\":false,\"error\":\""
+                              << restoreError << "\"}" << std::endl;
+                }
                 return;
             }
 

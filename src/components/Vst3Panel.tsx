@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
+type Vst3SidechainSource = "kick" | "snare" | "hat" | "melody" | "audioClips";
+
 export type Vst3SavedState = {
   version: 1;
   classId: string;
@@ -12,15 +14,20 @@ export function Vst3Panel({
   onPluginStateSave,
   onPluginParametersChange,
   onParameterChange,
+  sidechainRouting,
+  onSidechainRouteChange,
 }: {
   onPluginChange?: (loaded: boolean, audioReady: boolean, instrument: boolean, classId: string | null) => void | Promise<void>;
   onPluginStateSave?: (state: Vst3SavedState) => void | Promise<void>;
   onPluginParametersChange?: (classId: string | null, parameters: Vst3Parameter[]) => void;
   onParameterChange?: (classId: string, id: number, name: string, value: number) => void;
+  sidechainRouting?: Record<string, Vst3SidechainSource>;
+  onSidechainRouteChange?: (busIndex: number, source: Vst3SidechainSource | null) => void;
 } = {}) {
   const [plugin, setPlugin] = useState<string | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
   const [parameters, setParameters] = useState<Vst3Parameter[]>([]);
+  const [inputBuses, setInputBuses] = useState<Vst3InputBus[]>([]);
   const [library, setLibrary] = useState<Vst3PluginInfo[]>([]);
   const [scanErrors, setScanErrors] = useState<Vst3ScanError[]>([]);
   const [scanCount, setScanCount] = useState<number | null>(null);
@@ -126,6 +133,7 @@ export function Vst3Panel({
       if (cancelled) return;
 
       classIdRef.current = status.loaded ? status.classId ?? null : null;
+      setInputBuses(status.loaded ? status.inputBuses ?? [] : []);
       publishParameters([], false);
       setEditorOpen(status.editorOpen === true);
       await onPluginChange?.(status.loaded, status.audioReady, status.instrument, status.classId);
@@ -223,6 +231,7 @@ export function Vst3Panel({
       setEditorOpen(false);
       const status = await bridge.getStatus();
       classIdRef.current = status.loaded ? status.classId ?? null : null;
+      setInputBuses(status.loaded ? status.inputBuses ?? [] : []);
       publishParameters([], false);
       setEditorOpen(status.editorOpen === true);
       await onPluginChange?.(status.loaded, status.audioReady, status.instrument, status.classId);
@@ -274,6 +283,7 @@ export function Vst3Panel({
       await bridge.unloadPlugin();
       setPlugin(null);
       classIdRef.current = null;
+      setInputBuses([]);
       publishParameters([], false);
       setEditorOpen(false);
       await onPluginChange?.(false, false, false, null);
@@ -401,6 +411,40 @@ export function Vst3Panel({
               Unload
             </button>
           </div>
+
+          {inputBuses
+            .filter(bus => bus.type === "aux")
+            .sort((left, right) => left.index - right.index).length > 0 && (
+            <div className="music-vst3-sidechains">
+              <span className="music-vst3-sidechains-title">SIDECHAIN INPUTS</span>
+              {inputBuses
+                .filter(bus => bus.type === "aux")
+                .sort((left, right) => left.index - right.index)
+                .map(bus => (
+                  <label className="music-vst3-sidechain" key={bus.index}>
+                    <span>{bus.name || `Aux ${bus.index}`}</span>
+                    <select
+                      value={sidechainRouting?.[String(bus.index)] ?? ""}
+                      disabled={busy}
+                      onChange={event => {
+                        const value = event.currentTarget.value;
+                        onSidechainRouteChange?.(
+                          bus.index,
+                          value ? value as Vst3SidechainSource : null,
+                        );
+                      }}
+                    >
+                      <option value="">No source (silence)</option>
+                      <option value="kick">Kick</option>
+                      <option value="snare">Snare</option>
+                      <option value="hat">Hi-hat</option>
+                      <option value="melody">Melody</option>
+                      <option value="audioClips">Audio clips</option>
+                    </select>
+                  </label>
+                ))}
+            </div>
+          )}
 
           <div className="music-vst3-parameters">
             {parameters.map(parameter => (

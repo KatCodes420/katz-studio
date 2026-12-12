@@ -136,6 +136,7 @@ export type MusicProject = {
   automation: MusicAutomationLane[];
   audioAssets: MusicAudioAsset[];
   audioClips: MusicAudioClip[];
+  vst3Sidechains: Record<string, Record<string, MusicMixerTrack>>;
 };
 
 export function createDefaultMusicMixer(): MusicMixer {
@@ -202,6 +203,41 @@ export function parseMusicMixer(value: unknown): MusicMixer {
   };
 }
 
+const MUSIC_MIXER_TRACK_IDS = new Set<MusicMixerTrack>([
+  "kick", "snare", "hat", "melody", "audioClips",
+]);
+
+function parseMusicVst3Sidechains(
+  value: unknown,
+): Record<string, Record<string, MusicMixerTrack>> {
+  if (!isRecord(value)) return {};
+
+  const parsed: Record<string, Record<string, MusicMixerTrack>> = {};
+  for (const [rawClassId, rawBuses] of Object.entries(value).slice(0, 16)) {
+    if (!/^[0-9a-f]{32}$/i.test(rawClassId) || !isRecord(rawBuses)) {
+      continue;
+    }
+
+    const buses: Record<string, MusicMixerTrack> = {};
+    for (const [rawBusIndex, rawTrack] of Object.entries(rawBuses)) {
+      if (
+        !/^(0|[1-9][0-9]?)$/.test(rawBusIndex) ||
+        Number(rawBusIndex) > 15 ||
+        typeof rawTrack !== "string" ||
+        !MUSIC_MIXER_TRACK_IDS.has(rawTrack as MusicMixerTrack)
+      ) continue;
+
+      buses[rawBusIndex] = rawTrack as MusicMixerTrack;
+    }
+
+    if (Object.keys(buses).length > 0) {
+      parsed[rawClassId.toLowerCase()] = buses;
+    }
+  }
+
+  return parsed;
+}
+
 export function createDefaultMusicDrumSamples(): MusicDrumSamples {
   return { kick: null, snare: null, hat: null };
 }
@@ -262,7 +298,7 @@ export function parseMusicDrumSampleSettings(
 }
 
 export type MusicWaveform = "sine" | "triangle" | "square" | "sawtooth";
-export type MusicVoiceMode = "classic" | "fm" | "pluck" | "organ" | "supersaw";
+export type MusicVoiceMode = "classic" | "fm" | "pluck" | "organ" | "supersaw" | "sub" | "brass" | "reed" | "metallic";
 
 export type MusicInstrumentSettings = {
   voice: MusicVoiceMode;
@@ -342,7 +378,7 @@ function parseInstrumentSettings(value: unknown): MusicInstrumentSettings {
   const fallback = createDefaultInstrumentSettings();
   const raw = isRecord(value) ? value : {};
   const waveforms: MusicWaveform[] = ["sine", "triangle", "square", "sawtooth"];
-  const voices: MusicVoiceMode[] = ["classic", "fm", "pluck", "organ", "supersaw"];
+  const voices: MusicVoiceMode[] = ["classic", "fm", "pluck", "organ", "supersaw", "sub", "brass", "reed", "metallic"];
   const number = (key: string, min: number, max: number, defaultValue: number) => {
     const candidate = raw[key];
     return typeof candidate === "number" && Number.isFinite(candidate)
@@ -514,6 +550,102 @@ export const MUSIC_BUILT_IN_PRESETS: MusicInstrumentPreset[] = [
       decay: 0.2,
       sustain: 0.78,
       release: 0.25,
+      layerWaveform: "off",
+    },
+  },
+
+  {
+    name: "Deep Sub",
+    settings: {
+      ...createDefaultInstrumentSettings(),
+      voice: "sub",
+      waveform: "square",
+      filterCutoff: 850,
+      resonance: 1.1,
+      attack: 0.003,
+      decay: 0.16,
+      sustain: 0.82,
+      release: 0.14,
+      layerWaveform: "off",
+    },
+  },
+  {
+    name: "Analog Brass",
+    settings: {
+      ...createDefaultInstrumentSettings(),
+      voice: "brass",
+      waveform: "sawtooth",
+      filterCutoff: 4400,
+      resonance: 1.3,
+      attack: 0.025,
+      decay: 0.28,
+      sustain: 0.78,
+      release: 0.22,
+      layerWaveform: "triangle",
+      layerMix: 0.12,
+      layerDetune: 4,
+    },
+  },
+  {
+    name: "Reed Organ",
+    settings: {
+      ...createDefaultInstrumentSettings(),
+      voice: "reed",
+      waveform: "square",
+      filterCutoff: 3400,
+      resonance: 1.8,
+      attack: 0.01,
+      decay: 0.16,
+      sustain: 0.86,
+      release: 0.16,
+      layerWaveform: "sine",
+      layerMix: 0.08,
+    },
+  },
+  {
+    name: "Metallic Chime",
+    settings: {
+      ...createDefaultInstrumentSettings(),
+      voice: "metallic",
+      waveform: "sine",
+      filterCutoff: 11500,
+      resonance: 0.6,
+      attack: 0.001,
+      decay: 0.9,
+      sustain: 0.01,
+      release: 1.2,
+      layerWaveform: "off",
+    },
+  },
+  {
+    name: "Acid Bass",
+    settings: {
+      ...createDefaultInstrumentSettings(),
+      voice: "classic",
+      waveform: "sawtooth",
+      filterCutoff: 1450,
+      resonance: 6,
+      attack: 0.003,
+      decay: 0.2,
+      sustain: 0.22,
+      release: 0.12,
+      layerWaveform: "square",
+      layerMix: 0.18,
+      layerDetune: 5,
+    },
+  },
+  {
+    name: "Soft Flute",
+    settings: {
+      ...createDefaultInstrumentSettings(),
+      voice: "classic",
+      waveform: "sine",
+      filterCutoff: 8200,
+      resonance: 0.5,
+      attack: 0.055,
+      decay: 0.2,
+      sustain: 0.75,
+      release: 0.26,
       layerWaveform: "off",
     },
   },
@@ -1557,6 +1689,7 @@ export function parseMusicProject(serialized: string | null): MusicProject {
       automation: [],
       audioAssets: [],
       audioClips: [],
+      vst3Sidechains: {},
     };
   };
 
@@ -1601,6 +1734,7 @@ export function parseMusicProject(serialized: string | null): MusicProject {
       automation: parseMusicAutomation(parsed.automation, bars.length),
       audioAssets,
       audioClips,
+      vst3Sidechains: parseMusicVst3Sidechains(parsed.vst3Sidechains),
     };
   } catch {
     return defaults();

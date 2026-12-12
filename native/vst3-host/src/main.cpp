@@ -254,8 +254,7 @@ static int instantiate(const std::string& path)
                     MediaTypes::kAudio, direction);
                 int channels = 0;
 
-                for (int32 i = 0; i < buses; ++i)
-                {
+                for (int32 i = 0; i < buses; ++i) {
                     BusInfo bus {};
                     if (component.getBusInfo(
                             MediaTypes::kAudio, direction, i, bus) == kResultOk)
@@ -263,6 +262,38 @@ static int instantiate(const std::string& path)
                 }
 
                 return std::pair<int, int>{buses, channels};
+            };
+
+            auto busDetails = [&](BusDirection direction) {
+                std::ostringstream out;
+                const int count = component.getBusCount(
+                    MediaTypes::kAudio, direction);
+
+                out << '[';
+                for (int32 i = 0; i < count; ++i) {
+                    BusInfo bus {};
+                    if (component.getBusInfo(
+                            MediaTypes::kAudio, direction, i, bus) != kResultOk)
+                        continue;
+
+                    if (out.tellp() > 1) out << ',';
+
+                    const char* type =
+                        bus.busType == kMain ? "main" :
+                        bus.busType == kAux ? "aux" : "unknown";
+
+                    out << "{\"index\":" << i
+                        << ",\"name\":\""
+                        << jsonEscape(StringConvert::convert(bus.name, 128))
+                        << "\",\"type\":\"" << type
+                        << "\",\"channels\":" << bus.channelCount
+                        << ",\"flags\":" << bus.flags
+                        << ",\"defaultActive\":"
+                        << ((bus.flags & BusInfo::kDefaultActive) ? "true" : "false")
+                        << '}';
+                }
+                out << ']';
+                return out.str();
             };
 
             const auto inputs = countChannels(BusDirections::kInput);
@@ -275,6 +306,8 @@ static int instantiate(const std::string& path)
                       << ",\"channels\":" << inputs.second << "},"
                       << "\"audioOutputs\":{\"buses\":" << outputs.first
                       << ",\"channels\":" << outputs.second << "},"
+                      << "\"inputBusInfo\":" << busDetails(BusDirections::kInput) << ','
+                      << "\"outputBusInfo\":" << busDetails(BusDirections::kOutput) << ','
                       << "\"parameters\":" << controller.getParameterCount()
                       << "}\n";
 

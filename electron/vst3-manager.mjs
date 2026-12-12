@@ -222,6 +222,9 @@ function handleOutput(entry, line) {
     if (message.ok && message.event === "ready") {
       entry.ready = true;
       entry.instrument = message.instrument === true;
+      entry.inputBuses = Array.isArray(message.inputBuses)
+        ? message.inputBuses
+        : [];
       entry.maxBlock = Number.isInteger(message.maxBlock) ? message.maxBlock : 512;
       entry.sampleRate = Number.isFinite(message.sampleRate) ? message.sampleRate : 48000;
       entry.offline = message.offline === true;
@@ -301,6 +304,7 @@ export async function loadVst3Host(pluginPath) {
     audioBuffer: Buffer.alloc(0),
     audioQueue: [],
     audioInFlight: null,
+    inputBuses: [],
     resolveReady: null,
     rejectReady: null,
     startTimer: null,
@@ -429,6 +433,7 @@ export async function beginVst3OfflineRender(sampleRate) {
     audioBuffer: Buffer.alloc(0),
     audioQueue: [],
     audioInFlight: null,
+    inputBuses: [],
     resolveReady: null,
     rejectReady: null,
     startTimer: null,
@@ -527,6 +532,7 @@ export async function beginVst3OfflineRender(sampleRate) {
       instrument: entry.instrument,
       sampleRate: entry.sampleRate,
       maxBlock: entry.maxBlock,
+      inputBuses: entry.inputBuses ?? [],
     };
   } catch (error) {
     await stopHostEntry(entry);
@@ -609,7 +615,8 @@ async function requireActive() {
 }
 
 async function processAudioBlockForEntry(
-  entry, leftValue, rightValue, transportValue, eventsValue = []
+  entry, leftValue, rightValue, transportValue, eventsValue = [],
+  sidechainsValue = []
 ) {
   const toBuffer = value => {
     if (value instanceof ArrayBuffer) return Buffer.from(value);
@@ -632,6 +639,42 @@ async function processAudioBlockForEntry(
 
   const frames = left.byteLength / 4;
   const maxBlock = Number.isInteger(entry.maxBlock) ? entry.maxBlock : 512;
+  const auxiliaryBuses = (entry.inputBuses ?? [])
+    .filter(bus => bus?.type === "aux");
+
+  if (!Array.isArray(sidechainsValue) ||
+      sidechainsValue.length > auxiliaryBuses.length) {
+    throw new Error("Invalid VST3 auxiliary input list.");
+  }
+
+  const sidechainChannels = [];
+  const silentChannel = Buffer.alloc(left.byteLength);
+
+  for (let index = 0; index < auxiliaryBuses.length; index += 1) {
+    const source = sidechainsValue[index];
+
+    if (source == null) {
+      sidechainChannels.push(silentChannel, silentChannel);
+      continue;
+    }
+
+    if (typeof source !== "object") {
+      throw new Error("Invalid VST3 auxiliary input channels.");
+    }
+
+    const sideLeft = toBuffer(source.left);
+    const sideRight = toBuffer(source.right);
+
+    if (sideLeft.byteLength !== left.byteLength ||
+        sideRight.byteLength !== right.byteLength) {
+      throw new Error(
+        "VST3 auxiliary audio blocks must match the main block size."
+      );
+    }
+
+    sidechainChannels.push(sideLeft, sideRight);
+  }
+
   if (frames > maxBlock) {
     throw new Error(`VST3 audio blocks cannot exceed ${maxBlock} frames.`);
   }
@@ -711,13 +754,12 @@ async function processAudioBlockForEntry(
     eventBytes.writeFloatLE(isParameter ? event.value : event.velocity, offset + 12);
   });
 
-  // KZV3 / version 2 / 60-byte fixed header; event records are 16 bytes.
-  // Flags: playing=1, musical position=2, bar position=4, tempo=8,
-  // time signature=16. The project sample clock is always valid.
-  const header = Buffer.alloc(60);
+  // KZV3 / version 3 / 64-byte header. The last field stores the
+  // auxiliary bus count; each bus then carries a stereo pair.
+  const header = Buffer.alloc(64);
   const transportFlags = (transport.playing ? 1 : 0) | 2 | 4 | 8 | 16;
   header.writeUInt32LE(0x33565a4b, 0);
-  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(3, 4);
   header.writeUInt32LE(frames, 8);
   header.writeUInt32LE(eventsValue.length, 12);
   header.writeUInt32LE(transportFlags, 16);
@@ -727,9 +769,14 @@ async function processAudioBlockForEntry(
   header.writeDoubleLE(transport.tempo, 44);
   header.writeUInt32LE(transport.timeSigNumerator, 52);
   header.writeUInt32LE(transport.timeSigDenominator, 56);
+  header.writeUInt32LE(auxiliaryBuses.length, 60);
 
+  const sidechainByteLength = sidechainChannels.reduce(
+    (total, channel) => total + channel.byteLength, 0
+  );
   const packet = Buffer.allocUnsafe(
-    header.byteLength + eventBytes.byteLength + left.byteLength + right.byteLength
+    header.byteLength + eventBytes.byteLength +
+    left.byteLength + right.byteLength + sidechainByteLength
   );
   header.copy(packet, 0);
   eventBytes.copy(packet, header.byteLength);
@@ -739,6 +786,15 @@ async function processAudioBlockForEntry(
     header.byteLength + eventBytes.byteLength + left.byteLength
   );
 
+  let packetOffset =
+    header.byteLength + eventBytes.byteLength +
+    left.byteLength + right.byteLength;
+
+  for (const channel of sidechainChannels) {
+    channel.copy(packet, packetOffset);
+    packetOffset += channel.byteLength;
+  }
+
   return new Promise((resolve, reject) => {
     entry.audioQueue.push({ packet, frames, resolve, reject });
     pumpAudioQueue(entry);
@@ -746,16 +802,17 @@ async function processAudioBlockForEntry(
 }
 
 export async function processVst3AudioBlock(
-  leftValue, rightValue, transportValue, eventsValue = []
+  leftValue, rightValue, transportValue, eventsValue = [], sidechainsValue = []
 ) {
   const entry = await requireActive();
   return processAudioBlockForEntry(
-    entry, leftValue, rightValue, transportValue, eventsValue
+    entry, leftValue, rightValue, transportValue, eventsValue, sidechainsValue
   );
 }
 
 export async function processVst3OfflineAudioBlock(
-  sessionId, leftValue, rightValue, transportValue, eventsValue = []
+  sessionId, leftValue, rightValue, transportValue, eventsValue = [],
+  sidechainsValue = []
 ) {
   if (typeof sessionId !== "string" || !sessionId.trim()) {
     throw new Error("Invalid offline VST3 session ID.");
@@ -767,7 +824,7 @@ export async function processVst3OfflineAudioBlock(
   }
 
   return processAudioBlockForEntry(
-    entry, leftValue, rightValue, transportValue, eventsValue
+    entry, leftValue, rightValue, transportValue, eventsValue, sidechainsValue
   );
 }
 
@@ -778,6 +835,7 @@ export function getVst3Status() {
     audioReady: Boolean(activeHost?.audioSocket && !activeHost.audioSocket.destroyed),
     editorOpen: Boolean(activeHost?.editorOpen),
     instrument: Boolean(activeHost?.instrument),
+    inputBuses: activeHost?.inputBuses ?? [],
     classId: activeHost?.classId ?? null,
     plugin: activeHost?.plugin ?? null,
     path: activeHost?.pluginPath ?? null,

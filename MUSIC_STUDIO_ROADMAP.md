@@ -3,7 +3,7 @@
 > **Master product roadmap:** [ROADMAP.md](./ROADMAP.md)
 
 
-Updated: 10 December 2026
+Updated: 11 December 2026
 
 ## Current foundation — implemented
 - [x] 16-step drum sequencer
@@ -46,6 +46,16 @@ Updated: 10 December 2026
 - [x] Instrument presets
 - [x] Built-in and custom preset browser
 - [x] Drum sample browser and slicing
+
+### Completed milestone — Expanded built-in synth palette
+
+- [x] Add Sub Bass, Brass, Reed and Metallic FM synthesis voices.
+- [x] Add Deep Sub, Analog Brass, Reed Organ and Metallic Chime presets.
+- [x] Add Acid Bass and Soft Flute presets using the existing synthesis modes.
+- [x] Expose the new synthesis voices in the Instrument editor.
+- [x] Preserve legacy voice identifiers and fallback behavior for unknown saved values.
+- [x] Add regression coverage for oscillator architecture, optional layering, preset catalog and voice parsing.
+- [x] Derive the Mixer channel count from its rendered channel list.
 
 ## Phase 4 — Mixer and effects
 - [x] Real-time channel and master level meters (peak/RMS dBFS, peak hold and clipping indicator)
@@ -115,7 +125,18 @@ Updated: 10 December 2026
 - [x] Close offline sessions after rendering and during application shutdown.
 - [x] Add automated coverage for offline session isolation, state restoration, block size, MIDI, automation, IPC trust and cleanup.
 
-The integration checks validate the renderer's wiring and lifecycle. They do not replace smoke testing with real third-party plugins on supported desktop platforms.
+The renderer integration tests validate the VST3 processing lifecycle, offline session isolation, state restoration, block size, MIDI, automation, IPC trust and cleanup. The automated Electron smoke test additionally validates loading the Steinberg AGain SDK sample into the native host and exporting through the offline VST3 processing path.
+
+### Completed milestone — Native VST3 sample-plugin compatibility (Steinberg AGain)
+
+- [x] Identify the SDK base implementation of `IAudioProcessor::setProcessing()` returning `kNotImplemented` when a plugin does not override the optional notification.
+- [x] Accept `kNotImplemented` from `setProcessing(true)` without treating it as a startup failure; continue to reject other non-success results.
+- [x] Add a regression test for the accepted result and retained processing shutdown lifecycle.
+- [x] Build the native VST3 host targets with the updated processing lifecycle.
+- [x] Discover and load the installed Steinberg AGain VST3 sample in the isolated Electron export test.
+- [x] Capture and validate a full-mix WAV through the offline VST3 rendering path with AGain loaded.
+
+AGain is Steinberg's SDK sample effect, not an independently developed third-party vendor plugin. This milestone validates the sample plugin's native host startup and offline export path; broader third-party compatibility testing remains outstanding.
 
 ## Phase 6 — Professional workflow
 - [x] Autosave and crash recovery
@@ -188,9 +209,51 @@ The cryptographic implementation has not received an independent external securi
 - [x] Keep Kick, Snare, Hat and Melody stems isolated from the Audio Clips stem and include the Audio Clips stem once in the all-stems ZIP.
 - [x] Add regression coverage for mixer defaults, legacy project parsing, stem isolation, automation, metering and offline routing.
 
-The Music test suite, production build and lint pass. Real Electron desktop smoke testing with imported audio assets and vault lock/unlock remains outstanding.
+The 94 core Music tests and associated audio, MIDI, metering, automation and VST3 suites have passed. The production build and lint pass. Electron desktop export validation is automated in `scripts/test-music-export-e2e.mjs` and exposed as `npm run test:music-export-e2e`. It verifies imported WAV assets, playback, all five mixer channels and their controls, full-mix WAV/FLAC, selected-bar WAV, Kick and Audio Clips stems, all five ZIP entries, encrypted vault lock/unlock and a post-unlock export.
+
+The latest VST3 validation passed 18 audio worklet tests, 24 audio integration tests, 4 scanner tests and 6 scanner integration tests. The Electron E2E now also discovers and loads the Steinberg AGain SDK sample into the native VST3 host and captures a valid full-mix WAV through the offline VST3 export path. The native bridge accepts `kNotImplemented` for the optional `setProcessing(true)` notification while retaining failure handling for other error results. The E2E completed successfully rather than skipping the AGain test.
 
 ### Updated next priorities
 
-1. **End-to-end desktop export validation.** Smoke-test full-mix, selected-bar, instrument-stem and Audio Clips stem exports with imported audio assets, including vault lock/unlock and third-party VST3 plugins.
-2. **Additional instruments.** Expand the built-in instrument and preset library.
+1. **Third-party VST3 compatibility validation.** Test an independently developed vendor VST3 plugin on a supported native desktop environment. Verify native host loading, real-time audio processing, parameter updates, plugin state restoration and offline full-mix and stem exports. The Steinberg AGain SDK sample has passed the current WSL native-host startup and offline-export smoke test, but does not replace this vendor-plugin validation.
+
+The desktop export paths, encrypted-vault round trip, mixer controls and expanded built-in synth palette listed above have passed their current automated checks.
+
+## Completed milestone — Independent vendor VST3 effect compatibility (TAL-Reverb-4)
+
+**Verified:** 11 December 2026
+**Plugin:** TAL-Reverb-4 v4.0.4 by TAL-Togu Audio Line
+**Test platform:** Linux x86-64 / WSL desktop E2E
+
+The first independent vendor-developed VST3 effect has passed the KatZ Studio desktop integration test.
+
+Verified capabilities:
+
+- Native plugin scanning, identification, instantiation, and loading.
+- Stereo main-input effect processing in the native VST3 host.
+- Wet and Dry parameter discovery, automatable metadata, and parameter updates.
+- Component and controller state saving and restoration, with Wet/Dry values verified after direct restoration.
+- Project-level state persistence across native plugin unload and reload.
+- Live processing of 96 audio blocks through the VST3 bridge, with output compared against a dry signal baseline.
+- Offline full-mix and Kick-stem rendering with processed output compared against unprocessed baselines.
+- The existing Steinberg AGain sample-plugin checks still pass alongside the TAL test.
+
+**VST3 state compatibility note:** TAL returns `kNotImplemented` from `IEditController::setComponentState`. The host now tolerates `kNotImplemented` and `kResultFalse` for this optional restoration callback while still requiring component state restoration and the controller's own state restoration to succeed. The E2E verifies the resulting Wet and Dry values rather than treating the callback return code alone as proof of successful restoration.
+
+**Verification results:**
+
+- 18 VST3 audio worklet tests passed.
+- 25 VST3 audio integration tests passed.
+- 4 VST3 scanner tests passed.
+- 6 VST3 scanner integration tests passed.
+- ESLint passed.
+- Native VST3 host rebuild passed.
+- Full Music desktop export E2E passed, including WAV, FLAC, selected-bar export, Audio Clips and Kick stems, stems ZIP, vault lock/unlock, TAL-Reverb-4, and Steinberg AGain.
+
+**Scope and limitations:** This milestone verifies TAL-Reverb-4 v4.0.4 on Linux x86-64. It does not certify other vendor plugins, other TAL versions, or Windows/macOS behavior. TAL's auxiliary sidechain input remains inactive; actual sidechain signal routing is not covered or claimed as supported.
+
+### Follow-up priorities after the first vendor-plugin milestone
+
+- Validate additional independent vendor VST3 effects and instruments, including Windows and macOS native desktop builds.
+- Implement and test active auxiliary/sidechain input routing and multibus processing.
+- Add gain-staged effect headroom and clipping tests at normal operating levels and deliberate overload levels. The current 100%-Wet live stress test produced a peak above unity, so this behavior deserves dedicated validation.

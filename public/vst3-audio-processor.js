@@ -1,10 +1,21 @@
 const KATZ_VST3_MAX_PENDING_BLOCKS = 4;
 
 class KatzVst3Processor extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options = {}) {
     super();
+    const requestedAuxBusCount = options?.processorOptions?.auxBusCount;
+    this.auxBusCount = Number.isInteger(requestedAuxBusCount)
+      ? Math.max(0, Math.min(15, requestedAuxBusCount))
+      : 0;
     this.captureLeft = new Float32Array(512);
     this.captureRight = new Float32Array(512);
+    this.captureSidechains = Array.from(
+      { length: this.auxBusCount },
+      () => ({
+        left: new Float32Array(512),
+        right: new Float32Array(512),
+      }),
+    );
     this.captureIndex = 0;
     this.nextId = 1;
 
@@ -194,6 +205,16 @@ class KatzVst3Processor extends AudioWorkletProcessor {
     for (let i = 0; i < 128; i += 1) {
       this.captureLeft[this.captureIndex] = inputLeft?.[i] ?? 0;
       this.captureRight[this.captureIndex] = inputRight?.[i] ?? 0;
+
+      for (let busIndex = 0; busIndex < this.auxBusCount; busIndex += 1) {
+        const auxInput = inputs[busIndex + 1] || [];
+        const auxLeft = auxInput[0];
+        const auxRight = auxInput[1] || auxLeft;
+        const capture = this.captureSidechains[busIndex];
+        capture.left[this.captureIndex] = auxLeft?.[i] ?? 0;
+        capture.right[this.captureIndex] = auxRight?.[i] ?? 0;
+      }
+
       this.captureIndex += 1;
 
       let left = 0;
@@ -238,8 +259,17 @@ class KatzVst3Processor extends AudioWorkletProcessor {
       const right = this.captureRight;
       const id = this.nextId++;
 
+      const sidechains = this.captureSidechains.map(({ left, right }) => ({
+        left: left.buffer,
+        right: right.buffer,
+      }));
+
       this.captureLeft = new Float32Array(512);
       this.captureRight = new Float32Array(512);
+      this.captureSidechains = this.captureSidechains.map(() => ({
+        left: new Float32Array(512),
+        right: new Float32Array(512),
+      }));
       this.captureIndex = 0;
 
       // Retain a local copy so a missed deadline can bypass the plugin
@@ -300,8 +330,13 @@ class KatzVst3Processor extends AudioWorkletProcessor {
         left: left.buffer,
         right: right.buffer,
         events: blockEvents,
+        sidechains,
         transport: this.transportAtFrame(this.captureBlockStartFrame),
-      }, [left.buffer, right.buffer]);
+      }, [
+        left.buffer,
+        right.buffer,
+        ...sidechains.flatMap(({ left, right }) => [left, right]),
+      ]);
     }
 
     return true;

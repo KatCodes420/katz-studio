@@ -135,7 +135,8 @@ test("Every channel analyser observes its post-pan signal", () => {
 
     assert.ok(connected(channel.gain, channel.pan));
     assert.ok(connected(channel.pan, channel.analyser));
-    assert.ok(connected(channel.analyser, nodes.master));
+    assert.ok(connected(channel.analyser, channel.masterSend));
+    assert.ok(connected(channel.masterSend, nodes.master));
     assert.ok(!connected(channel.pan, nodes.master));
   }
 });
@@ -158,10 +159,25 @@ test("Master analyser observes the complete output after the VST3 insert", () =>
   assert.ok(connected(nodes.eqHigh, nodes.compressor));
   assert.ok(connected(nodes.compressor, nodes.vst3Input));
   assert.ok(connected(nodes.vst3Input, nodes.vst3Output));
-  assert.ok(connected(nodes.vst3Output, nodes.masterAnalyser));
+  assert.ok(connected(nodes.vst3Output, nodes.masterLimiterInput));
+  assert.ok(connected(nodes.masterLimiterInput, nodes.masterLimiterOutput));
+  assert.ok(connected(nodes.masterLimiterOutput, nodes.masterAnalyser));
   assert.ok(connected(nodes.masterAnalyser, context.destination));
+  assert.ok(!connected(nodes.vst3Output, nodes.masterAnalyser));
   assert.ok(!connected(nodes.vst3Output, context.destination));
   assert.equal(nodes.masterAnalyser.fftSize, 1024);
+});
+
+test("Live master lookahead limiter is inserted before the master analyser", () => {
+  assert.match(studio, /async function ensureMusicMasterLimiter\(/);
+  assert.match(studio, /nodes\.masterLimiterInput\.disconnect\(nodes\.masterLimiterOutput\)/);
+  assert.match(studio, /nodes\.masterLimiterInput\.connect\(limiter\)/);
+  assert.match(studio, /limiter\.connect\(nodes\.masterLimiterOutput\)/);
+  assert.equal(
+    (studio.match(/await ensureMusicMasterLimiter\(context, mixerNodesRef\.current!\);/g) || []).length,
+    3,
+    "playback, sample preview and drum preview must all enable the limiter",
+  );
 });
 
 test("Master analyser includes delay and reverb returns", () => {

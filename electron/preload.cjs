@@ -4,16 +4,20 @@ contextBridge.exposeInMainWorld("katzVst3", Object.freeze({
   loadPlugin: pluginPath => ipcRenderer.invoke("katz:vst3:load", pluginPath),
   scanPlugins: chooseFolder => ipcRenderer.invoke("katz:vst3:scan", chooseFolder === true),
   sendCommand: request => ipcRenderer.invoke("katz:vst3:command", request),
-  processAudioBlock: (left, right, transport, events = []) =>
-    ipcRenderer.invoke("katz:vst3:audio", left, right, transport, events),
+  processAudioBlock: (left, right, transport, events = [], sidechains = []) =>
+    ipcRenderer.invoke(
+      "katz:vst3:audio", left, right, transport, events, sidechains
+    ),
   getStatus: () => ipcRenderer.invoke("katz:vst3:status"),
   unloadPlugin: () => ipcRenderer.invoke("katz:vst3:unload"),
   beginOfflineRender: sampleRate =>
     ipcRenderer.invoke("katz:vst3:offline:start", sampleRate),
-  processOfflineAudioBlock: (sessionId, left, right, transport, events = []) =>
-    ipcRenderer.invoke(
-      "katz:vst3:offline:audio", sessionId, left, right, transport, events
-    ),
+  processOfflineAudioBlock: (
+    sessionId, left, right, transport, events = [], sidechains = []
+  ) => ipcRenderer.invoke(
+    "katz:vst3:offline:audio",
+    sessionId, left, right, transport, events, sidechains
+  ),
   endOfflineRender: sessionId =>
     ipcRenderer.invoke("katz:vst3:offline:stop", sessionId)
 }));

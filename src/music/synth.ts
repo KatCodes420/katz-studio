@@ -61,6 +61,38 @@ export function createMusicVoicePlan(
       }));
       break;
 
+    case "sub":
+      oscillators = [
+        { waveform: settings.waveform, frequencyRatio: 1, detuneCents: 0, gain: 0.72 },
+        { waveform: "sine", frequencyRatio: 0.5, detuneCents: 0, gain: 0.28 },
+      ];
+      break;
+
+    case "brass":
+      oscillators = [
+        { waveform: "sawtooth", frequencyRatio: 1, detuneCents: -7, gain: 0.28 },
+        { waveform: "sawtooth", frequencyRatio: 1, detuneCents: 0, gain: 0.44 },
+        { waveform: "sawtooth", frequencyRatio: 1, detuneCents: 7, gain: 0.28 },
+      ];
+      break;
+
+    case "reed":
+      oscillators = [
+        { waveform: "square", frequencyRatio: 1, detuneCents: 0, gain: 0.68 },
+        { waveform: "sine", frequencyRatio: 3, detuneCents: 0, gain: 0.22 },
+        { waveform: "triangle", frequencyRatio: 5, detuneCents: 0, gain: 0.10 },
+      ];
+      break;
+
+    case "metallic":
+      oscillators = [
+        { waveform: "sine", frequencyRatio: 1, detuneCents: 0, gain: 1 },
+      ];
+      fm = { frequencyRatio: 3.5, modulationIndex: 3.2 };
+      envelope = "pluck";
+      pluckDecaySeconds = 0.72;
+      break;
+
     case "classic":
     default:
       oscillators = [

@@ -296,11 +296,11 @@ test("Step validation requires exactly sixteen booleans", () => {
 });
 
 test("Missing saved project loads the default 110 BPM pattern", () => {
-  assert.deepEqual(parseMusicProject(null), { bpm: 110, swing: 0, metronome: false, masterVolume: 1, drumSamples: { kick: null, snare: null, hat: null }, drumSampleSettings: expectedDrumSampleSettings, pattern: expectedDefault, notes: [], bars: createMusicBars(expectedDefault), arrangement: expectedArrangement, mixer: createDefaultMusicMixer(), instrument: createDefaultMusicInstrument(), effects: createDefaultMusicEffects(), automation: [], audioAssets: [], audioClips: [] });
+  assert.deepEqual(parseMusicProject(null), { bpm: 110, swing: 0, metronome: false, masterVolume: 1, drumSamples: { kick: null, snare: null, hat: null }, drumSampleSettings: expectedDrumSampleSettings, pattern: expectedDefault, notes: [], bars: createMusicBars(expectedDefault), arrangement: expectedArrangement, mixer: createDefaultMusicMixer(), instrument: createDefaultMusicInstrument(), effects: createDefaultMusicEffects(), automation: [], audioAssets: [], audioClips: [], vst3Sidechains: {} });
 });
 
 test("Malformed saved JSON safely falls back to defaults", () => {
-  assert.deepEqual(parseMusicProject("{not valid json"), { bpm: 110, swing: 0, metronome: false, masterVolume: 1, drumSamples: { kick: null, snare: null, hat: null }, drumSampleSettings: expectedDrumSampleSettings, pattern: expectedDefault, notes: [], bars: createMusicBars(expectedDefault), arrangement: expectedArrangement, mixer: createDefaultMusicMixer(), instrument: createDefaultMusicInstrument(), effects: createDefaultMusicEffects(), automation: [], audioAssets: [], audioClips: [] });
+  assert.deepEqual(parseMusicProject("{not valid json"), { bpm: 110, swing: 0, metronome: false, masterVolume: 1, drumSamples: { kick: null, snare: null, hat: null }, drumSampleSettings: expectedDrumSampleSettings, pattern: expectedDefault, notes: [], bars: createMusicBars(expectedDefault), arrangement: expectedArrangement, mixer: createDefaultMusicMixer(), instrument: createDefaultMusicInstrument(), effects: createDefaultMusicEffects(), automation: [], audioAssets: [], audioClips: [], vst3Sidechains: {} });
 });
 
 test("Valid saved project restores tempo and all three channels", () => {
@@ -336,8 +336,8 @@ test("Invalid saved channels fall back independently without discarding valid da
 });
 
 test("Invalid top-level saved values safely use defaults", () => {
-  assert.deepEqual(parseMusicProject("null"), { bpm: 110, swing: 0, metronome: false, masterVolume: 1, drumSamples: { kick: null, snare: null, hat: null }, drumSampleSettings: expectedDrumSampleSettings, pattern: expectedDefault, notes: [], bars: createMusicBars(expectedDefault), arrangement: expectedArrangement, mixer: createDefaultMusicMixer(), instrument: createDefaultMusicInstrument(), effects: createDefaultMusicEffects(), automation: [], audioAssets: [], audioClips: [] });
-  assert.deepEqual(parseMusicProject("[]"), { bpm: 110, swing: 0, metronome: false, masterVolume: 1, drumSamples: { kick: null, snare: null, hat: null }, drumSampleSettings: expectedDrumSampleSettings, pattern: expectedDefault, notes: [], bars: createMusicBars(expectedDefault), arrangement: expectedArrangement, mixer: createDefaultMusicMixer(), instrument: createDefaultMusicInstrument(), effects: createDefaultMusicEffects(), automation: [], audioAssets: [], audioClips: [] });
+  assert.deepEqual(parseMusicProject("null"), { bpm: 110, swing: 0, metronome: false, masterVolume: 1, drumSamples: { kick: null, snare: null, hat: null }, drumSampleSettings: expectedDrumSampleSettings, pattern: expectedDefault, notes: [], bars: createMusicBars(expectedDefault), arrangement: expectedArrangement, mixer: createDefaultMusicMixer(), instrument: createDefaultMusicInstrument(), effects: createDefaultMusicEffects(), automation: [], audioAssets: [], audioClips: [], vst3Sidechains: {} });
+  assert.deepEqual(parseMusicProject("[]"), { bpm: 110, swing: 0, metronome: false, masterVolume: 1, drumSamples: { kick: null, snare: null, hat: null }, drumSampleSettings: expectedDrumSampleSettings, pattern: expectedDefault, notes: [], bars: createMusicBars(expectedDefault), arrangement: expectedArrangement, mixer: createDefaultMusicMixer(), instrument: createDefaultMusicInstrument(), effects: createDefaultMusicEffects(), automation: [], audioAssets: [], audioClips: [], vst3Sidechains: {} });
 });
 
 test("Mixer defaults create five centered unmuted channels", () => {
@@ -367,6 +367,42 @@ test("Invalid Mixer settings safely use channel defaults", () => {
   assert.deepEqual(mixer.snare, { volume: 0.8, pan: 0, muted: false, solo: false, delaySend: 1, reverbSend: 1 });
 });
 
+test("VST3 sidechain routing persists per plugin class and bus index", () => {
+  const classA = "0123456789abcdef0123456789abcdef";
+  const classB = "fedcba9876543210fedcba9876543210";
+  const loaded = parseMusicProject(JSON.stringify({
+    vst3Sidechains: {
+      [classA]: { "1": "kick", "2": "audioClips" },
+      [classB]: { "1": "snare" },
+    },
+  }));
+
+  assert.deepEqual(loaded.vst3Sidechains, {
+    [classA]: { "1": "kick", "2": "audioClips" },
+    [classB]: { "1": "snare" },
+  });
+});
+
+test("Invalid VST3 sidechain plugin IDs, bus indexes and tracks are rejected", () => {
+  const validClassId = "0123456789abcdef0123456789abcdef";
+  const loaded = parseMusicProject(JSON.stringify({
+    vst3Sidechains: {
+      "not-a-class-id": { "1": "kick" },
+      [validClassId]: {
+        "-1": "kick",
+        "16": "snare",
+        "bad": "hat",
+        "1": "master",
+        "2": "melody",
+      },
+    },
+  }));
+
+  assert.deepEqual(loaded.vst3Sidechains, {
+    [validClassId]: { "2": "melody" },
+  });
+});
+
 test("Instrument defaults use triangle waveform and expected filter settings", () => {
   assert.deepEqual(createDefaultMusicInstrument(), {
     voice: "classic",
@@ -394,7 +430,7 @@ test("Instrument voice modes validate and preserve backward compatibility", () =
   assert.equal(parseMusicInstrument({}).voice, "classic");
   assert.equal(parseMusicInstrument({ voice: "unknown" }).voice, "classic");
 
-  for (const voice of ["classic", "fm", "pluck", "organ", "supersaw"]) {
+  for (const voice of ["classic", "fm", "pluck", "organ", "supersaw", "sub", "brass", "reed", "metallic"]) {
     assert.equal(parseMusicInstrument({ voice }).voice, voice);
   }
 
@@ -1138,6 +1174,109 @@ test("AudioContext latency diagnostics convert seconds and tolerate unsupported 
       outputLatencyMs: null,
     },
   );
+});
+
+
+test("Expanded synth voices create distinct oscillator architectures", () => {
+  const sub = createMusicVoicePlan({
+    ...createDefaultMusicInstrument(),
+    voice: "sub",
+    waveform: "square",
+  });
+  assert.deepEqual(
+    sub.oscillators.map(({ waveform, frequencyRatio, gain }) => ({
+      waveform, frequencyRatio, gain,
+    })),
+    [
+      { waveform: "square", frequencyRatio: 1, gain: 0.72 },
+      { waveform: "sine", frequencyRatio: 0.5, gain: 0.28 },
+    ],
+  );
+  assert.equal(sub.fm, null);
+
+  const brass = createMusicVoicePlan({
+    ...createDefaultMusicInstrument(),
+    voice: "brass",
+  });
+  assert.deepEqual(
+    brass.oscillators.map(({ waveform, detuneCents }) => ({
+      waveform, detuneCents,
+    })),
+    [
+      { waveform: "sawtooth", detuneCents: -7 },
+      { waveform: "sawtooth", detuneCents: 0 },
+      { waveform: "sawtooth", detuneCents: 7 },
+    ],
+  );
+  assert.equal(brass.fm, null);
+
+  const reed = createMusicVoicePlan({
+    ...createDefaultMusicInstrument(),
+    voice: "reed",
+  });
+  assert.deepEqual(
+    reed.oscillators.map(({ waveform, frequencyRatio }) => ({
+      waveform, frequencyRatio,
+    })),
+    [
+      { waveform: "square", frequencyRatio: 1 },
+      { waveform: "sine", frequencyRatio: 3 },
+      { waveform: "triangle", frequencyRatio: 5 },
+    ],
+  );
+
+  const metallic = createMusicVoicePlan({
+    ...createDefaultMusicInstrument(),
+    voice: "metallic",
+  });
+  assert.deepEqual(metallic.fm, {
+    frequencyRatio: 3.5,
+    modulationIndex: 3.2,
+  });
+  assert.equal(metallic.envelope, "pluck");
+  assert.equal(metallic.pluckDecaySeconds, 0.72);
+});
+
+test("Built-in preset catalog includes the expanded instrument palette", () => {
+  const presets = new Map(
+    MUSIC_BUILT_IN_PRESETS.map((preset) => [preset.name, preset.settings]),
+  );
+
+  assert.equal(presets.size, MUSIC_BUILT_IN_PRESETS.length);
+
+  for (const name of [
+    "Deep Sub",
+    "Analog Brass",
+    "Reed Organ",
+    "Metallic Chime",
+    "Acid Bass",
+    "Soft Flute",
+  ]) {
+    assert.ok(presets.has(name), `Missing built-in preset: ${name}`);
+  }
+
+  assert.equal(presets.get("Deep Sub").voice, "sub");
+  assert.equal(presets.get("Analog Brass").voice, "brass");
+  assert.equal(presets.get("Reed Organ").voice, "reed");
+  assert.equal(presets.get("Metallic Chime").voice, "metallic");
+});
+
+test("Expanded voice modes retain optional oscillator layering", () => {
+  const plan = createMusicVoicePlan({
+    ...createDefaultMusicInstrument(),
+    voice: "brass",
+    layerWaveform: "triangle",
+    layerMix: 0.15,
+    layerDetune: 9,
+  });
+
+  assert.equal(plan.oscillators.length, 4);
+  assert.deepEqual(plan.oscillators[3], {
+    waveform: "triangle",
+    frequencyRatio: 1,
+    detuneCents: 9,
+    gain: 0.15,
+  });
 });
 
 console.log(`\n${passed} music tests passed; ${failures.length} failed.`);
