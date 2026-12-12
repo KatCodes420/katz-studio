@@ -5,24 +5,23 @@ import {
   getMusicStepTime,
   type MusicAudioClip,
 } from "./model";
-import { createMusicAudioClipGainEnvelope } from "./audioClipPlayback";
+import {
+  createMusicAudioClipGainEnvelope,
+  getMusicAudioClipTempoRatio,
+} from "./audioClipPlayback";
 
 export type MusicAudioClipRenderWindow = {
   /** Start time relative to the exported render. */
   startTime: number;
-  /** Offset into the decoded source buffer. */
+  /** Offset into the playback buffer (stretched buffer for synced clips). */
   sourceOffset: number;
   /** Duration of the audible part of this clip in the render. */
   durationSeconds: number;
-  /** Elapsed time within the original clip at the start of this window. */
+  /** Elapsed output time within the clip at the start of this window. */
   clipElapsedSeconds: number;
 };
 
-/**
- * Resolve an audio clip's placement for a full-song or selected-bar render.
- * A clip crossing into a selected bar starts at render time zero with its
- * source offset advanced by the amount that played before that bar.
- */
+/** Resolve placement for a full-song or selected-bar render. */
 export function getMusicAudioClipRenderWindow(
   clip: MusicAudioClip,
   assetDurationSeconds: number,
@@ -30,13 +29,17 @@ export function getMusicAudioClipRenderWindow(
   swing: number,
   selectedBar?: number,
 ): MusicAudioClipRenderWindow | null {
-  const requestedDuration = clip.sourceEndSeconds - clip.sourceStartSeconds;
+  const requestedSourceDuration = clip.sourceEndSeconds - clip.sourceStartSeconds;
   const availableSourceDuration = assetDurationSeconds - clip.sourceStartSeconds;
-  const clipDuration = Math.min(requestedDuration, availableSourceDuration);
+  const actualSourceDuration = Math.min(requestedSourceDuration, availableSourceDuration);
+  const tempoRatio = getMusicAudioClipTempoRatio(clip, bpm);
+  const clipDuration = actualSourceDuration * tempoRatio;
 
   if (
     !Number.isFinite(clipDuration) ||
     clipDuration <= 0.005 ||
+    !Number.isFinite(tempoRatio) ||
+    tempoRatio <= 0 ||
     !Number.isInteger(clip.startStep) ||
     clip.startStep < 0 ||
     !Number.isFinite(bpm) ||
@@ -57,51 +60,46 @@ export function getMusicAudioClipRenderWindow(
   const clipStartTime =
     clipBar * barDuration + getMusicStepTime(0, clipStep, bpm, swing);
   const clipEndTime = clipStartTime + clipDuration;
-  const renderOffset = selectedBar === undefined
-    ? 0
-    : selectedBar * barDuration;
+  const renderOffset = selectedBar === undefined ? 0 : selectedBar * barDuration;
   const selectionEnd = selectedBar === undefined
     ? Number.POSITIVE_INFINITY
     : renderOffset +
       barDuration +
       stepDuration * clampMusicSwing(swing) / 300;
 
-  // A selected-bar render includes clips already sounding at its start and
-  // clips beginning during that bar, but not clips from later bars.
-  if (clipStartTime >= selectionEnd || clipEndTime <= renderOffset) {
-    return null;
-  }
+  if (clipStartTime >= selectionEnd || clipEndTime <= renderOffset) return null;
 
   const audibleStart = Math.max(clipStartTime, renderOffset);
   const elapsed = audibleStart - clipStartTime;
   const durationSeconds = clipEndTime - audibleStart;
-
-  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0.005) {
-    return null;
-  }
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0.005) return null;
 
   return {
     startTime: audibleStart - renderOffset,
-    sourceOffset: clip.sourceStartSeconds + elapsed,
+    sourceOffset: clip.tempoSync
+      ? elapsed
+      : clip.sourceStartSeconds + elapsed,
     durationSeconds,
     clipElapsedSeconds: elapsed,
   };
 }
 
-/**
- * Return a gain curve for only the audible slice of a clip. Sampling the
- * original curve this way preserves fade progress when a clip crosses a bar.
- */
+/** Sample the original fade curve at the audible output-time slice. */
 export function createMusicAudioClipRenderEnvelope(
   clip: MusicAudioClip,
   elapsedStartSeconds: number,
   durationSeconds: number,
   sampleCount = 64,
+  stretchRatio = 1,
 ): Float32Array {
-  const clipDuration = clip.sourceEndSeconds - clip.sourceStartSeconds;
+  const sourceDuration = clip.sourceEndSeconds - clip.sourceStartSeconds;
+  const clipDuration = sourceDuration * stretchRatio;
   if (
+    !Number.isFinite(sourceDuration) ||
+    sourceDuration <= 0 ||
+    !Number.isFinite(stretchRatio) ||
+    stretchRatio <= 0 ||
     !Number.isFinite(clipDuration) ||
-    clipDuration <= 0 ||
     !Number.isFinite(elapsedStartSeconds) ||
     !Number.isFinite(durationSeconds) ||
     durationSeconds <= 0
@@ -111,7 +109,7 @@ export function createMusicAudioClipRenderEnvelope(
     2,
     Math.min(256, Number.isFinite(sampleCount) ? Math.floor(sampleCount) : 64),
   );
-  const original = createMusicAudioClipGainEnvelope(clip, 256);
+  const original = createMusicAudioClipGainEnvelope(clip, 256, stretchRatio);
   if (original.length < 2) return new Float32Array();
 
   const start = Math.max(0, Math.min(1, elapsedStartSeconds / clipDuration));
@@ -130,6 +128,5 @@ export function createMusicAudioClipRenderEnvelope(
     result[index] =
       original[lower] * (1 - fraction) + original[upper] * fraction;
   }
-
   return result;
 }

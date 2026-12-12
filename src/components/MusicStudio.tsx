@@ -35,6 +35,8 @@ import {
   splitMusicAudioClip,
   setMusicAudioClipGain,
   setMusicAudioClipFades,
+  setMusicAudioClipTempoSync,
+  setMusicAudioClipSourceBpm,
   getMusicTapBpm,
   getMusicTracksForStep,
   getMusicSampleSliceBounds,
@@ -67,7 +69,16 @@ import {
   MUSIC_AUDIO_ASSET_MAX_DURATION_SECONDS,
 } from "../music/audioAssets";
 import { recordMusicAutomationValue } from "../music/automationRecording";
-import { clearMusicAudioClipBuffers, createMusicAudioClipGainEnvelope } from "../music/audioClipPlayback";
+import {
+  clearMusicAudioClipBuffers,
+  createMusicAudioClipGainEnvelope,
+  getMusicAudioClipTempoRatio,
+  isMusicAudioClipTempoRatioSupported,
+} from "../music/audioClipPlayback";
+import {
+  createMusicAudioClipTempoSyncedBuffer,
+  getMusicAudioClipTempoCacheKey,
+} from "../music/audioTimeStretch";
 import { createMusicAudioClipRenderEnvelope, getMusicAudioClipRenderWindow } from "../music/audioClipRender";
 import { limitMusicStereoSamples } from "../music/masterLimiter";
 import { createMusicVoicePlan } from "../music/synth";
@@ -1292,6 +1303,7 @@ async function renderMusicProject(
   }
   const decodedSamples = await decodeDrumSamples(context, project.drumSamples);
   const audioClipBuffers = new Map<string, AudioBuffer>();
+  const audioClipTempoBuffers = new Map<string, AudioBuffer>();
   for (const [assetId, bytes] of options.audioClipAssetBytes ?? []) {
     let decodeBuffer: ArrayBuffer | null = new ArrayBuffer(bytes.byteLength);
     try {
@@ -1420,13 +1432,13 @@ async function renderMusicProject(
     sidechainTracks.includes("audioClips")
   ) {
     for (const { clip } of audioClipRenderWindows) {
-      const buffer = audioClipBuffers.get(clip.assetId);
-      if (!buffer) {
+      const sourceBuffer = audioClipBuffers.get(clip.assetId);
+      if (!sourceBuffer) {
         throw new Error(`Audio clip asset "${clip.assetId}" could not be decoded for export.`);
       }
 
       const requestedDuration = clip.sourceEndSeconds - clip.sourceStartSeconds;
-      const availableDuration = Math.max(0, buffer.duration - clip.sourceStartSeconds);
+      const availableDuration = Math.max(0, sourceBuffer.duration - clip.sourceStartSeconds);
       const actualDuration = Math.min(requestedDuration, availableDuration);
       if (!Number.isFinite(actualDuration) || actualDuration <= 0.005) continue;
 
@@ -1438,26 +1450,43 @@ async function renderMusicProject(
             fadeOutSeconds: Math.min(clip.fadeOutSeconds, actualDuration),
           }
         : clip;
+      const tempoRatio = getMusicAudioClipTempoRatio(effectiveClip, project.bpm);
       const renderWindow = getMusicAudioClipRenderWindow(
         effectiveClip,
-        buffer.duration,
+        sourceBuffer.duration,
         project.bpm,
         project.swing,
         options.barIndex,
       );
       if (!renderWindow) continue;
 
+      let playbackBuffer = sourceBuffer;
+      if (effectiveClip.tempoSync) {
+        const cacheKey = getMusicAudioClipTempoCacheKey(
+          effectiveClip, project.bpm, context.sampleRate,
+        );
+        playbackBuffer = audioClipTempoBuffers.get(cacheKey) ??
+          await createMusicAudioClipTempoSyncedBuffer(
+            context, sourceBuffer, effectiveClip, project.bpm,
+          );
+        audioClipTempoBuffers.set(cacheKey, playbackBuffer);
+      }
+
       const remainingRenderTime =
         context.length / context.sampleRate - renderWindow.startTime;
+      const availablePlaybackDuration = Math.max(
+        0, playbackBuffer.duration - renderWindow.sourceOffset,
+      );
       const duration = Math.min(
         renderWindow.durationSeconds,
         remainingRenderTime,
+        availablePlaybackDuration,
       );
       if (!Number.isFinite(duration) || duration <= 0.005) continue;
 
       const source = context.createBufferSource();
       const gainNode = context.createGain();
-      source.buffer = buffer;
+      source.buffer = playbackBuffer;
       source.connect(gainNode);
       gainNode.connect(nodes.channels.audioClips.gain);
 
@@ -1466,6 +1495,8 @@ async function renderMusicProject(
           effectiveClip,
           renderWindow.clipElapsedSeconds,
           duration,
+          64,
+          tempoRatio,
         );
         if (envelope.length >= 2) {
           gainNode.gain.setValueCurveAtTime(
@@ -1705,6 +1736,11 @@ export default function MusicStudio() {
   const selectedAudioClipAsset = selectedAudioClip
     ? project.audioAssets.find((asset) => asset.id === selectedAudioClip.assetId)
     : undefined;
+  const selectedAudioClipTempoRatio = selectedAudioClip
+    ? getMusicAudioClipTempoRatio(selectedAudioClip, bpm)
+    : 1;
+  const selectedAudioClipTempoSupported =
+    isMusicAudioClipTempoRatioSupported(selectedAudioClipTempoRatio);
   const audioTimelineSteps = Math.max(1, project.bars.length * STEPS);
   const [exporting, setExporting] = useState<"wav" | "flac" | "stem" | "stems" | "bar" | null>(null);
   const [exportBitDepth, setExportBitDepth] = useState<16 | 24 | 32>(16);
@@ -1718,6 +1754,7 @@ export default function MusicStudio() {
   const contextRef = useRef<AudioContext | null>(null);
   const audioClipsRef = useRef<MusicAudioClip[]>(project.audioClips);
   const audioClipBuffersRef = useRef(new Map<string, AudioBuffer>());
+  const audioClipTempoBuffersRef = useRef(new Map<string, AudioBuffer>());
   const audioClipSourcesRef = useRef(new Set<AudioBufferSourceNode>());
   const activeAudioClipSourcesRef = useRef(
     new Map<string, AudioBufferSourceNode>()
@@ -2267,8 +2304,13 @@ export default function MusicStudio() {
     };
   }, [meterSources]);
 
-  const setTempo = (value: number) =>
+  const setTempo = (value: number) => {
+    if (
+      playingRef.current &&
+      audioClipsRef.current.some((clip) => clip.tempoSync === true)
+    ) return;
     commitProject((current) => ({ ...current, bpm: clampMusicBpm(value) }));
+  };
 
   const tapTempo = () => {
     const now = performance.now();
@@ -3146,6 +3188,28 @@ export default function MusicStudio() {
         }
       }
     }
+
+    // Prepare synced clip regions before playback begins.
+    for (const clip of targetProject.audioClips) {
+      if (!clip.tempoSync) continue;
+      if (generation !== audioClipLoadGenerationRef.current) return;
+
+      const cacheKey = getMusicAudioClipTempoCacheKey(
+        clip, targetProject.bpm, context.sampleRate,
+      );
+      if (audioClipTempoBuffersRef.current.has(cacheKey)) continue;
+
+      const sourceBuffer = audioClipBuffersRef.current.get(clip.assetId);
+      if (!sourceBuffer) {
+        throw new Error(`Audio clip asset "${clip.assetId}" could not be decoded.`);
+      }
+
+      const stretched = await createMusicAudioClipTempoSyncedBuffer(
+        context, sourceBuffer, clip, targetProject.bpm,
+      );
+      if (generation !== audioClipLoadGenerationRef.current) return;
+      audioClipTempoBuffersRef.current.set(cacheKey, stretched);
+    }
   };
 
   const clearAudioClipPlayback = () => {
@@ -3163,6 +3227,7 @@ export default function MusicStudio() {
     audioClipSourcesRef.current.clear();
     activeAudioClipSourcesRef.current.clear();
     clearMusicAudioClipBuffers(audioClipBuffersRef.current);
+    clearMusicAudioClipBuffers(audioClipTempoBuffersRef.current);
   };
 
   const start = async () => {
@@ -3626,6 +3691,8 @@ export default function MusicStudio() {
       gain: 1,
       fadeInSeconds: 0,
       fadeOutSeconds: 0,
+      sourceBpm: project.bpm,
+      tempoSync: false,
     };
 
     commitProject((current) => ({
@@ -3638,11 +3705,13 @@ export default function MusicStudio() {
   const splitSelectedAudioClip = () => {
     if (!selectedAudioClip) return;
 
-    const duration = selectedAudioClip.sourceEndSeconds -
+    const sourceDuration = selectedAudioClip.sourceEndSeconds -
       selectedAudioClip.sourceStartSeconds;
+    const timelineDuration = sourceDuration *
+      getMusicAudioClipTempoRatio(selectedAudioClip, project.bpm);
     const midpointOffset = Math.max(
       1,
-      Math.round(duration / 2 / getMusicStepDuration(project.bpm))
+      Math.round(timelineDuration / 2 / getMusicStepDuration(project.bpm))
     );
     const splitAtStep = selectedAudioClip.startStep + midpointOffset;
     const nextId = `clip_${globalThis.crypto.randomUUID()}`;
@@ -4860,12 +4929,23 @@ export default function MusicStudio() {
         const startingAudioClips = audioClipsByStep.get(songStep) ?? [];
 
         for (const audioClip of startingAudioClips) {
-          const buffer = audioClipBuffersRef.current.get(audioClip.assetId);
+          const tempoSynced = audioClip.tempoSync === true;
+          const tempoRatio = getMusicAudioClipTempoRatio(audioClip, bpmRef.current);
+          const cacheKey = tempoSynced
+            ? getMusicAudioClipTempoCacheKey(
+                audioClip, bpmRef.current, context.sampleRate,
+              )
+            : "";
+          const buffer = tempoSynced
+            ? audioClipTempoBuffersRef.current.get(cacheKey)
+            : audioClipBuffersRef.current.get(audioClip.assetId);
           if (!buffer) continue;
 
-          const sourceOffset = audioClip.sourceStartSeconds;
+          const sourceOffset = tempoSynced ? 0 : audioClip.sourceStartSeconds;
           const availableDuration = Math.max(0, buffer.duration - sourceOffset);
-          const clipDuration = audioClip.sourceEndSeconds - sourceOffset;
+          const clipDuration = tempoSynced
+            ? (audioClip.sourceEndSeconds - audioClip.sourceStartSeconds) * tempoRatio
+            : audioClip.sourceEndSeconds - sourceOffset;
           const duration = Math.min(clipDuration, availableDuration);
 
           if (!Number.isFinite(duration) || duration <= 0.005) continue;
@@ -4876,7 +4956,7 @@ export default function MusicStudio() {
           source.connect(gainNode);
           gainNode.connect(mixerNodes.channels.audioClips.gain);
 
-          const effectiveClip = duration < clipDuration
+          const effectiveClip = !tempoSynced && duration < clipDuration
             ? {
                 ...audioClip,
                 sourceEndSeconds: sourceOffset + duration,
@@ -4887,7 +4967,7 @@ export default function MusicStudio() {
 
           if (effectiveClip.fadeInSeconds > 0 || effectiveClip.fadeOutSeconds > 0) {
             gainNode.gain.setValueCurveAtTime(
-              createMusicAudioClipGainEnvelope(effectiveClip),
+              createMusicAudioClipGainEnvelope(effectiveClip, 64, tempoRatio),
               scheduledTime,
               duration,
             );
@@ -5192,13 +5272,15 @@ export default function MusicStudio() {
           <div className="music-tempo">
             <span className="music-control-label">TEMPO</span>
             <div className="music-tempo-input">
-              <button type="button" aria-label="Decrease tempo" onClick={() => setTempo(bpm - 1)} disabled={bpm <= 60}><Minus size={13} /></button>
+              <button type="button" aria-label="Decrease tempo" onClick={() => setTempo(bpm - 1)} disabled={bpm <= 60 || (playing && project.audioClips.some((clip) => clip.tempoSync === true))}><Minus size={13} /></button>
               <input aria-label="Tempo in beats per minute" type="number" min="60" max="200" value={bpm}
+                disabled={playing && project.audioClips.some((clip) => clip.tempoSync === true)}
                 onChange={(event) => { if (event.target.value !== "" && Number.isFinite(Number(event.target.value))) setTempo(Number(event.target.value)); }}
                 onBlur={() => setTempo(bpm)} />
-              <button type="button" aria-label="Increase tempo" onClick={() => setTempo(bpm + 1)} disabled={bpm >= 200}><Plus size={13} /></button>
+              <button type="button" aria-label="Increase tempo" onClick={() => setTempo(bpm + 1)} disabled={bpm >= 200 || (playing && project.audioClips.some((clip) => clip.tempoSync === true))}><Plus size={13} /></button>
             </div>
             <button type="button" className="music-tempo-tap" onClick={tapTempo}
+              disabled={playing && project.audioClips.some((clip) => clip.tempoSync === true)}
               title="Tap the beat; tempo averages the last four intervals">TAP TEMPO</button>
           </div>
 
@@ -5942,7 +6024,8 @@ export default function MusicStudio() {
                     (item) => item.id === clip.assetId
                   );
                   const durationSteps =
-                    (clip.sourceEndSeconds - clip.sourceStartSeconds) /
+                    (clip.sourceEndSeconds - clip.sourceStartSeconds) *
+                    getMusicAudioClipTempoRatio(clip, bpm) /
                     getMusicStepDuration(bpm);
                   const left = clip.startStep / audioTimelineSteps * 100;
                   const width = Math.max(
@@ -5969,7 +6052,11 @@ export default function MusicStudio() {
                       }}
                     >
                       <span>{asset?.name ?? "Missing audio asset"}</span>
-                      <small>{(clip.sourceEndSeconds - clip.sourceStartSeconds).toFixed(2)} s</small>
+                      <small>
+                        {((clip.sourceEndSeconds - clip.sourceStartSeconds) *
+                          getMusicAudioClipTempoRatio(clip, bpm)).toFixed(2)} s
+                        {clip.tempoSync ? " · SYNC" : ""}
+                      </small>
                     </button>
                   );
                 })}
@@ -6008,6 +6095,58 @@ export default function MusicStudio() {
                   }}
                 />
               </label>
+
+              <label className="music-audio-clip-sync-toggle">
+                <span>Tempo sync (pitch preserved)</span>
+                <input
+                  type="checkbox"
+                  checked={selectedAudioClip.tempoSync === true}
+                  disabled={playing || audioClipLoading}
+                  onChange={(event) => {
+                    const enabled = event.currentTarget.checked;
+                    commitProject((current) => ({
+                      ...current,
+                      audioClips: setMusicAudioClipTempoSync(
+                        current.audioClips,
+                        selectedAudioClip.id,
+                        enabled,
+                        current.bpm,
+                      ),
+                    }));
+                  }}
+                />
+              </label>
+
+              <label>
+                <span>Source BPM</span>
+                <input
+                  type="number"
+                  min="60"
+                  max="200"
+                  step="1"
+                  value={selectedAudioClip.sourceBpm ?? bpm}
+                  disabled={playing || audioClipLoading}
+                  onChange={(event) => {
+                    const sourceBpm = event.currentTarget.valueAsNumber;
+                    if (!Number.isFinite(sourceBpm)) return;
+                    commitProject((current) => ({
+                      ...current,
+                      audioClips: setMusicAudioClipSourceBpm(
+                        current.audioClips,
+                        selectedAudioClip.id,
+                        sourceBpm,
+                      ),
+                    }));
+                  }}
+                />
+              </label>
+
+              {selectedAudioClip.tempoSync && !selectedAudioClipTempoSupported && (
+                <p className="music-audio-clip-tempo-warning">
+                  This BPM combination needs a {selectedAudioClipTempoRatio.toFixed(2)}× stretch.
+                  Tempo Sync supports 0.50×–2.00×. Adjust the source BPM or project BPM.
+                </p>
+              )}
 
               <label>
                 <span>Trim start <output>{selectedAudioClip.sourceStartSeconds.toFixed(2)} s</output></span>

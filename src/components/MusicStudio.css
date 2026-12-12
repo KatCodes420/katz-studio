@@ -2033,3 +2033,29 @@
     max-width: 100%;
   }
 }
+
+.music-audio-clip-inspector > .music-audio-clip-sync-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.music-audio-clip-sync-toggle input[type="checkbox"] {
+  width: 18px;
+  min-width: 18px;
+  accent-color: #91a9ff;
+}
+
+.music-audio-clip-inspector input[type="number"] {
+  width: 100%;
+  min-width: 0;
+}
+
+.music-audio-clip-tempo-warning {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: #e6b56a;
+  font-size: 0.72rem;
+  line-height: 1.45;
+}
