@@ -3083,3 +3083,59 @@
     min-height: 34px;
   }
 }
+
+
+/* Non-destructive layer masks */
+.layer-mask-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mask-control-row {
+  display: flex;
+  gap: 8px;
+}
+
+.mask-control-row > * {
+  flex: 1;
+}
+
+.mask-control-toggle {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 28px;
+  color: var(--text-primary, inherit);
+  font-size: 12px;
+}
+
+.mask-control-toggle input {
+  accent-color: var(--accent, #8b5cf6);
+}
+
+.mask-control-button {
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-color, rgba(128, 128, 128, 0.35));
+  border-radius: 7px;
+  background: var(--surface-secondary, rgba(128, 128, 128, 0.08));
+  color: var(--text-primary, inherit);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.mask-control-button[aria-pressed="true"] {
+  border-color: var(--accent, #8b5cf6);
+  background: color-mix(in srgb, var(--accent, #8b5cf6) 16%, transparent);
+}
+
+.mask-control-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.mask-control-danger {
+  color: var(--danger, #dc6b6b);
+}

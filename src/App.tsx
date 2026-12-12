@@ -40,6 +40,17 @@ import {
   type StudioCommandRequest,
 } from "./shortcuts/registry";
 import { eraseFreehandShape } from "./editor/eraser";
+import {
+  addLayerMask,
+  appendLayerMaskStroke,
+  clearLayerMask,
+  getLayerMaskStrokeColor,
+  getLayerMaskSvgId,
+  normalizeLayerMask,
+  removeLayerMask,
+  setLayerMaskEnabled,
+  setLayerMaskInverted,
+} from "./editor/masks";
 import { cloneClipboardData } from "./shared/clipboard";
 import { createSymmetricFreehandShapes } from "./editor/symmetry";
 import {
@@ -86,6 +97,7 @@ import {
   CANVAS_WIDTH,
   COLOR_PALETTE,
   type CanvasShape,
+  type LayerMaskStroke,
   type EditorTool,
   type Point,
   type BrushType,
@@ -104,6 +116,12 @@ import {
   clearRecoverySnapshot,
 } from "./storage/recovery";
 import { isRecoveryNewer } from "./storage/recoveryModel";
+
+type MaskPaintDraft = {
+  shapeId: string;
+  pointerId: number;
+  stroke: LayerMaskStroke;
+};
 
 type Bounds = {
   x: number;
@@ -551,11 +569,37 @@ function escapeXml(value: string): string {
     .replaceAll("'", "&apos;");
 }
 
+function createSvgMaskDefinition(shape: CanvasShape): string {
+  const mask = normalizeLayerMask(shape.layerMask);
+  if (!mask || !mask.enabled) return "";
+
+  const strokes = mask.strokes.map((stroke) => {
+    const color = getLayerMaskStrokeColor(stroke.color, mask.inverted);
+
+    if (stroke.points.length === 1) {
+      const point = stroke.points[0];
+      return `<circle cx="${point.x}" cy="${point.y}" r="${stroke.width / 2}" fill="${color}" opacity="${stroke.opacity}" />`;
+    }
+
+    const points = stroke.points
+      .map((point) => `${point.x},${point.y}`)
+      .join(" ");
+
+    return `<polyline points="${points}" fill="none" stroke="${color}" stroke-width="${stroke.width}" stroke-opacity="${stroke.opacity}" stroke-linecap="round" stroke-linejoin="round" />`;
+  }).join("\n");
+
+  return `<mask id="${getLayerMaskSvgId(shape.id)}" maskUnits="userSpaceOnUse" maskContentUnits="userSpaceOnUse" x="0" y="0" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}" style="mask-type:luminance"><rect x="0" y="0" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}" fill="${mask.inverted ? "#000000" : "#FFFFFF"}" />${strokes}</mask>`;
+}
+
 function createSvgDocument(shapes: CanvasShape[]): string {
   const elements = shapes.map((shape) => {
     const rotation = shape.rotation ?? 0;
+    const layerMask = normalizeLayerMask(shape.layerMask);
+    const maskAttribute = layerMask?.enabled
+      ? ` mask="url(#${getLayerMaskSvgId(shape.id)})"`
+      : "";
     const layerAttributes =
-      ` opacity="${getLayerOpacity(shape) / 100}" style="mix-blend-mode:${getLayerBlendMode(shape)}"`;
+      ` opacity="${getLayerOpacity(shape) / 100}" style="mix-blend-mode:${getLayerBlendMode(shape)}"${maskAttribute}`;
     const gradient = normalizeFillGradient(shape.fillGradient);
     const gradientDefinition = gradient
       ? createSvgGradientDefinition(shape.id, gradient)
@@ -644,6 +688,7 @@ function createSvgDocument(shapes: CanvasShape[]): string {
      height="${CANVAS_HEIGHT}"
      viewBox="0 0 ${CANVAS_WIDTH} ${CANVAS_HEIGHT}">
 <defs>
+  ${shapes.map(createSvgMaskDefinition).filter(Boolean).join("\n")}
   <filter id="katz-studio-airbrush">
     <feGaussianBlur stdDeviation="2.5" />
   </filter>
@@ -956,6 +1001,15 @@ function App() {
 
   const [freehandPoints, setFreehandPoints] =
     useState<Point[]>([]);
+
+  const [maskPaintTargetId, setMaskPaintTargetId] =
+    useState<string | null>(null);
+  const [maskPaintColor, setMaskPaintColor] =
+    useState<"black" | "white">("black");
+  const [maskBrushSize, setMaskBrushSize] = useState(48);
+  const [maskPaintPreview, setMaskPaintPreview] =
+    useState<MaskPaintDraft | null>(null);
+  const maskPaintStrokeRef = useRef<MaskPaintDraft | null>(null);
 
   const [pointerTelemetry, setPointerTelemetry] = useState({
     device: "mouse" as "mouse" | "pen" | "touch",
@@ -1811,10 +1865,72 @@ function App() {
     updatePreview(changed ? nextShapes : shapes);
   }
 
+  function beginMaskStroke(
+    event: {
+      pointerId: number;
+      button: number;
+      preventDefault: () => void;
+      stopPropagation: () => void;
+    },
+    point: Point,
+  ) {
+    if (event.button !== 0 || !maskPaintTargetId) return;
+
+    const targetId = maskPaintTargetId;
+    const target = shapes.find((shape) => shape.id === targetId);
+    const mask = target ? normalizeLayerMask(target.layerMask) : null;
+
+    if (
+      !target ||
+      target.locked ||
+      !selectedIds.includes(targetId) ||
+      !mask ||
+      !mask.enabled
+    ) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+
+    const storedColor = mask.inverted
+      ? (maskPaintColor === "black" ? "white" : "black")
+      : maskPaintColor;
+
+    const draft: MaskPaintDraft = {
+      shapeId: targetId,
+      pointerId: event.pointerId,
+      stroke: {
+        id: crypto.randomUUID(),
+        points: [{ x: point.x, y: point.y }],
+        width: maskBrushSize,
+        color: storedColor,
+        opacity: 1,
+      },
+    };
+
+    maskPaintStrokeRef.current = draft;
+    setMaskPaintPreview(draft);
+    svgRef.current?.setPointerCapture(event.pointerId);
+  }
+
   function handleShapePointerDown(
     event: PointerEvent<SVGGElement>,
     shape: CanvasShape
   ) {
+    if (maskPaintTargetId) {
+      if (
+        shape.id === maskPaintTargetId &&
+        selectedIds.includes(maskPaintTargetId)
+      ) {
+        event.stopPropagation();
+        if (svgRef.current) {
+          beginMaskStroke(event, getSvgPoint(event, svgRef.current));
+        }
+        return;
+      }
+
+      setMaskPaintTargetId(null);
+    }
+
     if (activeTool === "eyedropper") {
       event.stopPropagation();
 
@@ -2059,6 +2175,14 @@ function App() {
         ? snapDocumentPoint(rawPoint)
         : rawPoint;
 
+    if (maskPaintTargetId) {
+      if (selectedIds.includes(maskPaintTargetId)) {
+        beginMaskStroke(event, rawPoint);
+        return;
+      }
+      setMaskPaintTargetId(null);
+    }
+
     if (activeTool === "marquee" || activeTool === "lasso") {
       event.preventDefault();
 
@@ -2165,6 +2289,26 @@ function App() {
       ["rectangle", "ellipse", "freehand"].includes(activeTool)
         ? snapDocumentPoint(rawPoint)
         : rawPoint;
+
+    const maskDraft = maskPaintStrokeRef.current;
+    if (maskDraft && maskDraft.pointerId === event.pointerId) {
+      const points = maskDraft.stroke.points;
+      const last = points[points.length - 1];
+
+      if (!last || Math.hypot(rawPoint.x - last.x, rawPoint.y - last.y) >= 0.75) {
+        const nextDraft: MaskPaintDraft = {
+          ...maskDraft,
+          stroke: {
+            ...maskDraft.stroke,
+            points: [...points, { x: rawPoint.x, y: rawPoint.y }],
+          },
+        };
+
+        maskPaintStrokeRef.current = nextDraft;
+        setMaskPaintPreview(nextDraft);
+      }
+      return;
+    }
 
     const gesture = selectionGestureRef.current;
 
@@ -2438,6 +2582,19 @@ function App() {
   }
 
   function finishPointer() {
+    const maskDraft = maskPaintStrokeRef.current;
+    if (maskDraft) {
+      maskPaintStrokeRef.current = null;
+      setMaskPaintPreview(null);
+
+      if (maskDraft.stroke.points.length > 0) {
+        commitShapes(
+          appendLayerMaskStroke(shapes, maskDraft.shapeId, maskDraft.stroke)
+        );
+      }
+      return;
+    }
+
     const gesture = selectionGestureRef.current;
 
     if (gesture) {
@@ -2575,6 +2732,8 @@ function App() {
   }
 
   function cancelPointer() {
+    maskPaintStrokeRef.current = null;
+    setMaskPaintPreview(null);
     interactionRef.current = null;
     previewRef.current = null;
     selectionGestureRef.current = null;
@@ -3795,6 +3954,77 @@ function App() {
                   </g>
                 )}
 
+                <defs>
+                  {displayShapes.map((shape) => {
+                    const mask = normalizeLayerMask(shape.layerMask);
+                    if (!mask || !mask.enabled) return null;
+
+                    const previewStroke =
+                      maskPaintPreview?.shapeId === shape.id
+                        ? [maskPaintPreview.stroke]
+                        : [];
+                    const strokes = [...mask.strokes, ...previewStroke];
+
+                    return (
+                      <mask
+                        key={getLayerMaskSvgId(shape.id)}
+                        id={getLayerMaskSvgId(shape.id)}
+                        maskUnits="userSpaceOnUse"
+                        maskContentUnits="userSpaceOnUse"
+                        x="0"
+                        y="0"
+                        width={CANVAS_WIDTH}
+                        height={CANVAS_HEIGHT}
+                        style={{ maskType: "luminance" }}
+                      >
+                        <rect
+                          x="0"
+                          y="0"
+                          width={CANVAS_WIDTH}
+                          height={CANVAS_HEIGHT}
+                          fill={mask.inverted ? "#000000" : "#FFFFFF"}
+                        />
+                        {strokes.map((stroke) => {
+                          const color = getLayerMaskStrokeColor(
+                            stroke.color,
+                            mask.inverted,
+                          );
+
+                          if (stroke.points.length === 1) {
+                            const point = stroke.points[0];
+                            return (
+                              <circle
+                                key={stroke.id}
+                                cx={point.x}
+                                cy={point.y}
+                                r={stroke.width / 2}
+                                fill={color}
+                                opacity={stroke.opacity}
+                              />
+                            );
+                          }
+
+                          return (
+                            <polyline
+                              key={stroke.id}
+                              points={stroke.points
+                                .map((point) => `${point.x},${point.y}`)
+                                .join(" ")}
+                              fill="none"
+                              stroke={color}
+                              strokeWidth={stroke.width}
+                              strokeOpacity={stroke.opacity}
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          );
+                        })}
+                      </mask>
+                    );
+                  })}
+                </defs>
+
+
                 {/* EXISTING DOCUMENT OBJECTS */}
 
                 {displayShapes.map((shape) => {
@@ -3810,21 +4040,26 @@ function App() {
                   const transform = rotation
                     ? `rotate(${rotation} ${shape.x + shape.width / 2} ${shape.y + shape.height / 2})`
                     : undefined;
+                  const layerMask = normalizeLayerMask(shape.layerMask);
 
                   return (
                     <g
                       key={shape.id}
-                      transform={transform}
+                      mask={layerMask?.enabled
+                        ? `url(#${getLayerMaskSvgId(shape.id)})`
+                        : undefined}
                       onPointerDown={(event) =>
                         handleShapePointerDown(event, shape)
                       }
                       style={{
-                        cursor: activeTool === "select" ? "move" : "inherit",
+                        cursor: maskPaintTargetId
+                          ? "crosshair"
+                          : activeTool === "select" ? "move" : "inherit",
                         opacity: getLayerOpacity(shape) / 100,
                         mixBlendMode: getLayerBlendMode(shape),
                       }}
                     >
-
+                      <g transform={transform}>
                       {fillGradient && (
                         <defs>
                           {fillGradient.type === "linear" ? (() => {
@@ -3989,6 +4224,7 @@ function App() {
                         </g>
                       )}
 
+                      </g>
                     </g>
                   );
                 })}
@@ -4503,6 +4739,144 @@ function App() {
                   Changes apply to all selected, visible and unlocked layers.
                   Use Normal to remove a blend effect.
                 </p>
+              </div>
+            )}
+
+            {selectedIds.length === 1 && selectedShape && !selectedShape.locked && (
+              <div className="inspector-section layer-mask-controls">
+                <span className="section-heading">LAYER MASK</span>
+
+                {!normalizeLayerMask(selectedShape.layerMask) ? (
+                  <button
+                    type="button"
+                    className="mask-control-button"
+                    onClick={() =>
+                      commitShapes(addLayerMask(shapes, selectedShape.id))
+                    }
+                  >
+                    Add layer mask
+                  </button>
+                ) : (
+                  <>
+                    <label className="mask-control-toggle">
+                      <input
+                        type="checkbox"
+                        checked={normalizeLayerMask(selectedShape.layerMask)?.enabled ?? false}
+                        onChange={(event) => {
+                          const enabled = event.currentTarget.checked;
+                          commitShapes(
+                            setLayerMaskEnabled(shapes, selectedShape.id, enabled)
+                          );
+                          if (!enabled) setMaskPaintTargetId(null);
+                        }}
+                      />
+                      <span>Mask enabled</span>
+                    </label>
+
+                    <label className="mask-control-toggle">
+                      <input
+                        type="checkbox"
+                        checked={normalizeLayerMask(selectedShape.layerMask)?.inverted ?? false}
+                        onChange={(event) =>
+                          commitShapes(
+                            setLayerMaskInverted(
+                              shapes,
+                              selectedShape.id,
+                              event.currentTarget.checked,
+                            )
+                          )
+                        }
+                      />
+                      <span>Invert mask</span>
+                    </label>
+
+                    <button
+                      type="button"
+                      className="mask-control-button"
+                      aria-pressed={maskPaintTargetId === selectedShape.id}
+                      disabled={!normalizeLayerMask(selectedShape.layerMask)?.enabled}
+                      onClick={() => {
+                        if (maskPaintTargetId === selectedShape.id) {
+                          setMaskPaintTargetId(null);
+                        } else {
+                          setMaskPaintTargetId(selectedShape.id);
+                        }
+                      }}
+                    >
+                      {maskPaintTargetId === selectedShape.id
+                        ? "Stop painting mask"
+                        : "Paint mask"}
+                    </button>
+
+                    {maskPaintTargetId === selectedShape.id && (
+                      <>
+                        <div className="mask-control-row">
+                          <button
+                            type="button"
+                            className="mask-control-button"
+                            aria-pressed={maskPaintColor === "black"}
+                            onClick={() => setMaskPaintColor("black")}
+                          >
+                            Hide
+                          </button>
+                          <button
+                            type="button"
+                            className="mask-control-button"
+                            aria-pressed={maskPaintColor === "white"}
+                            onClick={() => setMaskPaintColor("white")}
+                          >
+                            Restore
+                          </button>
+                        </div>
+
+                        <label className="property-field">
+                          <span>Mask brush size · {maskBrushSize}px</span>
+                          <input
+                            type="range"
+                            min="2"
+                            max="240"
+                            step="1"
+                            value={maskBrushSize}
+                            aria-label="Mask brush size"
+                            onChange={(event) =>
+                              setMaskBrushSize(Number(event.currentTarget.value))
+                            }
+                          />
+                        </label>
+
+                        <p className="muted-copy">
+                          Paint on the canvas. Hide removes pixels from this layer;
+                          Restore reveals them. Original artwork remains unchanged.
+                        </p>
+                      </>
+                    )}
+
+                    <div className="mask-control-row">
+                      <button
+                        type="button"
+                        className="mask-control-button"
+                        disabled={
+                          (normalizeLayerMask(selectedShape.layerMask)?.strokes.length ?? 0) === 0
+                        }
+                        onClick={() =>
+                          commitShapes(clearLayerMask(shapes, selectedShape.id))
+                        }
+                      >
+                        Clear mask
+                      </button>
+                      <button
+                        type="button"
+                        className="mask-control-button mask-control-danger"
+                        onClick={() => {
+                          setMaskPaintTargetId(null);
+                          commitShapes(removeLayerMask(shapes, selectedShape.id));
+                        }}
+                      >
+                        Remove mask
+                      </button>
+                    </div>
+                  </>
+                )}
               </div>
             )}
 
