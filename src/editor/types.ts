@@ -59,6 +59,27 @@ export type Point = {
   speed?: number;
 };
 
+export type LayerMaskColor = "black" | "white";
+
+export interface LayerMaskPoint {
+  x: number;
+  y: number;
+}
+
+export interface LayerMaskStroke {
+  id: string;
+  points: LayerMaskPoint[];
+  width: number;
+  color: LayerMaskColor;
+  opacity: number;
+}
+
+export interface LayerMask {
+  enabled: boolean;
+  inverted: boolean;
+  strokes: LayerMaskStroke[];
+}
+
 export interface CanvasShape {
   id: string;
   type: "rect" | "ellipse" | "text" | "freehand" | "image";
@@ -87,6 +108,8 @@ export interface CanvasShape {
   opacity?: number;
   blendMode?: LayerBlendMode;
   fillGradient?: FillGradient;
+  /** Optional non-destructive grayscale alpha/luminance mask. */
+  layerMask?: LayerMask;
 
   text?: string;
   fontSize?: number;
