@@ -981,6 +981,44 @@
   color: white;
 }
 
+.music-vst3-sidechains {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 15px;
+  padding-top: 12px;
+  border-top: 1px solid #35415f;
+}
+
+.music-vst3-sidechains-title {
+  color: #8491b2;
+  font-size: 8px;
+  font-weight: 800;
+  letter-spacing: .8px;
+}
+
+.music-vst3-sidechain {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+  align-items: center;
+  gap: 9px;
+}
+
+.music-vst3-sidechain > span {
+  color: #cbd4f0;
+  font-size: 9px;
+}
+
+.music-vst3-sidechain select {
+  min-width: 0;
+  padding: 6px 7px;
+  border: 1px solid #3c496b;
+  border-radius: 5px;
+  color: #dce2f5;
+  background: #252f49;
+  font-size: 9px;
+}
+
 .music-vst3-parameters {
   display: flex;
   flex-direction: column;

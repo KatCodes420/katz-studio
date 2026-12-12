@@ -24,7 +24,7 @@ class MockAudioWorkletProcessor {
   }
 }
 
-function createHarness() {
+function createHarness({ auxBusCount = 0 } = {}) {
   let Processor;
   const sandbox = {
     AudioWorkletProcessor: MockAudioWorkletProcessor,
@@ -41,32 +41,42 @@ function createHarness() {
   vm.runInNewContext(source, sandbox);
   assert.equal(typeof Processor, "function");
 
-  const processor = new Processor();
+  const processor = new Processor({ processorOptions: { auxBusCount } });
   let frame = 0;
 
-  function quantum(inputValue = 0) {
+  function quantum(inputValue = 0, sidechainValues = []) {
     sandbox.currentFrame = frame;
 
     const inputLeft = new Float32Array(128).fill(inputValue);
     const inputRight = new Float32Array(128).fill(inputValue);
+    const inputs = [[inputLeft, inputRight]];
+
+    for (let busIndex = 0; busIndex < auxBusCount; busIndex += 1) {
+      const value = sidechainValues[busIndex] ?? 0;
+      inputs.push([
+        new Float32Array(128).fill(value),
+        new Float32Array(128).fill(value),
+      ]);
+    }
+
     const outputLeft = new Float32Array(128);
     const outputRight = new Float32Array(128);
 
-    processor.process(
-      [[inputLeft, inputRight]],
-      [[outputLeft, outputRight]],
-    );
+    processor.process(inputs, [[outputLeft, outputRight]]);
 
     frame += 128;
     return { left: outputLeft, right: outputRight };
   }
 
-  function quanta(count, inputValue = 0) {
-    return Array.from({ length: count }, () => quantum(inputValue));
+  function quanta(count, inputValue = 0, sidechainValues = []) {
+    return Array.from(
+      { length: count },
+      () => quantum(inputValue, sidechainValues),
+    );
   }
 
-  function renderBlock(inputValue = 0) {
-    return quanta(4, inputValue);
+  function renderBlock(inputValue = 0, sidechainValues = []) {
+    return quanta(4, inputValue, sidechainValues);
   }
 
   function setTransport(
@@ -135,6 +145,46 @@ test("Emits sequential 512-frame processing requests", () => {
   assert.deepEqual(requests.map(item => item.id), [1, 2]);
   assert.equal(requests[0].left.byteLength, 512 * 4);
   assert.equal(requests[0].right.byteLength, 512 * 4);
+});
+
+test("Captures configured auxiliary buses as aligned stereo blocks", () => {
+  const h = createHarness({ auxBusCount: 2 });
+  h.quanta(4, 0.1, [0.25, -0.375]);
+
+  const request = h.requests()[0];
+  assert.ok(request);
+  assert.equal(request.sidechains.length, 2);
+
+  const firstLeft = new Float32Array(request.sidechains[0].left);
+  const firstRight = new Float32Array(request.sidechains[0].right);
+  const secondLeft = new Float32Array(request.sidechains[1].left);
+  const secondRight = new Float32Array(request.sidechains[1].right);
+
+  assert.equal(firstLeft.length, 512);
+  assert.equal(firstRight.length, 512);
+  assert.equal(secondLeft.length, 512);
+  assert.equal(secondRight.length, 512);
+  h.expectValue(Array.from(firstLeft), 0.25);
+  h.expectValue(Array.from(firstRight), 0.25);
+  h.expectValue(Array.from(secondLeft), -0.375);
+  h.expectValue(Array.from(secondRight), -0.375);
+});
+
+test("Unconnected auxiliary buses are sent as silent stereo blocks", () => {
+  const h = createHarness({ auxBusCount: 1 });
+  h.quanta(4, 0.2);
+
+  const request = h.requests()[0];
+  assert.ok(request);
+  assert.equal(request.sidechains.length, 1);
+  h.expectValue(
+    Array.from(new Float32Array(request.sidechains[0].left)),
+    0,
+  );
+  h.expectValue(
+    Array.from(new Float32Array(request.sidechains[0].right)),
+    0,
+  );
 });
 
 test("Uses processed audio when it arrives before the output deadline", () => {

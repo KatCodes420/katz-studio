@@ -227,10 +227,15 @@ ipcMain.handle("katz:vst3:command", (event, request) => {
   return sendVst3Command(request);
 });
 
-ipcMain.handle("katz:vst3:audio", (event, left, right, transport, events) => {
-  assertTrustedVst3Sender(event);
-  return processVst3AudioBlock(left, right, transport, events);
-});
+ipcMain.handle(
+  "katz:vst3:audio",
+  (event, left, right, transport, events, sidechains) => {
+    assertTrustedVst3Sender(event);
+    return processVst3AudioBlock(
+      left, right, transport, events, sidechains
+    );
+  }
+);
 
 ipcMain.handle("katz:vst3:offline:start", (event, sampleRate) => {
   assertTrustedVst3Sender(event);
@@ -239,10 +244,10 @@ ipcMain.handle("katz:vst3:offline:start", (event, sampleRate) => {
 
 ipcMain.handle(
   "katz:vst3:offline:audio",
-  (event, sessionId, left, right, transport, events) => {
+  (event, sessionId, left, right, transport, events, sidechains) => {
     assertTrustedVst3Sender(event);
     return processVst3OfflineAudioBlock(
-      sessionId, left, right, transport, events
+      sessionId, left, right, transport, events, sidechains
     );
   }
 );

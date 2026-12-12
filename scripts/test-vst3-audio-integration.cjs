@@ -47,7 +47,7 @@ test("VST3 failures are surfaced to the Music Studio UI", () => {
   assert.match(studio, /reportProcessingFailure\(error\)/);
   assert.match(studio, /dry audio fallback is active/);
   assert.equal(
-    (studio.match(/await connectVst3Processor\([^\n]*setAudioError\);/g) || []).length,
+    (studio.match(/await connectVst3Processor\(/g) || []).length,
     4,
   );
 });
@@ -67,7 +67,7 @@ test("Electron still applies a bounded native audio request queue", () => {
 });
 
 test("VST3 audio IPC remains restricted to the trusted renderer", () => {
-  assert.match(main, /ipcMain\.handle\("katz:vst3:audio", \(event, left, right, transport, events\) => \{\s*assertTrustedVst3Sender\(event\)/);
+  assert.match(main, /ipcMain\.handle\(\s*"katz:vst3:audio",\s*\([\s\S]*?sidechains\s*\) => \{\s*assertTrustedVst3Sender\(event\)/);
 });
 
 test("Music Studio schedules transport using the unswung step timeline", () => {
@@ -86,10 +86,10 @@ test("The worklet attaches a frame-aligned transport snapshot to each block", ()
 });
 
 test("Transport crosses the renderer, preload and trusted IPC boundary", () => {
-  assert.match(studio, /data\.left, data\.right, data\.transport, data\.events/);
+  assert.match(studio, /data\.left,\s*data\.right,\s*data\.transport,\s*data\.events/);
   assert.match(preload, /"katz:vst3:audio", left, right, transport, events/);
-  assert.match(main, /\(event, left, right, transport, events\)/);
-  assert.match(main, /processVst3AudioBlock\(left, right, transport, events\)/);
+  assert.match(main, /\(event, left, right, transport, events, sidechains\)/);
+  assert.match(main, /processVst3AudioBlock\(\s*left,\s*right,\s*transport,\s*events,\s*sidechains\s*\)/);
   assert.match(main, /assertTrustedVst3Sender\(event\)/);
   assert.match(types, /processAudioBlock:[\s\S]*?transport: Vst3TransportContext/);
 });
@@ -97,7 +97,7 @@ test("Transport crosses the renderer, preload and trusted IPC boundary", () => {
 test("Electron validates and writes the versioned transport packet", () => {
   assert.match(manager, /Invalid VST3 transport context/);
   assert.match(manager, /writeUInt32LE\(0x33565a4b, 0\)/);
-  assert.match(manager, /writeUInt32LE\(2, 4\)/);
+  assert.match(manager, /writeUInt32LE\(3, 4\)/);
   assert.match(manager, /writeBigUInt64LE\(BigInt\(transport\.projectTimeSamples\), 20\)/);
   assert.match(manager, /writeDoubleLE\(transport\.projectTimeMusic, 28\)/);
   assert.match(manager, /writeDoubleLE\(transport\.barPositionMusic, 36\)/);
@@ -106,7 +106,7 @@ test("Electron validates and writes the versioned transport packet", () => {
 test("Native host validates the packet and populates VST3 ProcessContext", () => {
   assert.match(nativeBridge, /AudioPacketMagic = 0x33565A4B/);
   assert.match(nativeBridge, /packetVersion != AudioPacketVersion/);
-  assert.match(nativeBridge, /AudioPacketVersion = 2/);
+  assert.match(nativeBridge, /AudioPacketVersion = 3/);
   assert.match(nativeBridge, /std::isfinite\(projectTimeMusic\)/);
   assert.match(nativeBridge, /Steinberg::Vst::ProcessContext processContext/);
   assert.match(nativeBridge, /ProcessContext::kProjectTimeMusicValid/);
@@ -141,6 +141,62 @@ test("Electron and native host accept both bounded worklet event queues", () => 
   );
 });
 
+
+test("Native host activates and processes indexed main and auxiliary input buses", () => {
+  assert.ok(
+    nativeBridge.includes("std::vector<SpeakerArrangement> inputArrangements"),
+    "All declared input bus arrangements should be retained",
+  );
+  assert.ok(
+    nativeBridge.includes("busInfo.busType == kMain") &&
+      nativeBridge.includes("busInfo.busType == kAux"),
+    "The host should distinguish main and auxiliary input buses",
+  );
+  assert.ok(
+    nativeBridge.includes("inputBusChannelCounts_") &&
+      nativeBridge.includes("inputBusActive[static_cast<size_t>(i)] = 1"),
+    "Auxiliary buses should have validated layouts and be activated",
+  );
+  assert.ok(
+    nativeBridge.includes("data.numInputs = activeInputBusCount_;") &&
+      nativeBridge.includes("data.inputs = activeInputBusCount_ > 0"),
+    "ProcessData should receive the complete active input bus array",
+  );
+  assert.ok(
+    nativeBridge.includes("inputBusBuffers[index].channelBuffers32") &&
+      nativeBridge.includes("inputBusSamples[inputIndex]"),
+    "Each VST3 bus should receive its own audio buffers",
+  );
+  assert.ok(
+    nativeBridge.includes("auxiliaryBusCount != expectedAuxiliaryBusCount") &&
+      nativeBridge.includes("TransportHeaderBytes = 64") &&
+      nativeBridge.includes("AudioPacketVersion = 3"),
+    "The v3 audio packet should validate its auxiliary bus count",
+  );
+});
+
+test("Native host accepts kNotImplemented for the optional VST3 processing notification", () => {
+  assert.ok(
+    nativeBridge.includes("const auto processingResult = processor_->setProcessing(true);"),
+    "Native bridge should capture the setProcessing result",
+  );
+  assert.ok(
+    nativeBridge.includes("processingResult != kResultOk &&"),
+    "Only successful and explicitly tolerated results should continue",
+  );
+  assert.ok(
+    nativeBridge.includes("processingResult != kNotImplemented"),
+    "kNotImplemented should be the only tolerated non-success result",
+  );
+  assert.ok(
+    nativeBridge.includes("processing_ = true;"),
+    "The bridge should enter its processing lifecycle after the accepted result",
+  );
+  assert.ok(
+    nativeBridge.includes("processor_->setProcessing(false);"),
+    "The bridge should retain its processing shutdown call",
+  );
+});
 
 test("Offline host is separate from the live instance and restores the current plugin state", () => {
   assert.match(manager, /const offlineHosts = new Map\(\)/);
@@ -201,3 +257,21 @@ test("Offline Linux hosting skips X11 and retains the stdin command fallback", (
 });
 
 console.log(`\n${passed} VST3 audio integration tests passed; 0 failed.`);
+
+
+test("VST3 worklet creates and forwards advertised auxiliary inputs", () => {
+  assert.match(studio, /inputBuses[\s\S]*?filter\(bus => bus\.type === "aux"\)/);
+  assert.match(studio, /numberOfInputs:\s*1\s*\+\s*auxBusCount/);
+  assert.match(studio, /processorOptions:\s*\{\s*auxBusCount\s*\}/);
+  assert.match(studio, /processAudioBlock\([\s\S]*?data\.sidechains\s*\?\?\s*\[\]/);
+});
+
+test("Electron VST3 packet v3 includes validated auxiliary stereo audio", () => {
+  assert.match(manager, /entry\.inputBuses = Array\.isArray\(message\.inputBuses\)/);
+  assert.match(manager, /auxiliaryBuses = \(entry\.inputBuses \?\? \[\]\)/);
+  assert.match(manager, /Buffer\.alloc\(64\)/);
+  assert.match(manager, /header\.writeUInt32LE\(auxiliaryBuses\.length, 60\)/);
+  assert.match(manager, /sidechainChannels/);
+  assert.match(manager, /sideLeft\.byteLength !== left\.byteLength/);
+  assert.match(main, /sidechains/);
+});

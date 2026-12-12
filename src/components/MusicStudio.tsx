@@ -69,6 +69,7 @@ import {
 import { recordMusicAutomationValue } from "../music/automationRecording";
 import { clearMusicAudioClipBuffers, createMusicAudioClipGainEnvelope } from "../music/audioClipPlayback";
 import { createMusicAudioClipRenderEnvelope, getMusicAudioClipRenderWindow } from "../music/audioClipRender";
+import { limitMusicStereoSamples } from "../music/masterLimiter";
 import { createMusicVoicePlan } from "../music/synth";
 import {
   getMusicAudioLatencyMetrics,
@@ -181,6 +182,7 @@ type MixerNodes = {
     delaySend: GainNode;
     reverbSend: GainNode;
     analyser: AnalyserNode;
+    masterSend: GainNode;
   }>;
   delay: DelayNode;
   delayFeedback: GainNode;
@@ -197,6 +199,12 @@ type MixerNodes = {
   vst3WorkletPromise: Promise<void> | null;
   vst3Enabled: boolean;
   vst3Instrument: boolean;
+  vst3InputBuses: Vst3InputBus[];
+  vst3SidechainSources: Set<AnalyserNode>;
+  masterLimiterInput: GainNode;
+  masterLimiterOutput: GainNode;
+  masterLimiterWorklet: AudioWorkletNode | null;
+  masterLimiterWorkletPromise: Promise<void> | null;
   master: GainNode;
   masterAnalyser: AnalyserNode;
 };
@@ -342,6 +350,8 @@ function createMixerNodes(context: BaseAudioContext): MixerNodes {
 
   const vst3Input = context.createGain();
   const vst3Output = context.createGain();
+  const masterLimiterInput = context.createGain();
+  const masterLimiterOutput = context.createGain();
 
   master.connect(eqLow);
   eqLow.connect(eqMid);
@@ -349,7 +359,11 @@ function createMixerNodes(context: BaseAudioContext): MixerNodes {
   eqHigh.connect(compressor);
   compressor.connect(vst3Input);
   vst3Input.connect(vst3Output);
-  vst3Output.connect(masterAnalyser);
+  vst3Output.connect(masterLimiterInput);
+  // The live AudioWorklet is inserted between these two pass-through gains.
+  // Offline renders use the matching sample-accurate limiter after VST3 processing.
+  masterLimiterInput.connect(masterLimiterOutput);
+  masterLimiterOutput.connect(masterAnalyser);
   masterAnalyser.connect(context.destination);
 
   const delay = context.createDelay(1.5);
@@ -373,10 +387,12 @@ function createMixerNodes(context: BaseAudioContext): MixerNodes {
     const reverbSend = context.createGain();
     const analyser = context.createAnalyser();
     analyser.fftSize = 1024;
+    const masterSend = context.createGain();
 
     gain.connect(pan);
     pan.connect(analyser);
-    analyser.connect(master);
+    analyser.connect(masterSend);
+    masterSend.connect(master);
 
     pan.connect(delaySend);
     delaySend.connect(delay);
@@ -384,7 +400,7 @@ function createMixerNodes(context: BaseAudioContext): MixerNodes {
     pan.connect(reverbSend);
     reverbSend.connect(reverb);
 
-    return { gain, pan, delaySend, reverbSend, analyser };
+    return { gain, pan, delaySend, reverbSend, analyser, masterSend };
   };
 
   return {
@@ -396,7 +412,11 @@ function createMixerNodes(context: BaseAudioContext): MixerNodes {
     eqLow, eqMid, eqHigh, compressor,
     vst3Input, vst3Output, vst3Worklet: null,
     vst3WorkletPromise: null, vst3Enabled: false,
-    vst3Instrument: false, master, masterAnalyser,
+    vst3Instrument: false, vst3InputBuses: [],
+    vst3SidechainSources: new Set(),
+    masterLimiterInput, masterLimiterOutput,
+    masterLimiterWorklet: null, masterLimiterWorkletPromise: null,
+    master, masterAnalyser,
   };
 }
 
@@ -414,10 +434,81 @@ function getMusicMeterSources(nodes: MixerNodes): MusicMeterSources {
   };
 }
 
+function applyVst3SidechainRouting(
+  nodes: MixerNodes,
+  routing: Partial<Record<string, MusicMixerTrack>> = {},
+) {
+  const worklet = nodes.vst3Worklet;
+  if (!worklet) return;
+
+  // Remove the previous assignments before rebuilding the aux connections.
+  for (const source of nodes.vst3SidechainSources) {
+    try {
+      source.disconnect(worklet);
+    } catch {
+      // The source may already have been disconnected during teardown.
+    }
+  }
+  nodes.vst3SidechainSources.clear();
+
+  nodes.vst3InputBuses.forEach((bus, auxIndex) => {
+    const track = routing[String(bus.index)];
+    if (!track) return;
+
+    const source = nodes.channels[track]?.analyser;
+    if (!source) return;
+
+    source.connect(worklet, 0, auxIndex + 1);
+    nodes.vst3SidechainSources.add(source);
+  });
+}
+
+
+async function ensureMusicMasterLimiter(
+  context: AudioContext,
+  nodes: MixerNodes,
+): Promise<void> {
+  if (nodes.masterLimiterWorklet) return;
+  if (nodes.masterLimiterWorkletPromise) return nodes.masterLimiterWorkletPromise;
+
+  const pending = (async () => {
+    if (!context.audioWorklet) {
+      throw new Error("This audio environment does not support the master output limiter.");
+    }
+
+    const limiterUrl = new URL("music-master-limiter.js", window.location.href);
+    await context.audioWorklet.addModule(limiterUrl.href);
+    if (nodes.masterLimiterWorklet) return;
+
+    const limiter = new AudioWorkletNode(context, "katz-master-limiter", {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      outputChannelCount: [2],
+      channelCount: 2,
+      channelCountMode: "explicit",
+    });
+
+    nodes.masterLimiterInput.disconnect(nodes.masterLimiterOutput);
+    nodes.masterLimiterInput.connect(limiter);
+    limiter.connect(nodes.masterLimiterOutput);
+    nodes.masterLimiterWorklet = limiter;
+  })();
+
+  nodes.masterLimiterWorkletPromise = pending;
+  try {
+    await pending;
+  } finally {
+    if (nodes.masterLimiterWorkletPromise === pending) {
+      nodes.masterLimiterWorkletPromise = null;
+    }
+  }
+}
+
 async function connectVst3Processor(
   context: AudioContext,
   nodes: MixerNodes,
   onProcessingError?: (message: string) => void,
+  sidechainRouting: Partial<Record<string, MusicMixerTrack>> = {},
 ) {
   let processingFailureReported = false;
   const reportProcessingFailure = (error: unknown) => {
@@ -428,7 +519,10 @@ async function connectVst3Processor(
       `VST3 processing failed; dry audio fallback is active: ${detail}`
     );
   };
-  if (nodes.vst3Worklet) return;
+  if (nodes.vst3Worklet) {
+    applyVst3SidechainRouting(nodes, sidechainRouting);
+    return;
+  }
 
   const bridge = window.katzVst3;
   if (!bridge) return;
@@ -456,13 +550,18 @@ async function connectVst3Processor(
       const latestStatus = await bridge.getStatus();
       if (!nodes.vst3Enabled || !latestStatus.loaded || !latestStatus.audioReady) return;
       nodes.vst3Instrument = latestStatus.instrument;
+      nodes.vst3InputBuses = (latestStatus.inputBuses ?? [])
+        .filter(bus => bus.type === "aux")
+        .sort((left, right) => left.index - right.index);
+      const auxBusCount = nodes.vst3InputBuses.length;
 
       const worklet = new AudioWorkletNode(context, "katz-vst3-processor", {
-        numberOfInputs: 1,
+        numberOfInputs: 1 + auxBusCount,
         numberOfOutputs: 1,
         outputChannelCount: [2],
         channelCount: 2,
         channelCountMode: "explicit",
+        processorOptions: { auxBusCount },
       });
 
       worklet.port.onmessage = ({ data }: MessageEvent<{
@@ -470,6 +569,7 @@ async function connectVst3Processor(
         id: number;
         left: ArrayBuffer;
         right: ArrayBuffer;
+        sidechains?: Vst3SidechainAudio[];
         events?: Array<{
           sampleOffset: number;
           type: "noteOn" | "noteOff";
@@ -500,7 +600,11 @@ async function connectVst3Processor(
         }
 
         void audioBridge.processAudioBlock(
-          data.left, data.right, data.transport, data.events ?? []
+          data.left,
+          data.right,
+          data.transport,
+          data.events ?? [],
+          data.sidechains ?? [],
         ).then(result => {
             if (!result.ok || !result.left || !result.right) {
               throw new Error(result.error || "VST3 audio processing failed.");
@@ -523,6 +627,7 @@ async function connectVst3Processor(
       nodes.vst3Input.connect(worklet);
       worklet.connect(nodes.vst3Output);
       nodes.vst3Worklet = worklet;
+      applyVst3SidechainRouting(nodes, sidechainRouting);
     })();
   }
 
@@ -540,6 +645,17 @@ function disconnectVst3Processor(nodes: MixerNodes) {
   nodes.vst3Enabled = false;
   nodes.vst3Instrument = false;
                     const worklet = nodes.vst3Worklet;
+                    if (worklet) {
+                      for (const source of nodes.vst3SidechainSources) {
+                        try {
+                          source.disconnect(worklet);
+                        } catch {
+                          // The source may already have been disconnected.
+                        }
+                      }
+                    }
+                    nodes.vst3SidechainSources.clear();
+                    nodes.vst3InputBuses = [];
   if (!worklet) return;
 
   nodes.vst3Worklet = null;
@@ -556,17 +672,37 @@ function applyMasterVolumeSettings(nodes: MixerNodes, volume: number) {
   nodes.master.gain.setTargetAtTime(clampMusicMasterVolume(volume), now, 0.015);
 }
 
-function applyMixerSettings(nodes: MixerNodes, mixer: MusicMixer) {
+function applyMixerSettings(
+  nodes: MixerNodes,
+  mixer: MusicMixer,
+  sidechainOnlyTracks: ReadonlySet<MusicMixerTrack> = new Set(),
+  sidechainSourceMixer?: MusicMixer,
+) {
   const hasSolo = MIXER_TRACKS.some((track) => mixer[track].solo);
+  const sidechainHasSolo = sidechainSourceMixer
+    ? MIXER_TRACKS.some((track) => sidechainSourceMixer[track].solo)
+    : false;
+
   for (const track of MIXER_TRACKS) {
-    const settings = mixer[track];
+    const sidechainOnly = sidechainOnlyTracks.has(track);
+    const settings = sidechainOnly && sidechainSourceMixer
+      ? sidechainSourceMixer[track]
+      : mixer[track];
     const node = nodes.channels[track];
     const now = node.gain.context.currentTime;
-    const audible = !settings.muted && (!hasSolo || settings.solo);
+    const audible = sidechainOnly
+      ? !settings.muted && (!sidechainHasSolo || settings.solo)
+      : !settings.muted && (!hasSolo || settings.solo);
+
     node.gain.gain.setTargetAtTime(audible ? settings.volume : 0, now, 0.015);
     node.pan.pan.setTargetAtTime(settings.pan, now, 0.015);
-    node.delaySend.gain.setTargetAtTime(settings.delaySend, now, 0.015);
-    node.reverbSend.gain.setTargetAtTime(settings.reverbSend, now, 0.015);
+    node.masterSend.gain.setTargetAtTime(sidechainOnly ? 0 : 1, now, 0.015);
+    node.delaySend.gain.setTargetAtTime(
+      sidechainOnly ? 0 : settings.delaySend, now, 0.015
+    );
+    node.reverbSend.gain.setTargetAtTime(
+      sidechainOnly ? 0 : settings.reverbSend, now, 0.015
+    );
   }
 }
 
@@ -894,6 +1030,7 @@ type Vst3OfflineRenderSession = {
   instrument: boolean;
   sampleRate: number;
   maxBlock: number;
+  inputBuses: Vst3InputBus[];
 };
 
 type Vst3OfflineEvent =
@@ -935,8 +1072,13 @@ async function processOfflineVst3Buffer(
     throw new Error("The Electron VST3 offline-render bridge is unavailable.");
   }
 
+  const auxiliaryBuses = (session.inputBuses ?? [])
+    .filter(bus => bus.type === "aux")
+    .sort((left, right) => left.index - right.index);
+  const requiredChannels = 2 + auxiliaryBuses.length * 2;
+
   if (
-    rendered.numberOfChannels < 2 ||
+    rendered.numberOfChannels < requiredChannels ||
     rendered.sampleRate !== session.sampleRate ||
     !Number.isInteger(session.maxBlock) ||
     session.maxBlock < 1 ||
@@ -947,6 +1089,12 @@ async function processOfflineVst3Buffer(
 
   const leftChannel = rendered.getChannelData(0);
   const rightChannel = rendered.getChannelData(1);
+  const auxiliaryLeftChannels = auxiliaryBuses.map(
+    (_, index) => rendered.getChannelData(2 + index * 2)
+  );
+  const auxiliaryRightChannels = auxiliaryBuses.map(
+    (_, index) => rendered.getChannelData(3 + index * 2)
+  );
   const stepDuration = getMusicStepDuration(project.bpm);
   const baseProjectSamples = Math.round(
     (options.barIndex ?? 0) * STEPS * stepDuration * rendered.sampleRate
@@ -963,6 +1111,14 @@ async function processOfflineVst3Buffer(
     const frames = blockEnd - blockStart;
     const leftBlock = leftChannel.slice(blockStart, blockEnd);
     const rightBlock = rightChannel.slice(blockStart, blockEnd);
+    const sidechains = auxiliaryBuses.map((_, index) => {
+      const sidechainLeft = auxiliaryLeftChannels[index].slice(blockStart, blockEnd);
+      const sidechainRight = auxiliaryRightChannels[index].slice(blockStart, blockEnd);
+      return {
+        left: sidechainLeft.buffer as ArrayBuffer,
+        right: sidechainRight.buffer as ArrayBuffer,
+      };
+    });
     const blockEvents: Vst3AudioEvent[] = [];
 
     while (
@@ -1000,6 +1156,7 @@ async function processOfflineVst3Buffer(
         timeSigDenominator: 4,
       },
       blockEvents,
+      sidechains,
     );
 
     if (!result.ok || !result.left || !result.right) {
@@ -1018,6 +1175,38 @@ async function processOfflineVst3Buffer(
   }
 }
 
+function configureOfflineVst3Capture(
+  context: OfflineAudioContext,
+  nodes: MixerNodes,
+  sidechainTracks: Array<MusicMixerTrack | null>,
+) {
+  const channelCount = 2 + sidechainTracks.length * 2;
+  if (channelCount > 32) {
+    throw new Error("Offline VST3 capture exceeds the 32-channel audio limit.");
+  }
+
+  const merger = context.createChannelMerger(channelCount);
+  const masterSplitter = context.createChannelSplitter(2);
+
+  nodes.masterAnalyser.disconnect(context.destination);
+  nodes.masterAnalyser.connect(masterSplitter);
+  masterSplitter.connect(merger, 0, 0);
+  masterSplitter.connect(merger, 1, 1);
+
+  sidechainTracks.forEach((track, index) => {
+    if (!track) return;
+
+    const splitter = context.createChannelSplitter(2);
+    nodes.channels[track].analyser.connect(splitter);
+    splitter.connect(merger, 0, 2 + index * 2);
+    splitter.connect(merger, 1, 3 + index * 2);
+  });
+
+  // Capture-only channels never become part of the exported stereo mix.
+  merger.connect(context.destination);
+}
+
+
 async function renderMusicProject(
   project: Project,
   options: MusicRenderOptions = {},
@@ -1029,22 +1218,60 @@ async function renderMusicProject(
   const baseSongDuration =
     renderBarCount * barDuration +
     stepDuration * clampMusicSwing(project.swing) / 300;
+
+  const auxiliaryBuses = (options.vst3Session?.inputBuses ?? [])
+    .filter(bus => bus.type === "aux")
+    .sort((left, right) => left.index - right.index);
+  const vst3ClassId = options.vst3Session?.classId.toLowerCase();
+  const sidechainRouting = vst3ClassId
+    ? project.vst3Sidechains[vst3ClassId] ?? {}
+    : {};
+  const sidechainTracks: Array<MusicMixerTrack | null> = auxiliaryBuses.map(
+    bus => sidechainRouting[String(bus.index)] ?? null,
+  );
+  const outputStemTrack: MusicMixerTrack | undefined = options.audioClipsOnly
+    ? "audioClips"
+    : options.stemTrack;
+  const isStemRender = Boolean(options.stemTrack || options.audioClipsOnly);
+  const sidechainOnlyTracks = new Set<MusicMixerTrack>(
+    isStemRender
+      ? sidechainTracks.filter(
+          (track): track is MusicMixerTrack =>
+            track !== null && track !== outputStemTrack,
+        )
+      : [],
+  );
+  const captureChannelCount = 2 + auxiliaryBuses.length * 2;
+
+  if (captureChannelCount > 32) {
+    throw new Error("Offline VST3 capture exceeds the 32-channel audio limit.");
+  }
+  if (options.vst3Session?.instrument && sidechainTracks.includes("melody")) {
+    throw new Error(
+      "The Melody sidechain source is unavailable while a VST3 instrument replaces the built-in synth. Choose another sidechain source."
+    );
+  }
+
   const audioAssetsById = new Map(
     project.audioAssets.map((asset) => [asset.id, asset]),
   );
-  const audioClipRenderWindows = options.stemTrack &&
-    options.stemTrack !== "audioClips" && !options.audioClipsOnly
-    ? []
-    : project.audioClips.flatMap((clip) => {
-    const asset = audioAssetsById.get(clip.assetId);
-    if (!asset) {
-      throw new Error(`Audio clip references missing asset "${clip.assetId}".`);
-    }
-    const renderWindow = getMusicAudioClipRenderWindow(
-      clip, asset.durationSeconds, project.bpm, project.swing, options.barIndex
-    );
-    return renderWindow ? [{ clip, renderWindow }] : [];
-  });
+  const shouldRenderAudioClips =
+    !options.stemTrack ||
+    options.stemTrack === "audioClips" ||
+    options.audioClipsOnly ||
+    sidechainTracks.includes("audioClips");
+  const audioClipRenderWindows = shouldRenderAudioClips
+    ? project.audioClips.flatMap((clip) => {
+        const asset = audioAssetsById.get(clip.assetId);
+        if (!asset) {
+          throw new Error(`Audio clip references missing asset "${clip.assetId}".`);
+        }
+        const renderWindow = getMusicAudioClipRenderWindow(
+          clip, asset.durationSeconds, project.bpm, project.swing, options.barIndex
+        );
+        return renderWindow ? [{ clip, renderWindow }] : [];
+      })
+    : [];
   const audioClipRenderEnd = audioClipRenderWindows.reduce(
     (end, item) => Math.max(
       end,
@@ -1054,10 +1281,15 @@ async function renderMusicProject(
   );
   const songDuration = Math.max(baseSongDuration, audioClipRenderEnd);
   const context = new OfflineAudioContext(
-    2, Math.ceil((songDuration + 6) * sampleRate), sampleRate
+    captureChannelCount,
+    Math.ceil((songDuration + 6) * sampleRate),
+    sampleRate,
   );
   const noise = makeNoise(context);
   const nodes = createMixerNodes(context);
+  if (auxiliaryBuses.length > 0) {
+    configureOfflineVst3Capture(context, nodes, sidechainTracks);
+  }
   const decodedSamples = await decodeDrumSamples(context, project.drumSamples);
   const audioClipBuffers = new Map<string, AudioBuffer>();
   for (const [assetId, bytes] of options.audioClipAssetBytes ?? []) {
@@ -1082,9 +1314,13 @@ async function renderMusicProject(
       ? createMusicStemMixer(project.mixer, options.stemTrack)
       : project.mixer;
   const vst3Events: ScheduledVst3OfflineEvent[] = [];
-  const vst3ClassId = options.vst3Session?.classId.toLowerCase();
 
-  applyMixerSettings(nodes, renderMixer);
+  applyMixerSettings(
+    nodes,
+    renderMixer,
+    sidechainOnlyTracks,
+    project.mixer,
+  );
   applyMasterVolumeSettings(nodes, project.masterVolume);
   applyEffectsSettings(nodes, project.effects);
 
@@ -1177,7 +1413,12 @@ async function renderMusicProject(
     }
   }
 
-  if (!options.stemTrack || options.stemTrack === "audioClips" || options.audioClipsOnly) {
+  if (
+    !options.stemTrack ||
+    options.stemTrack === "audioClips" ||
+    options.audioClipsOnly ||
+    sidechainTracks.includes("audioClips")
+  ) {
     for (const { clip } of audioClipRenderWindows) {
       const buffer = audioClipBuffers.get(clip.assetId);
       if (!buffer) {
@@ -1271,10 +1512,18 @@ async function renderMusicProject(
     );
   }
 
-  const channels = Array.from(
-    { length: rendered.numberOfChannels },
-    (_, index) => rendered.getChannelData(index)
+  // Apply the same linked-stereo ceiling after the offline VST3 insert and
+  // before tail detection, stem trimming, WAV encoding or FLAC encoding.
+  limitMusicStereoSamples(
+    rendered.getChannelData(0),
+    rendered.getChannelData(1),
+    rendered.sampleRate,
   );
+
+  const channels = [
+    rendered.getChannelData(0),
+    rendered.getChannelData(1),
+  ];
 
   let peak = 0;
   for (const channel of channels) {
@@ -1297,11 +1546,11 @@ async function renderMusicProject(
     Math.max(1, lastAudibleSample + 1 + padding)
   );
 
-  if (length === rendered.length) return rendered;
+  if (length === rendered.length && rendered.numberOfChannels === 2) {
+    return rendered;
+  }
 
-  const trimmed = context.createBuffer(
-    rendered.numberOfChannels, length, rendered.sampleRate
-  );
+  const trimmed = context.createBuffer(2, length, rendered.sampleRate);
   channels.forEach((channel, index) => {
     trimmed.copyToChannel(channel.subarray(0, length), index);
   });
@@ -1368,6 +1617,7 @@ async function beginMusicVst3OfflineRender(
     instrument: result.instrument,
     sampleRate: result.sampleRate,
     maxBlock: result.maxBlock,
+    inputBuses: result.inputBuses ?? [],
   };
 }
 
@@ -1487,9 +1737,22 @@ export default function MusicStudio() {
   const vst3ProjectStatesRef = useRef<Vst3SavedState[]>(initialVst3States);
   const [vst3StateRevision, setVst3StateRevision] = useState(0);
   const mixerRef = useRef(mixer);
+  const vst3SidechainsRef = useRef(project.vst3Sidechains);
   const effectsRef = useRef(effects);
   const automationRef = useRef(project.automation);
   const activeVst3ClassIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    vst3SidechainsRef.current = project.vst3Sidechains;
+    const classId = activeVst3ClassIdRef.current;
+    const nodes = mixerNodesRef.current;
+    if (!classId || !nodes?.vst3Worklet) return;
+
+    applyVst3SidechainRouting(
+      nodes,
+      project.vst3Sidechains[classId] ?? {},
+    );
+  }, [project.vst3Sidechains]);
+
   const vst3ParametersRef = useRef<Vst3Parameter[]>([]);
   const automationWriteArmedRef = useRef(false);
   const selectedAutomationTargetRef = useRef(selectedAutomationTarget);
@@ -2926,7 +3189,15 @@ export default function MusicStudio() {
       const meterNodes = mixerNodesRef.current;
       if (meterNodes) setMeterSources(getMusicMeterSources(meterNodes));
       if (context.state === "suspended") await context.resume();
-      await connectVst3Processor(context, mixerNodesRef.current!, setAudioError);
+      await ensureMusicMasterLimiter(context, mixerNodesRef.current!);
+      await connectVst3Processor(
+        context,
+        mixerNodesRef.current!,
+        setAudioError,
+        activeVst3ClassIdRef.current
+          ? vst3SidechainsRef.current[activeVst3ClassIdRef.current] ?? {}
+          : {},
+      );
       drumSamplesRef.current = await decodeDrumSamples(context, project.drumSamples);
       applyMixerSettings(mixerNodesRef.current, mixerRef.current);
       applyMasterVolumeSettings(mixerNodesRef.current, masterVolume);
@@ -3017,6 +3288,38 @@ export default function MusicStudio() {
     setVst3StateRevision(revision => revision + 1);
   }, []);
 
+  const handleVst3SidechainRouteChange = useCallback((
+    busIndex: number,
+    track: MusicMixerTrack | null,
+  ) => {
+    const classId = activeVst3ClassIdRef.current;
+    if (!classId || !Number.isInteger(busIndex) || busIndex < 0) return;
+
+    commitProject(current => {
+      const currentRouting = current.vst3Sidechains[classId] ?? {};
+      const key = String(busIndex);
+
+      if (track && currentRouting[key] === track) return current;
+      if (!track && !(key in currentRouting)) return current;
+
+      const nextRouting = { ...currentRouting };
+      if (track && MIXER_TRACKS.includes(track)) {
+        nextRouting[key] = track;
+      } else {
+        delete nextRouting[key];
+      }
+
+      const nextSidechains = { ...current.vst3Sidechains };
+      if (Object.keys(nextRouting).length > 0) {
+        nextSidechains[classId] = nextRouting;
+      } else {
+        delete nextSidechains[classId];
+      }
+
+      return { ...current, vst3Sidechains: nextSidechains };
+    });
+  }, [commitProject]);
+
   const handleVst3PluginChange = useCallback(async (
     loaded: boolean,
     audioReady: boolean,
@@ -3065,7 +3368,14 @@ export default function MusicStudio() {
     }
 
     try {
-      await connectVst3Processor(context, nodes, setAudioError);
+      await connectVst3Processor(
+        context,
+        nodes,
+        setAudioError,
+        activeVst3ClassIdRef.current
+          ? vst3SidechainsRef.current[activeVst3ClassIdRef.current] ?? {}
+          : {},
+      );
       setAudioError(stateMismatch
         ? "The project has saved settings for a different VST3 plugin."
         : "");
@@ -3518,7 +3828,15 @@ export default function MusicStudio() {
       const meterNodes = mixerNodesRef.current;
       if (meterNodes) setMeterSources(getMusicMeterSources(meterNodes));
       if (context.state === "suspended") await context.resume();
-      await connectVst3Processor(context, mixerNodesRef.current, setAudioError);
+      await ensureMusicMasterLimiter(context, mixerNodesRef.current!);
+      await connectVst3Processor(
+        context,
+        mixerNodesRef.current,
+        setAudioError,
+        activeVst3ClassIdRef.current
+          ? vst3SidechainsRef.current[activeVst3ClassIdRef.current] ?? {}
+          : {},
+      );
 
       applyMixerSettings(mixerNodesRef.current, mixer);
       applyMasterVolumeSettings(mixerNodesRef.current, masterVolume);
@@ -3608,7 +3926,15 @@ export default function MusicStudio() {
       const meterNodes = mixerNodesRef.current;
       if (meterNodes) setMeterSources(getMusicMeterSources(meterNodes));
       if (context.state === "suspended") await context.resume();
-      await connectVst3Processor(context, mixerNodesRef.current!, setAudioError);
+      await ensureMusicMasterLimiter(context, mixerNodesRef.current!);
+      await connectVst3Processor(
+        context,
+        mixerNodesRef.current!,
+        setAudioError,
+        activeVst3ClassIdRef.current
+          ? vst3SidechainsRef.current[activeVst3ClassIdRef.current] ?? {}
+          : {},
+      );
 
       applyMixerSettings(mixerNodesRef.current, mixer);
       applyMasterVolumeSettings(mixerNodesRef.current, masterVolume);
@@ -4131,7 +4457,38 @@ export default function MusicStudio() {
     );
     const audioAssetIds = new Set<string>();
 
-    if (!renderOptions.stemTrack) {
+    let audioClipsUsedAsSidechain = false;
+    if (
+      renderOptions.stemTrack &&
+      renderOptions.stemTrack !== "audioClips" &&
+      !renderOptions.audioClipsOnly &&
+      window.katzVst3
+    ) {
+      const status = await window.katzVst3.getStatus();
+      const classId = status.loaded && status.classId
+        ? status.classId.toLowerCase()
+        : null;
+      if (classId) {
+        const routing = project.vst3Sidechains[classId] ?? {};
+        const auxiliaryBusIndices = new Set(
+          (status.inputBuses ?? [])
+            .filter(bus => bus.type === "aux")
+            .map(bus => String(bus.index)),
+        );
+        audioClipsUsedAsSidechain = Object.entries(routing).some(
+          ([busIndex, track]) =>
+            track === "audioClips" && auxiliaryBusIndices.has(busIndex),
+        );
+      }
+    }
+
+    const includeAudioClips =
+      !renderOptions.stemTrack ||
+      renderOptions.stemTrack === "audioClips" ||
+      renderOptions.audioClipsOnly ||
+      audioClipsUsedAsSidechain;
+
+    if (includeAudioClips) {
       for (const clip of project.audioClips) {
         const asset = assetMetadataById.get(clip.assetId);
         if (!asset) {
@@ -4333,7 +4690,7 @@ export default function MusicStudio() {
 
       destination = context.createMediaStreamDestination();
       const captureDestination = destination;
-      mixerNodes.vst3Output.connect(captureDestination);
+      mixerNodes.masterAnalyser.connect(captureDestination);
 
       const mimeType = [
         "audio/webm;codecs=opus",
@@ -4364,7 +4721,7 @@ export default function MusicStudio() {
             ? `Recording conversion failed: ${error.message}`
             : "Recording conversion failed.");
         } finally {
-          try { mixerNodes.vst3Output.disconnect(captureDestination); } catch { /* Already disconnected. */ }
+          try { mixerNodes.masterAnalyser.disconnect(captureDestination); } catch { /* Already disconnected. */ }
           captureDestination.stream.getTracks().forEach((track) => track.stop());
           if (recordDestinationRef.current === captureDestination) recordDestinationRef.current = null;
           if (recorderRef.current === recorder) recorderRef.current = null;
@@ -4384,7 +4741,7 @@ export default function MusicStudio() {
       setExportError("");
     } catch (error) {
       if (destination) {
-        try { mixerNodesRef.current?.master.disconnect(destination); } catch { /* Already disconnected. */ }
+        try { mixerNodesRef.current?.masterAnalyser.disconnect(destination); } catch { /* Already disconnected. */ }
         destination.stream.getTracks().forEach((track) => track.stop());
       }
       setRecording(false);
@@ -5933,6 +6290,10 @@ export default function MusicStudio() {
                 <option value="pluck">Pluck</option>
                 <option value="organ">Organ</option>
                 <option value="supersaw">Supersaw</option>
+                <option value="sub">Sub Bass</option>
+                <option value="brass">Brass</option>
+                <option value="reed">Reed</option>
+                <option value="metallic">Metallic FM</option>
               </select>
             </label>
             <label className="music-control-field">
@@ -6085,7 +6446,7 @@ export default function MusicStudio() {
         <section className="music-mixer">
           <div className="music-playlist-header">
             <div><span className="music-eyebrow">AUDIO CONTROL</span><h2>Mixer</h2></div>
-            <span className="music-playlist-count">4 CHANNELS</span>
+            <span className="music-playlist-count">{MIXER_TRACKS.length} CHANNELS</span>
           </div>
           <div className="music-master-volume">
             <div className="music-master-heading">
@@ -6171,6 +6532,12 @@ export default function MusicStudio() {
           </section>
 
           <Vst3Panel
+            sidechainRouting={
+              vst3AutomationParameters?.classId
+                ? project.vst3Sidechains[vst3AutomationParameters.classId] ?? {}
+                : {}
+            }
+            onSidechainRouteChange={handleVst3SidechainRouteChange}
             onPluginChange={handleVst3PluginChange}
             onPluginStateSave={handleVst3PluginStateSave}
             onPluginParametersChange={handleVst3PluginParametersChange}

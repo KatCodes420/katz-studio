@@ -22,7 +22,7 @@
     "test:brush-presets": "node scripts/test-brush-presets.cjs",
     "test:layers": "node scripts/test-layers.cjs",
     "test:appearance": "node scripts/test-appearance.cjs",
-    "test:music": "node scripts/test-music.cjs && node scripts/test-music-audio-clip-model.cjs && node scripts/test-music-export.cjs && node scripts/test-midi.cjs && node scripts/test-music-metering.cjs && node scripts/test-music-metering-integration.cjs && node scripts/test-music-automation-recording.cjs && node scripts/test-music-vst3-automation.cjs && node scripts/test-music-vst3-automation-ui.cjs && node scripts/test-music-automation-recording-integration.cjs && npm run test:vst3-audio && node scripts/test-music-audio-clip-render.cjs",
+    "test:music": "node scripts/test-music.cjs && node scripts/test-music-audio-clip-model.cjs && node scripts/test-music-export.cjs && node scripts/test-midi.cjs && node scripts/test-music-metering.cjs && node scripts/test-music-metering-integration.cjs && node scripts/test-music-automation-recording.cjs && node scripts/test-music-vst3-automation.cjs && node scripts/test-music-vst3-automation-ui.cjs && node scripts/test-music-automation-recording-integration.cjs && npm run test:vst3-audio && node scripts/test-music-audio-clip-render.cjs && node scripts/test-music-master-limiter.cjs && node scripts/test-music-master-limiter-worklet.cjs",
     "test:midi": "node scripts/test-midi.cjs",
     "test:assets": "node scripts/test-assets.cjs",
     "test:asset-handoff": "node scripts/test-asset-handoff.cjs",
@@ -39,10 +39,11 @@
     "test:video-transition-ui": "node scripts/test-video-transition-ui.cjs",
     "test:music-vault": "node --check electron/music-vault.mjs && node --check electron/ipc-security.mjs && node --check electron/main.mjs && node --check electron/preload.cjs && ELECTRON_RUN_AS_NODE=1 ./node_modules/.bin/electron scripts/test-music-vault.mjs && node scripts/test-electron-security.mjs && npm run test:music && npm run build && npm run lint && npm run test:music-vault-e2e",
     "test:music-vault-e2e": "node scripts/test-music-vault-e2e.mjs",
+    "test:music-export-e2e": "node scripts/test-music-export-e2e.mjs",
     "test:video-workspace": "node scripts/test-video-workspace-preferences.cjs",
     "test:music-vault-ui-security": "node scripts/test-music-vault-ui-security.mjs",
     "test:desktop-artifacts": "node scripts/test-desktop-artifact-names.cjs",
-    "test:vst3-audio": "node scripts/test-vst3-audio-worklet.cjs && node scripts/test-vst3-audio-integration.cjs && npm run test:vst3-scan",
+    "test:vst3-audio": "node scripts/test-vst3-offline-sidechain-render.cjs && node scripts/test-vst3-sidechain-routing.cjs && node scripts/test-vst3-audio-worklet.cjs && node scripts/test-vst3-audio-integration.cjs && npm run test:vst3-scan",
     "test:vst3-scan": "node scripts/test-vst3-scan.cjs && node scripts/test-vst3-scan-integration.cjs"
   },
   "dependencies": {

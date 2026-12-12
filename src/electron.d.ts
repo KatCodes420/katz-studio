@@ -8,8 +8,22 @@ declare global {
     normalized: number;
     plain: number;
     flags: number;
+    automatable: boolean;
     stepCount: number;
     readOnly: boolean;
+  }
+
+  interface Vst3InputBus {
+    index: number;
+    name: string;
+    type: "main" | "aux" | "unknown";
+    channels: number;
+    defaultActive: boolean;
+  }
+
+  interface Vst3SidechainAudio {
+    left: ArrayBuffer | Float32Array;
+    right: ArrayBuffer | Float32Array;
   }
 
   interface Vst3TransportContext {
@@ -52,6 +66,7 @@ declare global {
     offline?: boolean;
     sessionId?: string;
     instrument?: boolean;
+    inputBuses?: Vst3InputBus[];
     maxBlock?: number;
     editorOpen?: boolean;
     editorAttached?: boolean;
@@ -107,6 +122,7 @@ declare global {
         right: ArrayBuffer,
         transport: Vst3TransportContext,
         events?: Vst3AudioEvent[],
+        sidechains?: Vst3SidechainAudio[],
       ) => Promise<Vst3Response>;
       beginOfflineRender: (
         sampleRate: 44100 | 48000 | 96000,
@@ -117,6 +133,7 @@ declare global {
         instrument: boolean;
         sampleRate: number;
         maxBlock: number;
+        inputBuses: Vst3InputBus[];
       }>;
       processOfflineAudioBlock: (
         sessionId: string,
@@ -124,6 +141,7 @@ declare global {
         right: ArrayBuffer,
         transport: Vst3TransportContext,
         events?: Vst3AudioEvent[],
+        sidechains?: Vst3SidechainAudio[],
       ) => Promise<Vst3Response>;
       endOfflineRender: (
         sessionId: string,
@@ -135,6 +153,7 @@ declare global {
         offlineSessions: number;
         editorOpen: boolean;
         instrument: boolean;
+        inputBuses: Vst3InputBus[];
         classId: string | null;
         plugin: string | null;
         path: string | null;
