@@ -117,6 +117,10 @@ export type MusicAudioClip = {
   gain: number;
   fadeInSeconds: number;
   fadeOutSeconds: number;
+  /** Original BPM of this audio region; omitted by legacy projects. */
+  sourceBpm?: number;
+  /** Stretch the clip to the current project BPM without changing pitch. */
+  tempoSync?: boolean;
 };
 
 export type MusicProject = {
@@ -1383,8 +1387,11 @@ export function trimMusicAudioClip(
   ) return clips;
 
   const stepDuration = getMusicStepDuration(bpm);
+  const tempoRatio = clip.tempoSync
+    ? (clip.sourceBpm ?? bpm) / bpm
+    : 1;
   const stepShift = Math.round(
-    (sourceStartSeconds - clip.sourceStartSeconds) / stepDuration,
+    (sourceStartSeconds - clip.sourceStartSeconds) * tempoRatio / stepDuration,
   );
   const startStep = clip.startStep + stepShift;
 
@@ -1440,8 +1447,12 @@ export function splitMusicAudioClip(
     clips.some((item) => item.id === newClipId)
   ) return clips;
 
-  const splitOffsetSeconds =
+  const timelineOffsetSeconds =
     (splitAtStep - clip.startStep) * getMusicStepDuration(bpm);
+  const tempoRatio = clip.tempoSync
+    ? (clip.sourceBpm ?? bpm) / bpm
+    : 1;
+  const splitOffsetSeconds = timelineOffsetSeconds / tempoRatio;
   const sourceDuration = clip.sourceEndSeconds - clip.sourceStartSeconds;
 
   if (
@@ -1524,6 +1535,55 @@ export function setMusicAudioClipFades(
   return clips.map((item) =>
     item.id === clipId
       ? { ...item, fadeInSeconds, fadeOutSeconds }
+      : item
+  );
+}
+
+/** Enables or disables tempo sync, capturing project BPM when source BPM is unset. */
+export function setMusicAudioClipTempoSync(
+  clips: MusicAudioClip[],
+  clipId: string,
+  enabled: boolean,
+  projectBpm: number,
+): MusicAudioClip[] {
+  const clip = clips.find((item) => item.id === clipId);
+  if (
+    !clip ||
+    typeof enabled !== "boolean" ||
+    !Number.isFinite(projectBpm) ||
+    projectBpm < 60 ||
+    projectBpm > 200
+  ) return clips;
+
+  const sourceBpm = clip.sourceBpm ?? clampMusicBpm(projectBpm);
+  if (clip.tempoSync === enabled && clip.sourceBpm === sourceBpm) return clips;
+
+  return clips.map((item) =>
+    item.id === clipId
+      ? { ...item, sourceBpm, tempoSync: enabled }
+      : item
+  );
+}
+
+/** Sets the original BPM of an audio clip. */
+export function setMusicAudioClipSourceBpm(
+  clips: MusicAudioClip[],
+  clipId: string,
+  sourceBpm: number,
+): MusicAudioClip[] {
+  if (
+    !Number.isFinite(sourceBpm) ||
+    sourceBpm < 60 ||
+    sourceBpm > 200
+  ) return clips;
+
+  const normalized = clampMusicBpm(sourceBpm);
+  const clip = clips.find((item) => item.id === clipId);
+  if (!clip || clip.sourceBpm === normalized) return clips;
+
+  return clips.map((item) =>
+    item.id === clipId
+      ? { ...item, sourceBpm: normalized }
       : item
   );
 }
@@ -1620,6 +1680,8 @@ export function parseMusicAudioClips(
     const gain = candidate.gain ?? 1;
     const fadeInSeconds = candidate.fadeInSeconds ?? 0;
     const fadeOutSeconds = candidate.fadeOutSeconds ?? 0;
+    const sourceBpm = candidate.sourceBpm;
+    const tempoSync = candidate.tempoSync;
 
     if (
       typeof id !== "string" ||
@@ -1647,13 +1709,19 @@ export function parseMusicAudioClips(
       typeof fadeOutSeconds !== "number" ||
       !Number.isFinite(fadeOutSeconds) ||
       fadeOutSeconds < 0 ||
-      fadeOutSeconds > sourceEndSeconds - sourceStartSeconds
+      fadeOutSeconds > sourceEndSeconds - sourceStartSeconds ||
+      (sourceBpm !== undefined &&
+        (typeof sourceBpm !== "number" ||
+          !Number.isFinite(sourceBpm) ||
+          sourceBpm < 60 ||
+          sourceBpm > 200)) ||
+      (tempoSync !== undefined && typeof tempoSync !== "boolean")
     ) {
       continue;
     }
 
     seen.add(id);
-    clips.push({
+    const parsedClip: MusicAudioClip = {
       id,
       assetId: asset.id,
       startStep: startStep as number,
@@ -1662,7 +1730,12 @@ export function parseMusicAudioClips(
       gain,
       fadeInSeconds,
       fadeOutSeconds,
-    });
+    };
+    if (typeof sourceBpm === "number") {
+      parsedClip.sourceBpm = clampMusicBpm(sourceBpm);
+    }
+    if (tempoSync === true) parsedClip.tempoSync = true;
+    clips.push(parsedClip);
   }
 
   return clips;

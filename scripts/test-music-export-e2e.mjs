@@ -170,6 +170,56 @@ function inspectWav(buffer) {
   };
 }
 
+function estimateWavFrequency(buffer, info, startSeconds, endSeconds, channel = 0) {
+  const bytesPerSample = info.bits / 8;
+  const firstFrame = Math.max(0, Math.floor(startSeconds * info.sampleRate));
+  const lastFrame = Math.min(
+    Math.floor(info.dataLength / (bytesPerSample * info.channels)),
+    Math.ceil(endSeconds * info.sampleRate),
+  );
+
+  assert.ok(lastFrame - firstFrame > 100, "Frequency window is too short");
+  assert.ok(channel >= 0 && channel < info.channels, "Invalid WAV channel");
+
+  const readSample = frame => {
+    const offset = info.dataOffset +
+      (frame * info.channels + channel) * bytesPerSample;
+
+    if (info.format === 3 && info.bits === 32) return buffer.readFloatLE(offset);
+    if (info.bits === 16) return buffer.readInt16LE(offset) / 32768;
+    if (info.bits === 24) {
+      let value = buffer[offset] |
+        (buffer[offset + 1] << 8) |
+        (buffer[offset + 2] << 16);
+      if (value & 0x800000) value -= 0x1000000;
+      return value / 8388608;
+    }
+    return buffer.readInt32LE(offset) / 2147483648;
+  };
+
+  const crossings = [];
+  let previous = readSample(firstFrame);
+
+  for (let frame = firstFrame + 1; frame < lastFrame; frame += 1) {
+    const current = readSample(frame);
+    if (previous <= 0 && current > 0) {
+      const fraction = previous / (previous - current);
+      crossings.push(frame - 1 + fraction);
+    }
+    previous = current;
+  }
+
+  assert.ok(crossings.length >= 5, "Not enough zero crossings to estimate frequency");
+  const periods = [];
+  for (let index = 1; index < crossings.length; index += 1) {
+    periods.push(crossings[index] - crossings[index - 1]);
+  }
+  const averagePeriod = periods.reduce((sum, value) => sum + value, 0) /
+    periods.length;
+
+  return info.sampleRate / averagePeriod;
+}
+
 function readZipEntries(buffer) {
   let endOffset = -1;
   const lowerBound = Math.max(0, buffer.length - 22 - 65535);
@@ -735,6 +785,163 @@ try {
     "audio-clips-stem",
   );
 
+  console.log("\n[6b/9] Verifying pitch-preserving Audio Clip Tempo Sync");
+
+  const projectTempoInput = page.locator(
+    'input[aria-label="Tempo in beats per minute"]',
+  );
+  const projectBpm = Number(await projectTempoInput.inputValue());
+  const sourceBpm = 200;
+  const stretchRatio = sourceBpm / projectBpm;
+
+  assert.ok(
+    stretchRatio > 1.1 && stretchRatio <= 2,
+    `E2E fixture needs a supported audible stretch; got ${stretchRatio.toFixed(3)}x`,
+  );
+
+  await page.locator(".music-audio-timeline-clip").nth(3).click();
+
+  const sourceBpmInput = page.locator(
+    ".music-audio-clip-inspector input[type='number']",
+  );
+  await sourceBpmInput.fill(String(sourceBpm));
+
+  const tempoSyncToggle = page.locator(
+    ".music-audio-clip-sync-toggle input[type='checkbox']",
+  );
+  await tempoSyncToggle.check();
+  assert.equal(await tempoSyncToggle.isChecked(), true);
+  assert.equal(
+    await page.locator(".music-audio-clip-tempo-warning").count(),
+    0,
+    "The selected source/project BPM combination should be supported",
+  );
+
+  const syncedPlaybackStart = page.getByRole("button", {
+    name: "Start playback",
+    exact: true,
+  });
+  await syncedPlaybackStart.click();
+
+  const syncedPlaybackStop = page.getByRole("button", {
+    name: "Stop playback",
+    exact: true,
+  });
+  await syncedPlaybackStop.waitFor({ state: "visible" });
+
+  assert.equal(await projectTempoInput.isDisabled(), true);
+  assert.equal(await page.locator('button[aria-label="Decrease tempo"]').isDisabled(), true);
+  assert.equal(await page.locator('button[aria-label="Increase tempo"]').isDisabled(), true);
+  assert.equal(await page.locator(".music-tempo-tap").isDisabled(), true);
+
+  await syncedPlaybackStop.click();
+  await syncedPlaybackStart.waitFor({ state: "visible" });
+
+  assert.equal(await projectTempoInput.isDisabled(), false);
+  assert.equal(await page.locator('button[aria-label="Decrease tempo"]').isDisabled(), false);
+  assert.equal(await page.locator('button[aria-label="Increase tempo"]').isDisabled(), false);
+  assert.equal(await page.locator(".music-tempo-tap").isDisabled(), false);
+
+  console.log("  Synced playback locks tempo controls and restores them after Stop");
+
+  console.log(
+    `  Enabled clip-four Tempo Sync: ${sourceBpm} BPM → ${projectBpm} BPM ` +
+    `(${stretchRatio.toFixed(3)}x duration)`,
+  );
+
+  const tempoSyncedFullMix = await saveWav(
+    page,
+    "Export WAV",
+    "tempo-synced-full-mix",
+  );
+  assert.ok(tempoSyncedFullMix.info.peak > 0.0005);
+
+  const tempoSyncedAudioClipsStem = await saveWav(
+    page,
+    "Export Stem",
+    "tempo-synced-audio-clips-stem",
+  );
+
+  const expectedDurationIncrease = 1.25 * (stretchRatio - 1);
+  const measuredDurationIncrease =
+    tempoSyncedAudioClipsStem.info.duration - audioClipsStem.info.duration;
+
+  assert.ok(
+    measuredDurationIncrease > expectedDurationIncrease * 0.65,
+    "Tempo-synced Audio Clips stem did not gain the expected duration: " +
+      JSON.stringify({
+        baseline: audioClipsStem.info.duration,
+        synced: tempoSyncedAudioClipsStem.info.duration,
+        expectedIncrease: expectedDurationIncrease,
+        measuredIncrease: measuredDurationIncrease,
+      }),
+  );
+
+  const fourthBarStart = 3 * 4 * 60 / projectBpm;
+  const stemFrequency = estimateWavFrequency(
+    await fsp.readFile(tempoSyncedAudioClipsStem.path),
+    tempoSyncedAudioClipsStem.info,
+    fourthBarStart + 0.3,
+    fourthBarStart + 0.9,
+  );
+
+  assert.ok(
+    stemFrequency > 520 && stemFrequency < 580,
+    `The 550 Hz clip changed pitch during sync: ${stemFrequency.toFixed(1)} Hz`,
+  );
+
+  console.log(
+    `  Synced stem duration increased by ${measuredDurationIncrease.toFixed(2)}s`,
+  );
+  console.log(
+    `  Exported fourth-clip pitch remains ${stemFrequency.toFixed(1)} Hz`,
+  );
+
+  await page.locator('button.music-playlist-bar[data-bar="3"]').click();
+
+  const audioClipsMixerChannel = mixerChannels.nth(4);
+  assert.equal(
+    (await audioClipsMixerChannel.locator(".music-mixer-channel-title strong").innerText()).trim(),
+    "Audio Clips",
+    "Expected the fifth mixer channel to be Audio Clips",
+  );
+  const audioClipsSoloButton = audioClipsMixerChannel.getByRole("button", {
+    name: "SOLO",
+    exact: true,
+  });
+  assert.equal(await audioClipsSoloButton.getAttribute("aria-pressed"), "false");
+  await audioClipsSoloButton.click();
+  assert.equal(await audioClipsSoloButton.getAttribute("aria-pressed"), "true");
+
+  const tempoSyncedSelectedBar = await saveWav(
+    page,
+    "Export Selected Bar",
+    "tempo-synced-selected-bar-04",
+  );
+
+  await audioClipsSoloButton.click();
+  assert.equal(
+    await audioClipsSoloButton.getAttribute("aria-pressed"),
+    "false",
+    "Audio Clips Solo should be restored after the isolated export",
+  );
+
+  const selectedBarFrequency = estimateWavFrequency(
+    await fsp.readFile(tempoSyncedSelectedBar.path),
+    tempoSyncedSelectedBar.info,
+    0.3,
+    0.9,
+  );
+
+  assert.ok(
+    selectedBarFrequency > 520 && selectedBarFrequency < 580,
+    `Selected-bar export changed the synced clip pitch: ${selectedBarFrequency.toFixed(1)} Hz`,
+  );
+
+  console.log(
+    `  Fourth selected-bar export retains pitch at ${selectedBarFrequency.toFixed(1)} Hz`,
+  );
+
   await stemSelect.selectOption("kick");
   const kickStem = await saveWav(
     page,
@@ -1206,6 +1413,9 @@ try {
   console.log(`Validated FLAC: ${flac.filename}`);
   console.log(`Validated selected bar: ${selectedBar.filename}`);
   console.log(`Validated Audio Clips stem: ${audioClipsStem.filename}`);
+  console.log(`Validated Tempo Synced Audio Clips stem: ${tempoSyncedAudioClipsStem.filename}`);
+  console.log(`Validated Tempo Synced Full Mix: ${tempoSyncedFullMix.filename}`);
+  console.log(`Validated Tempo Synced Selected Bar: ${tempoSyncedSelectedBar.filename}`);
   console.log(`Validated Kick stem: ${kickStem.filename}`);
   console.log(`Validated stems ZIP: ${zipDownload.filename}`);
   console.log(`Export files retained at: ${downloadDir}`);
