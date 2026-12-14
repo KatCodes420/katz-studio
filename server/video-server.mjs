@@ -8,6 +8,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { pipeline } from "node:stream/promises";
 import { backupValidAutosave, readAutosaveWithBackup } from "./projectStorage.mjs";
 import { migrateLegacyVideoStorage, resolveVideoStorageRoot } from "./video-storage.mjs";
+import { createStudioModuleManager } from "../electron/studio-module-manager.mjs";
 
 const PORT = Number(process.env.KATZ_API_PORT || 4318);
 const FFMPEG = process.env.KATZ_FFMPEG_PATH || "ffmpeg";
@@ -15,6 +16,173 @@ const FFPROBE = process.env.KATZ_FFPROBE_PATH || "ffprobe";
 const WEB_ROOT = process.env.KATZ_WEB_ROOT
   ? path.resolve(process.env.KATZ_WEB_ROOT)
   : null;
+
+const studioModuleManager =
+  process.env.KATZ_STUDIO_MODULES_ROOT &&
+  process.env.KATZ_STUDIO_APP_VERSION
+    ? createStudioModuleManager({
+        modulesRoot: process.env.KATZ_STUDIO_MODULES_ROOT,
+        appVersion: process.env.KATZ_STUDIO_APP_VERSION,
+      })
+    : null;
+
+function createSharedWebAssetSet(webRoot) {
+  if (!webRoot) return new Set();
+
+  const manifestPath = path.join(webRoot, ".vite", "manifest.json");
+  if (!fs.existsSync(manifestPath)) return new Set();
+
+  try {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    const coreEntry = manifest["index.html"]
+      ? "index.html"
+      : Object.entries(manifest).find(([, record]) =>
+          record.isEntry && !record.isDynamicEntry
+        )?.[0];
+
+    if (!coreEntry || !manifest[coreEntry]) return new Set();
+
+    function collectGraph(entryKey, includeDynamicImports) {
+      const visited = new Set();
+      const files = new Set();
+
+      function visit(key) {
+        if (visited.has(key)) return;
+
+        const record = manifest[key];
+        if (!record) {
+          throw new Error(`Missing Vite manifest dependency: ${key}`);
+        }
+
+        visited.add(key);
+
+        for (const file of [
+          record.file,
+          ...(Array.isArray(record.css) ? record.css : []),
+          ...(Array.isArray(record.assets) ? record.assets : []),
+        ]) {
+          if (typeof file === "string") files.add(file);
+        }
+
+        for (const dependency of record.imports ?? []) {
+          if (dependency !== coreEntry) visit(dependency);
+        }
+
+        if (includeDynamicImports) {
+          for (const dependency of record.dynamicImports ?? []) {
+            if (dependency !== coreEntry) visit(dependency);
+          }
+        }
+      }
+
+      visit(entryKey);
+      return files;
+    }
+
+    const coreFiles = collectGraph(coreEntry, false);
+    const moduleEntries = {
+      animating: "src/components/AnimationStudio.tsx",
+      video: "src/components/VideoStudio.tsx",
+      music: "src/components/MusicStudio.tsx",
+    };
+    const owners = new Map();
+
+    for (const [moduleId, entryKey] of Object.entries(moduleEntries)) {
+      if (!manifest[entryKey]) {
+        throw new Error(`Missing studio entry in Vite manifest: ${entryKey}`);
+      }
+
+      for (const file of collectGraph(entryKey, true)) {
+        const fileOwners = owners.get(file) ?? new Set();
+        fileOwners.add(moduleId);
+        owners.set(file, fileOwners);
+      }
+    }
+
+    const shared = new Set(coreFiles);
+
+    for (const [file, fileOwners] of owners) {
+      if (fileOwners.size > 1) shared.add(file);
+    }
+
+    return shared;
+  } catch (error) {
+    console.error("[KatZ Modules] Could not build shared asset allowlist:", error);
+    return new Set();
+  }
+}
+
+const SHARED_WEB_ASSETS = createSharedWebAssetSet(WEB_ROOT);
+
+function readOptionalModuleAssetSet(webRoot) {
+  if (!webRoot) return new Set();
+
+  const reportPath = path.join(
+    webRoot,
+    "studio-modules.optional-assets.json",
+  );
+
+  if (!fs.existsSync(reportPath)) return new Set();
+
+  try {
+    const report = JSON.parse(fs.readFileSync(reportPath, "utf8"));
+
+    if (
+      report.schemaVersion !== 1 ||
+      !Array.isArray(report.assets) ||
+      !report.assets.every(value =>
+        typeof value === "string" &&
+        value.startsWith("assets/") &&
+        !value.includes("..") &&
+        !value.includes("\\\\")
+      )
+    ) {
+      throw new Error("Optional module asset report is invalid.");
+    }
+
+    return new Set(report.assets);
+  } catch (error) {
+    console.error("[KatZ Modules] Optional asset report could not be read:", error);
+    return new Set();
+  }
+}
+
+const OPTIONAL_WEB_ASSETS = readOptionalModuleAssetSet(WEB_ROOT);
+
+function serveUnavailableOptionalModuleAsset(req, res, url) {
+  if (
+    !url.pathname.startsWith("/assets/") ||
+    (req.method !== "GET" && req.method !== "HEAD")
+  ) {
+    return false;
+  }
+
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(url.pathname);
+  } catch {
+    return false;
+  }
+
+  const relativePath = decodedPath.slice(1);
+
+  if (!OPTIONAL_WEB_ASSETS.has(relativePath)) return false;
+
+  const body = JSON.stringify({
+    error: "This optional Studio module is not installed.",
+  });
+
+  res.writeHead(404, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(body),
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+
+  res.end(req.method === "HEAD" ? undefined : body);
+  return true;
+}
+
 const ROOT = resolveVideoStorageRoot();
 
 if (process.platform === "linux") {
@@ -1505,6 +1673,190 @@ const WEB_MIME_TYPES = {
   ".txt": "text/plain; charset=utf-8"
 };
 
+
+function serveInstalledModuleAsset(req, res, url) {
+  if (
+    !url.pathname.startsWith("/assets/") ||
+    !studioModuleManager ||
+    (req.method !== "GET" && req.method !== "HEAD")
+  ) {
+    return false;
+  }
+
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(url.pathname);
+  } catch {
+    send(res, 400, { error: "Invalid asset URL." });
+    return true;
+  }
+
+  const relativePath = decodedPath.slice(1);
+  const segments = relativePath.split("/");
+
+  if (
+    segments[0] !== "assets" ||
+    segments.some(segment =>
+      !segment ||
+      segment === "." ||
+      segment === ".." ||
+      !/^[A-Za-z0-9_.-]+$/.test(segment)
+    )
+  ) {
+    send(res, 404, { error: "Asset path is not allowed." });
+    return true;
+  }
+
+  const file = studioModuleManager.resolveInstalledModuleAsset(
+    relativePath,
+  );
+
+  // No external module owns this file: let the ordinary core static
+  // server serve it at its original Vite URL.
+  if (!file) return false;
+
+  const stat = fs.statSync(file);
+  if (!stat.isFile()) {
+    send(res, 404, { error: "Asset not found." });
+    return true;
+  }
+
+  res.writeHead(200, {
+    "Content-Type":
+      WEB_MIME_TYPES[path.extname(file).toLowerCase()] ||
+      "application/octet-stream",
+    "Content-Length": stat.size,
+    "Cache-Control": "public, max-age=31536000, immutable",
+    "X-Content-Type-Options": "nosniff",
+  });
+
+  if (req.method === "HEAD") {
+    res.end();
+  } else {
+    fs.createReadStream(file).pipe(res);
+  }
+
+  return true;
+}
+
+function serveStudioModuleAsset(req, res, url) {
+  if (!url.pathname.startsWith("/modules/")) {
+    return false;
+  }
+
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    send(res, 405, { error: "Method not allowed." });
+    return true;
+  }
+
+  if (!studioModuleManager) {
+    send(res, 404, { error: "External modules are unavailable." });
+    return true;
+  }
+
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(url.pathname);
+  } catch {
+    send(res, 400, { error: "Invalid module asset path." });
+    return true;
+  }
+
+  const match = /^\/modules\/(animating|video|music)\/(.+)$/.exec(decodedPath);
+
+  if (!match) {
+    send(res, 404, { error: "Module asset not found." });
+    return true;
+  }
+
+  const moduleId = match[1];
+  const relativePath = match[2];
+  const segments = relativePath.split("/");
+
+  if (
+    segments[0] !== "assets" ||
+    segments.some(segment =>
+      !segment ||
+      segment === "." ||
+      segment === ".." ||
+      !/^[A-Za-z0-9_.-]+$/.test(segment)
+    )
+  ) {
+    send(res, 404, { error: "Module asset path is not allowed." });
+    return true;
+  }
+
+  const moduleStatus = studioModuleManager.getStatus();
+  const installedModule = moduleStatus.modules.find(
+    item => item.id === moduleId,
+  );
+
+  if (!installedModule?.installed || !installedModule.healthy) {
+    send(res, 404, { error: "Module is not installed or is unhealthy." });
+    return true;
+  }
+
+  let file = studioModuleManager.resolveModuleAsset(
+    moduleId,
+    relativePath,
+  );
+
+  // Only shared runtime assets can fall back to the core application.
+  // A module-specific bundled chunk must never substitute for an uninstalled
+  // or missing external module file.
+  const requestedAsset = segments.join("/");
+
+  if (!file && WEB_ROOT && SHARED_WEB_ASSETS.has(requestedAsset)) {
+    const coreRoot = path.resolve(WEB_ROOT);
+    const candidate = path.resolve(coreRoot, ...segments);
+    const rootPrefix = `${coreRoot}${path.sep}`;
+
+    if (
+      candidate.startsWith(rootPrefix) &&
+      fs.existsSync(candidate)
+    ) {
+      const candidateStat = fs.lstatSync(candidate);
+
+      if (candidateStat.isFile() && !candidateStat.isSymbolicLink()) {
+        const realRoot = fs.realpathSync(coreRoot);
+        const realCandidate = fs.realpathSync(candidate);
+
+        if (realCandidate.startsWith(`${realRoot}${path.sep}`)) {
+          file = candidate;
+        }
+      }
+    }
+  }
+
+  if (!file) {
+    send(res, 404, { error: "Module asset not found." });
+    return true;
+  }
+
+  const stat = fs.statSync(file);
+  if (!stat.isFile()) {
+    send(res, 404, { error: "Module asset not found." });
+    return true;
+  }
+
+  res.writeHead(200, {
+    "Content-Type":
+      WEB_MIME_TYPES[path.extname(file).toLowerCase()] ||
+      "application/octet-stream",
+    "Content-Length": stat.size,
+    "Cache-Control": "public, max-age=31536000, immutable",
+    "X-Content-Type-Options": "nosniff",
+  });
+
+  if (req.method === "HEAD") {
+    res.end();
+  } else {
+    fs.createReadStream(file).pipe(res);
+  }
+
+  return true;
+}
+
 const DESKTOP_CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
   "base-uri 'self'",
@@ -2842,6 +3194,9 @@ const server = http.createServer(async (req, res) => {
       return fs.createReadStream(file).pipe(res);
     }
 
+    if (serveInstalledModuleAsset(req, res, url)) return;
+    if (serveStudioModuleAsset(req, res, url)) return;
+    if (serveUnavailableOptionalModuleAsset(req, res, url)) return;
     if (serveDesktopWeb(req, res, url)) return;
 
     return send(res, 404, { error: "Route not found." });

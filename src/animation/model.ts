@@ -1,3 +1,9 @@
+import {
+  evaluateCartoonMotion,
+  type CartoonMotionProfile,
+  type SquashStretch
+} from "./cartoon";
+
 export type AnimationObjectKind = "rect" | "ellipse" | "text" | "image";
 
 export type AnimationTransform = {
@@ -30,6 +36,9 @@ export type AnimationKeyframe = AnimationTransform & {
   time: number;
   easing?: AnimationEasing;
   motionPath?: AnimationMotionPath;
+  squashStretch?: SquashStretch;
+  /** Cartoon accents applied from this keyframe toward the next. */
+  cartoonMotion?: CartoonMotionProfile;
 };
 
 export type AnimationObject = AnimationTransform & {
@@ -304,26 +313,33 @@ export function evaluateAnimationTransform(
   const span = right.time - left.time;
   if (span <= 0 || time >= right.time) return values(right);
 
-  const progress = easeAnimationProgress(
+  const easedProgress = easeAnimationProgress(
     (time - left.time) / span,
     left.easing ?? "linear"
   );
   const a = values(left);
   const b = values(right);
+  const motion = evaluateCartoonMotion(
+    a,
+    b,
+    easedProgress,
+    left.cartoonMotion
+  );
+  const progress = motion.progress;
   const controls = getAnimationMotionPathControls(left, right);
 
   const centerX = cubicBezier(
     controls.start.x, controls.control1.x,
     controls.control2.x, controls.end.x, progress
-  );
+  ) + motion.offsetX;
   const centerY = cubicBezier(
     controls.start.y, controls.control1.y,
     controls.control2.y, controls.end.y, progress
-  );
+  ) + motion.offsetY;
 
   const width = a.width + (b.width - a.width) * progress;
   const height = a.height + (b.height - a.height) * progress;
-  let rotation = a.rotation + (b.rotation - a.rotation) * progress;
+  let rotation = a.rotation + (b.rotation - a.rotation) * progress + motion.rotationOffset;
 
   if (object.orientToPath) {
     const dx = cubicBezierDerivative(
@@ -361,12 +377,22 @@ export function upsertAnimationKeyframe(
   const existingFrame = object.keyframes.find(
     item => Math.abs(item.time - safeTime) <= 0.001
   );
+  const previousFrame = object.keyframes
+    .filter(item => item.time < safeTime - 0.001)
+    .sort((a, b) => a.time - b.time)
+    .pop();
+  const cartoonMotion =
+    existingFrame?.cartoonMotion ?? previousFrame?.cartoonMotion;
 
   const frame: AnimationKeyframe = {
     time: safeTime,
     ...transform,
     easing: existingFrame?.easing ?? "linear",
-    motionPath: existingFrame?.motionPath
+    motionPath: existingFrame?.motionPath,
+    ...(existingFrame?.squashStretch
+      ? { squashStretch: existingFrame.squashStretch }
+      : {}),
+    ...(cartoonMotion ? { cartoonMotion } : {})
   };
 
   const keyframes = [

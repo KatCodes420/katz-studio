@@ -83,5 +83,6 @@ test-results/
 /src/assets/react.svg
 /src/assets/vite.svg
 /release/
+/desktop-dist/
 /desktop-resources/
 /native/vst3-host/build/

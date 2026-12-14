@@ -1,5 +1,14 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import type { PointerEvent, WheelEvent } from "react";
+import {
+  DEFAULT_STUDIO_MODULE_SETTINGS,
+  STUDIO_MODULES,
+  getFirstEnabledWorkspace,
+  normalizeStudioModuleSettings,
+  setStudioModuleEnabled as updateStudioModuleSettings,
+  type StudioModuleId,
+  type StudioModuleSettings,
+} from "./modules/registry";
+import type { ComponentType, PointerEvent, WheelEvent } from "react";
 
 import {
   ArrowLeftRight, ArrowUpDown, Circle, Download, Eraser,
@@ -83,9 +92,104 @@ import { BUILT_IN_BRUSH_PRESETS, parseCustomBrushPresets, parseBrushPresetFile, 
 
 import ColorEditor from "./components/ColorEditor";
 import GradientEditor from "./components/GradientEditor";
-const VideoStudio = lazy(() => import("./components/VideoStudio"));
-const MusicStudio = lazy(() => import("./components/MusicStudio"));
-const AnimationStudio = lazy(() => import("./components/AnimationStudio"));
+type StudioModuleComponent = {
+  default: ComponentType;
+};
+
+async function loadStudioModuleStyles(
+  moduleId: Exclude<StudioModuleId, "drawing">,
+  styleUrls: string[],
+): Promise<void> {
+  for (const href of styleUrls) {
+    if (
+      typeof href !== "string" ||
+      !href.startsWith("/assets/")
+    ) {
+      throw new Error(`Rejected an invalid ${moduleId} stylesheet URL.`);
+    }
+
+    const absoluteUrl = new URL(href, window.location.href).href;
+    const existing = Array.from(
+      document.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]'),
+    ).find(link => link.href === absoluteUrl);
+
+    if (existing?.sheet) continue;
+
+    if (existing) {
+      await new Promise<void>((resolve, reject) => {
+        existing.addEventListener("load", () => resolve(), { once: true });
+        existing.addEventListener(
+          "error",
+          () => reject(new Error(`Could not load stylesheet: ${href}`)),
+          { once: true },
+        );
+      });
+      continue;
+    }
+
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = absoluteUrl;
+    link.dataset.katzStudioModule = moduleId;
+
+    const loaded = await new Promise<boolean>(resolve => {
+      link.onload = () => resolve(true);
+      link.onerror = () => resolve(false);
+      document.head.appendChild(link);
+    });
+
+    if (!loaded) {
+      link.remove();
+      throw new Error(`Could not load stylesheet: ${href}`);
+    }
+  }
+}
+
+async function loadStudioModule(
+  moduleId: Exclude<StudioModuleId, "drawing">,
+  developmentLoader: () => Promise<StudioModuleComponent>,
+): Promise<StudioModuleComponent> {
+  const bridge = window.katzStudioModules;
+
+  // Browser-based Vite development has no Electron bridge and keeps its
+  // ordinary development chunks. Packaged Electron never uses this path.
+  if (!bridge) return developmentLoader();
+
+  const status = await bridge.getStatus();
+  const installed = status.modules.find(module => module.id === moduleId);
+  const installedEntryUrl = installed?.entryUrl;
+
+  if (!installed?.installed || !installed.healthy) {
+    throw new Error(
+      `The ${moduleId} module is not installed or failed its integrity check. ` +
+      "Install or repair its KatZ Studio module package.",
+    );
+  }
+
+  if (
+    typeof installedEntryUrl !== "string" ||
+    !installedEntryUrl.startsWith("/assets/")
+  ) {
+    throw new Error(`The installed ${moduleId} module has an invalid entry URL.`);
+  }
+
+  await loadStudioModuleStyles(moduleId, installed.styleUrls ?? []);
+
+  return await import(
+    /* @vite-ignore */
+    installedEntryUrl
+  ) as StudioModuleComponent;
+}
+
+const VideoStudio = lazy(() =>
+  loadStudioModule("video", () => import("./components/VideoStudio")),
+);
+const MusicStudio = lazy(() =>
+  loadStudioModule("music", () => import("./components/MusicStudio")),
+);
+const AnimationStudio = lazy(() =>
+  loadStudioModule("animating", () => import("./components/AnimationStudio")),
+);
 import { exportDocumentImage } from "./editor/export";
 import type { ExportFormat } from "./editor/export";
 
@@ -116,6 +220,11 @@ import {
   clearRecoverySnapshot,
 } from "./storage/recovery";
 import { isRecoveryNewer } from "./storage/recoveryModel";
+import {
+  collectModuleBrowserBackupEntries,
+  validateModuleBrowserBackupEntries,
+  restoreModuleBrowserBackupEntries,
+} from "./storage/moduleBackup";
 
 type MaskPaintDraft = {
   shapeId: string;
@@ -715,19 +824,519 @@ function downloadSvg(shapes: CanvasShape[]) {
 
 function App() {
   const legacyStoragePrefix = ["kite", "canvas"].join("");
-  const [workspaceMode, setWorkspaceMode] = useState<"drawing" | "animating" | "video" | "music">(() => {
+  const moduleSettingsKey = "katz-studio.modules.v1";
+
+  const [enabledModules, setEnabledModules] = useState<StudioModuleSettings>(() => {
+    let settings: StudioModuleSettings;
+
+    try {
+      const raw = window.localStorage.getItem(moduleSettingsKey);
+      settings = normalizeStudioModuleSettings(raw ? JSON.parse(raw) : null);
+    } catch {
+      settings = { ...DEFAULT_STUDIO_MODULE_SETTINGS };
+    }
+
+    // The pruned production web build has no Electron bridge and does not
+    // bundle optional module assets. Keep only the Drawing core available.
+    if (!window.katzStudioModules && !import.meta.env.DEV) {
+      return {
+        ...settings,
+        animating: false,
+        video: false,
+        music: false,
+      };
+    }
+
+    return settings;
+  });
+
+  const [workspaceMode, setWorkspaceMode] = useState<StudioModuleId>(() => {
     try {
       const saved =
         window.localStorage.getItem("katz-studio.workspaceMode") ??
         window.localStorage.getItem(`${legacyStoragePrefix}.workspaceMode`);
-      return saved === "animating" || saved === "video" || saved === "music" ? saved : "drawing";
-    } catch { return "drawing"; }
+
+      const candidate: StudioModuleId =
+        saved === "animating" || saved === "video" || saved === "music"
+          ? saved
+          : "drawing";
+
+      return enabledModules[candidate]
+        ? candidate
+        : getFirstEnabledWorkspace(enabledModules);
+    } catch {
+      return getFirstEnabledWorkspace(enabledModules);
+    }
   });
 
+  const [moduleInstallStatus, setModuleInstallStatus] =
+    useState<StudioModuleRuntimeStatus | null>(null);
+  const [moduleInstallMessage, setModuleInstallMessage] = useState("");
+  const [moduleInstallBusy, setModuleInstallBusy] = useState(false);
+  const [moduleBackupBusy, setModuleBackupBusy] = useState<StudioModuleId | null>(null);
+  const [moduleBackupMessage, setModuleBackupMessage] = useState("");
+  const [moduleRestoreBusy, setModuleRestoreBusy] = useState<StudioModuleId | null>(null);
+  const [moduleRestoreMessage, setModuleRestoreMessage] = useState("");
+
+  function isStudioModuleRuntimeAvailable(moduleId: StudioModuleId): boolean {
+    if (moduleId === "drawing") return true;
+
+    // Full Vite development mode includes all module source files.
+    // The pruned production browser build does not.
+    if (!window.katzStudioModules) return import.meta.env.DEV;
+
+    const runtime = moduleInstallStatus?.modules.find(
+      module => module.id === moduleId,
+    );
+
+    return Boolean(runtime?.installed && runtime.healthy);
+  }
+
+  const enabledModuleCount = STUDIO_MODULES.filter(
+    module =>
+      enabledModules[module.id] &&
+      isStudioModuleRuntimeAvailable(module.id),
+  ).length;
+
   useEffect(() => {
-    try { window.localStorage.setItem("katz-studio.workspaceMode", workspaceMode); }
-    catch { /* Local storage unavailable; keep the current session working. */ }
+    let active = true;
+    const bridge = window.katzStudioModules;
+
+    if (!bridge) return;
+
+    void bridge.getStatus()
+      .then(status => {
+        if (!active) return;
+
+        setModuleInstallStatus(status);
+
+        const availableModules = new Set(
+          status.modules
+            .filter(module => module.installed && module.healthy)
+            .map(module => module.id),
+        );
+
+        setEnabledModules(current => ({
+          ...current,
+          animating: current.animating && availableModules.has("animating"),
+          video: current.video && availableModules.has("video"),
+          music: current.music && availableModules.has("music"),
+        }));
+
+        setWorkspaceMode(current => {
+          if (current === "drawing") return current;
+
+          const runtime = status.modules.find(
+            module => module.id === current,
+          );
+
+          return runtime?.installed && runtime.healthy
+            ? current
+            : "drawing";
+        });
+      })
+      .catch(error => {
+        console.warn("Could not read installed studio modules:", error);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        moduleSettingsKey,
+        JSON.stringify(enabledModules),
+      );
+    } catch {
+      /* Keep the current session working when local storage is unavailable. */
+    }
+  }, [enabledModules]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("katz-studio.workspaceMode", workspaceMode);
+    } catch {
+      /* Local storage unavailable; keep the current session working. */
+    }
   }, [workspaceMode]);
+
+  function setStudioModuleEnabled(moduleId: StudioModuleId, enabled: boolean) {
+    const next = updateStudioModuleSettings(enabledModules, moduleId, enabled);
+
+    if (next === enabledModules) return;
+
+    setEnabledModules(next);
+
+    if (!enabled && workspaceMode === moduleId) {
+      setWorkspaceMode(getFirstEnabledWorkspace(next));
+    }
+  }
+
+  async function installStudioModulePackage() {
+    const bridge = window.katzStudioModules;
+
+    if (!bridge || moduleInstallBusy) return;
+
+    setModuleInstallBusy(true);
+    setModuleInstallMessage("Choose a KatZ Studio module package.");
+
+    try {
+      const result = await bridge.installPackage();
+
+      if (result.cancelled) {
+        setModuleInstallMessage("Module installation cancelled.");
+        return;
+      }
+
+      const status = await bridge.getStatus();
+      setModuleInstallStatus(status);
+
+      if (!result.ok) {
+        setModuleInstallMessage("The module package was not installed.");
+      } else if (result.changed) {
+        setModuleInstallMessage(
+          `${result.displayName ?? "Module"} installed. Restart KatZ Studio to activate it.`,
+        );
+      } else {
+        setModuleInstallMessage(
+          `${result.displayName ?? "Module"} is already installed. Restart KatZ Studio to reload it.`,
+        );
+      }
+    } catch (error) {
+      setModuleInstallMessage(
+        error instanceof Error ? error.message : String(error),
+      );
+    } finally {
+      setModuleInstallBusy(false);
+    }
+  }
+  async function uninstallStudioModulePackage(
+    moduleId: Exclude<StudioModuleId, "drawing">,
+  ) {
+    const bridge = window.katzStudioModules;
+
+    if (!bridge || moduleInstallBusy || moduleBackupBusy || moduleRestoreBusy) {
+      return;
+    }
+
+    if (enabledModules[moduleId]) {
+      setModuleInstallMessage("Disable this workspace before uninstalling its module.");
+      return;
+    }
+
+    if (workspaceMode === moduleId) {
+      setModuleInstallMessage("Switch to another workspace before uninstalling it.");
+      return;
+    }
+
+    const runtime = moduleInstallStatus?.modules.find(
+      item => item.id === moduleId,
+    );
+
+    if (!runtime?.installed || !runtime.healthy || !runtime.removable) {
+      setModuleInstallMessage(
+        "This module is not healthy enough to uninstall. Repair or reinstall it first.",
+      );
+      return;
+    }
+
+    const accepted = window.confirm(
+      `Uninstall ${runtime.displayName}?\\n\\n` +
+      "You must select a verified backup created after this module was installed. " +
+      "KatZ Studio will remove only the module's installed code. " +
+      "Projects, recovery data, media, settings and backups will be kept.\\n\\n" +
+      "Continue?",
+    );
+
+    if (!accepted) {
+      setModuleInstallMessage("Uninstall cancelled. No module files were changed.");
+      return;
+    }
+
+    setModuleInstallBusy(true);
+    setModuleInstallMessage(`Select a verified backup for ${runtime.displayName}.`);
+
+    try {
+      const result = await bridge.uninstallWithBackup(moduleId);
+
+      if (result.cancelled) {
+        setModuleInstallMessage("Uninstall cancelled. No module files were changed.");
+        return;
+      }
+
+      if (!result.ok || !result.changed) {
+        throw new Error("The module was not uninstalled.");
+      }
+
+      const status = await bridge.getStatus();
+      setModuleInstallStatus(status);
+      setStudioModuleEnabled(moduleId, false);
+
+      setModuleInstallMessage(
+        result.cleanupPending
+          ? `${runtime.displayName} is uninstalled and no longer loadable. Some code cleanup is pending. Your projects and verified backup were kept.`
+          : `${runtime.displayName} was uninstalled. Its verified backup, projects, recovery data and media were kept.`,
+      );
+    } catch (error) {
+      setModuleInstallMessage(
+        error instanceof Error ? error.message : String(error),
+      );
+    } finally {
+      setModuleInstallBusy(false);
+    }
+  }
+
+  async function backupStudioModule(moduleId: StudioModuleId) {
+    const bridge = window.katzStudioModules;
+    if (!bridge || moduleBackupBusy) return;
+
+    setModuleBackupBusy(moduleId);
+    setModuleBackupMessage(
+      `Preparing ${STUDIO_MODULES.find(item => item.id === moduleId)?.label ?? moduleId} backup...`,
+    );
+
+    let token: string | null = null;
+
+    try {
+      const started = await bridge.beginBackup(moduleId);
+
+      if (started.cancelled) {
+        setModuleBackupMessage("Backup cancelled. No project data was changed.");
+        return;
+      }
+
+      if (!started.ok || !started.token) {
+        throw new Error("Could not start the module backup.");
+      }
+
+      token = started.token;
+      let written = 0;
+
+      for await (const entry of collectModuleBrowserBackupEntries(moduleId)) {
+        await bridge.writeBackupEntry(token, entry.path, entry.contents);
+        written++;
+        setModuleBackupMessage(
+          `Backing up ${moduleId}: ${written} browser storage files written...`,
+        );
+      }
+
+      const finished = await bridge.finishBackup(token);
+      token = null;
+
+      if (!finished.ok || !finished.verified) {
+        throw new Error("The backup could not be verified.");
+      }
+
+      const sizeMb = (finished.totalBytes / (1024 * 1024)).toFixed(1);
+      setModuleBackupMessage(
+        `Verified backup created: ${finished.directoryName} (${finished.fileCount} files, ${sizeMb} MiB).`,
+      );
+    } catch (error) {
+      if (token) {
+        await bridge.abortBackup(token).catch(() => undefined);
+      }
+
+      setModuleBackupMessage(
+        error instanceof Error
+          ? `Backup failed: ${error.message}`
+          : `Backup failed: ${String(error)}`,
+      );
+    } finally {
+      setModuleBackupBusy(null);
+    }
+  }
+
+  async function restoreStudioModule(moduleId: StudioModuleId) {
+    const bridge = window.katzStudioModules;
+
+    if (!bridge || moduleRestoreBusy || moduleBackupBusy) return;
+
+    // An active editor may autosave stale state. It must be unmounted first.
+    if (workspaceMode === moduleId) {
+      setModuleRestoreMessage(
+        "Switch to another workspace before restoring this module.",
+      );
+      return;
+    }
+
+    setModuleRestoreBusy(moduleId);
+    setModuleRestoreMessage("Select a verified module backup.");
+
+    let restoreToken: string | null = null;
+    let rollbackToken: string | null = null;
+    let rollbackCreated = false;
+    let rollbackDirectoryName = "";
+
+    try {
+      const opened = await bridge.openRestore(moduleId);
+
+      if (opened.cancelled) {
+        setModuleRestoreMessage("Restore cancelled. No project data was changed.");
+        return;
+      }
+
+      if (!opened.ok || !opened.token || !opened.browserEntries) {
+        throw new Error("Could not open the selected module backup.");
+      }
+
+      restoreToken = opened.token;
+
+      const moduleLabel =
+        STUDIO_MODULES.find(item => item.id === moduleId)?.label ?? moduleId;
+      const backupDate = opened.createdAt
+        ? new Date(opened.createdAt).toLocaleString()
+        : "unknown date";
+      const sizeMiB = ((opened.totalBytes ?? 0) / (1024 * 1024)).toFixed(1);
+
+      const accepted = window.confirm(
+        `Restore ${moduleLabel} from this backup?\n\n` +
+        `Created: ${backupDate}\n` +
+        `Files: ${opened.fileCount ?? 0}\n` +
+        `Size: ${sizeMiB} MiB\n\n` +
+        `KatZ Studio will first create and verify a backup of the current ` +
+        `module data beside the selected backup. Then it will replace this ` +
+        `module's stored projects, recovery records and associated native data.\n\n` +
+        `The application must be closed and reopened after restoration.\n\n` +
+        `Continue?`,
+      );
+
+      if (!accepted) {
+        await bridge.abortRestore(restoreToken);
+        restoreToken = null;
+        setModuleRestoreMessage("Restore cancelled. No project data was changed.");
+        return;
+      }
+
+      setModuleRestoreMessage("Checking the selected backup...");
+
+      const readSelectedEntry = (relativePath: string) =>
+        bridge.readRestoreEntry(restoreToken!, relativePath);
+
+      // Verify every browser record can be safely decoded before changing
+      // any live project storage.
+      await validateModuleBrowserBackupEntries(
+        moduleId,
+        opened.browserEntries,
+        readSelectedEntry,
+      );
+
+      setModuleRestoreMessage("Creating a verified pre-restore backup...");
+
+      const rollbackStarted = await bridge.beginRestoreRollback(restoreToken);
+
+      if (!rollbackStarted.ok || !rollbackStarted.token) {
+        throw new Error("Could not start the automatic pre-restore backup.");
+      }
+
+      rollbackToken = rollbackStarted.token;
+      let rollbackEntriesWritten = 0;
+
+      for await (const entry of collectModuleBrowserBackupEntries(moduleId)) {
+        await bridge.writeBackupEntry(
+          rollbackToken,
+          entry.path,
+          entry.contents,
+        );
+        rollbackEntriesWritten++;
+        setModuleRestoreMessage(
+          `Protecting current ${moduleLabel} data: ${rollbackEntriesWritten} browser entries saved...`,
+        );
+      }
+
+      const rollbackFinished = await bridge.finishBackup(rollbackToken);
+
+      if (
+        !rollbackFinished.ok ||
+        !rollbackFinished.verified ||
+        !rollbackFinished.directoryPath
+      ) {
+        throw new Error("The automatic pre-restore backup could not be verified.");
+      }
+
+      rollbackCreated = true;
+      rollbackDirectoryName = rollbackFinished.directoryName;
+
+      setModuleRestoreMessage("Restoring verified native project files...");
+
+      const nativeResult = await bridge.applyNativeRestore(restoreToken);
+
+      if (!nativeResult.ok) {
+        throw new Error("Native module data could not be restored.");
+      }
+
+      setModuleRestoreMessage("Restoring browser project records...");
+
+      await restoreModuleBrowserBackupEntries(
+        moduleId,
+        opened.browserEntries,
+        readSelectedEntry,
+      );
+
+      await bridge.finishRestore(restoreToken);
+      restoreToken = null;
+
+      setModuleRestoreMessage(
+        `Restore completed for ${moduleLabel}. Your previous data is safely backed up in ${rollbackDirectoryName}. Close and reopen KatZ Studio to load the restored project.`,
+      );
+    } catch (error) {
+      const originalMessage =
+        error instanceof Error ? error.message : String(error);
+
+      if (rollbackToken) {
+        await bridge.abortBackup(rollbackToken).catch(() => undefined);
+      }
+
+      if (restoreToken && rollbackCreated) {
+        try {
+          setModuleRestoreMessage(
+            "A restore step failed. Reinstating the pre-restore data...",
+          );
+
+          const rollback = await bridge.activateRollback(restoreToken);
+
+          await bridge.applyNativeRestore(restoreToken);
+
+          await restoreModuleBrowserBackupEntries(
+            moduleId,
+            rollback.browserEntries,
+            relativePath => bridge.readRestoreEntry(
+              restoreToken!,
+              relativePath,
+            ),
+          );
+
+          await bridge.finishRestore(restoreToken);
+          restoreToken = null;
+
+          setModuleRestoreMessage(
+            `Restore was stopped: ${originalMessage}. Your previous module data was reinstated. The verified safety backup remains at ${rollbackDirectoryName}. Close and reopen KatZ Studio.`,
+          );
+        } catch (rollbackError) {
+          const rollbackMessage = rollbackError instanceof Error
+            ? rollbackError.message
+            : String(rollbackError);
+
+          setModuleRestoreMessage(
+            `Restore failed: ${originalMessage}. Automatic rollback also needs attention: ${rollbackMessage}. Do not delete anything. Keep the verified pre-restore backup: ${rollbackDirectoryName}.`,
+          );
+        }
+      } else {
+        if (restoreToken) {
+          await bridge.abortRestore(restoreToken).catch(() => undefined);
+          restoreToken = null;
+        }
+
+        setModuleRestoreMessage(`Restore failed: ${originalMessage}`);
+      }
+    } finally {
+      setModuleRestoreBusy(null);
+    }
+  }
+
   const [commandCenterOpen, setCommandCenterOpen] = useState(false);
   const [assetBrowserOpen, setAssetBrowserOpen] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
@@ -3373,28 +3982,182 @@ function App() {
         </div>
 
         <nav className="workspace-mode-switch" aria-label="Workspace mode">
-          {([
-            ["drawing", "Drawing"],
-            ["animating", "2D Animation"],
-            ["video", "Video"],
-            ["music", "Music"],
-          ] as const).map(([mode, label]) => (
-            <button
-              key={mode}
-              type="button"
-              className={`workspace-mode-button ${workspaceMode === mode ? "active" : ""}`}
-              aria-pressed={workspaceMode === mode}
-              onClick={() => setWorkspaceMode(mode)}
-              title={
-                mode === "drawing" ? "Main SVG drawing workspace" :
-                mode === "animating" ? "2D animation workspace" :
-                mode === "video" ? "Video editing workspace" :
-                "Music production workspace"
-              }
-            >
-              {label}
-            </button>
-          ))}
+          {STUDIO_MODULES.filter(module =>
+            enabledModules[module.id] &&
+            isStudioModuleRuntimeAvailable(module.id)
+          ).map(
+            ({ id, label, description }) => (
+              <button
+                key={id}
+                type="button"
+                className={`workspace-mode-button ${workspaceMode === id ? "active" : ""}`}
+                aria-pressed={workspaceMode === id}
+                onClick={() => setWorkspaceMode(id)}
+                title={description}
+              >
+                {label}
+              </button>
+            ),
+          )}
+
+          <details className="kc-options-wrap module-manager-menu">
+            <summary className="kc-options-button">
+              <Settings size={16} />
+              <span>Modules</span>
+            </summary>
+            <div className="kc-options-popover module-manager-popover">
+              <strong>Studio modules</strong>
+              <p className="module-manager-intro">
+                Enable the workspaces you use. Disabled workspaces are removed
+                from navigation and their editor interface is unmounted.
+                Project data and settings are kept.
+              </p>
+
+              <div className="module-manager-install">
+                <button
+                  type="button"
+                  className="kc-options-button"
+                  disabled={!window.katzStudioModules || moduleInstallBusy}
+                  onClick={() => void installStudioModulePackage()}
+                >
+                  {moduleInstallBusy ? "Installing module..." : "Install module package..."}
+                </button>
+                {moduleInstallMessage ? (
+                  <p className="module-manager-note" role="status">
+                    {moduleInstallMessage}
+                  </p>
+                ) : null}
+                {!window.katzStudioModules ? (
+                  <p className="module-manager-note">
+                    Package installation is available in the desktop app.
+                  </p>
+                ) : null}
+              </div>
+
+              <div className="module-manager-list">
+                {STUDIO_MODULES.map(module => (
+                  <div className="module-manager-row" key={module.id}>
+                    <label className="module-manager-item">
+                      <input
+                        type="checkbox"
+                        checked={enabledModules[module.id]}
+                        disabled={
+                          (!isStudioModuleRuntimeAvailable(module.id) &&
+                            !enabledModules[module.id]) ||
+                          (enabledModules[module.id] && enabledModuleCount <= 1)
+                        }
+                        onChange={event => setStudioModuleEnabled(
+                          module.id,
+                          event.currentTarget.checked,
+                        )}
+                      />
+                      <span>
+                        <strong>{module.label}</strong>
+                        <small>{module.description}</small>
+                        <small>
+                          {module.id === "drawing"
+                            ? "Included in the core app"
+                            : !window.katzStudioModules
+                              ? import.meta.env.DEV
+                                ? "Available in browser development mode"
+                                : "Not installed — install its module package"
+                              : moduleInstallStatus?.modules.find(
+                                  item => item.id === module.id,
+                                )?.installed
+                                ? moduleInstallStatus.modules.find(
+                                    item => item.id === module.id,
+                                  )?.healthy
+                                  ? "External package installed"
+                                  : "Installed package failed integrity checks"
+                                : "Not installed — install its module package"}
+                        </small>
+                      </span>
+                    </label>
+                    <div className="module-manager-actions">
+                      <button
+                        type="button"
+                        className="module-backup-button"
+                        disabled={
+                          !window.katzStudioModules ||
+                          moduleBackupBusy !== null ||
+                          moduleRestoreBusy !== null
+                        }
+                        onClick={() => void backupStudioModule(module.id)}
+                      >
+                        {moduleBackupBusy === module.id ? "Backing up..." : "Back up"}
+                      </button>
+                      <button
+                        type="button"
+                        className="module-restore-button"
+                        disabled={
+                          !window.katzStudioModules ||
+                          moduleBackupBusy !== null ||
+                          moduleRestoreBusy !== null ||
+                          workspaceMode === module.id
+                        }
+                        title={
+                          workspaceMode === module.id
+                            ? "Switch to another workspace before restoring."
+                            : "Restore this module from a verified backup."
+                        }
+                        onClick={() => void restoreStudioModule(module.id)}
+                      >
+                        {moduleRestoreBusy === module.id ? "Restoring..." : "Restore"}
+                      </button>
+
+                      {module.id !== "drawing" &&
+                        moduleInstallStatus?.modules.find(
+                          item => item.id === module.id,
+                        )?.installed ? (
+                        <button
+                          type="button"
+                          className="module-restore-button"
+                          disabled={
+                            !moduleInstallStatus.modules.find(
+                              item => item.id === module.id,
+                            )?.removable ||
+                            enabledModules[module.id] ||
+                            workspaceMode === module.id ||
+                            moduleInstallBusy ||
+                            moduleBackupBusy !== null ||
+                            moduleRestoreBusy !== null
+                          }
+                          title={
+                            enabledModules[module.id]
+                              ? "Disable this workspace before uninstalling."
+                              : "Uninstall only after selecting a verified backup created after installation."
+                          }
+                          onClick={() => void uninstallStudioModulePackage(module.id)}
+                        >
+                          Uninstall
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {moduleBackupMessage ? (
+                <p className="module-manager-note" role="status" aria-live="polite">
+                  {moduleBackupMessage}
+                </p>
+              ) : null}
+              {moduleRestoreMessage ? (
+                <p className="module-manager-note" role="status" aria-live="polite">
+                  {moduleRestoreMessage}
+                </p>
+              ) : null}
+
+              <p className="module-manager-note">
+                At least one module must remain enabled.
+              </p>
+              <p className="module-manager-note">
+                Optional modules can be uninstalled only after they are disabled
+                and a verified backup created after installation is selected.
+                Uninstall removes module code only; projects, recovery data,
+                media and backups remain stored separately.
+              </p>
+            </div>
+          </details>
         </nav>
 
         <div className="document-title">
@@ -3585,7 +4348,8 @@ function App() {
 
       {/* EDITOR */}
 
-      <main className="editor-layout" style={workspaceMode === "drawing" ? undefined : { display: "none" }}>
+      {workspaceMode === "drawing" && (
+      <main className="editor-layout">
 
         {/* TOOL RAIL */}
 
@@ -5426,6 +6190,7 @@ function App() {
         </aside>
 
       </main>
+      )}
 
       {workspaceMode === "animating" && (
         <Suspense fallback={<div style={{ padding: 24 }}>Loading Animation Studio...</div>}>

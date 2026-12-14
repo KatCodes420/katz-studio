@@ -178,7 +178,7 @@ jobs:
           name: KatZ Studio ${{ github.ref_name }}
           draft: true
           generate_release_notes: false
-          body_path: RELEASE_NOTES_0.5.5.md
+          body_path: RELEASE_NOTES_0.6.0.md
           files: release-assets/*
           fail_on_unmatched_files: true
         env:

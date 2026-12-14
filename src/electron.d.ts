@@ -205,3 +205,114 @@ declare global {
     };
   }
 }
+
+
+declare global {
+  interface StudioModuleRuntimeItem {
+    id: "drawing" | "animating" | "video" | "music";
+    displayName: string;
+    installed: boolean;
+    healthy: boolean;
+    removable: boolean;
+    source: "core" | "external" | "not-installed";
+    version?: string | null;
+    entryUrl: string | null;
+    styleUrls: string[];
+  }
+
+  interface StudioModuleRuntimeStatus {
+    ok: boolean;
+    appVersion: string;
+    modules: StudioModuleRuntimeItem[];
+  }
+
+  interface Window {
+    katzStudioModules?: {
+      getStatus: () => Promise<StudioModuleRuntimeStatus>;
+      installPackage: () => Promise<{
+        ok: boolean;
+        cancelled?: boolean;
+        changed?: boolean;
+        moduleId?: "animating" | "video" | "music";
+        displayName?: string;
+        entryUrl?: string;
+      }>;
+      uninstallWithBackup: (
+        moduleId: Exclude<StudioModuleRuntimeItem["id"], "drawing">,
+      ) => Promise<{
+        ok: boolean;
+        cancelled?: boolean;
+        changed?: boolean;
+        moduleId?: "animating" | "video" | "music";
+        displayName?: string;
+        backupDirectory?: string;
+        backupCreatedAt?: string;
+        cleanupPending?: boolean;
+      }>;
+      beginBackup: (moduleId: StudioModuleRuntimeItem["id"]) => Promise<{
+        ok: boolean;
+        cancelled?: boolean;
+        token?: string;
+        moduleId?: StudioModuleRuntimeItem["id"];
+        nativeFileCount?: number;
+        nativeBytes?: number;
+      }>;
+      writeBackupEntry: (
+        token: string,
+        relativePath: string,
+        contents: string,
+      ) => Promise<{ ok: boolean; size: number; sha256: string }>;
+      finishBackup: (token: string) => Promise<{
+        ok: boolean;
+        verified: boolean;
+        moduleId: StudioModuleRuntimeItem["id"];
+        directoryName: string;
+        directoryPath: string;
+        fileCount: number;
+        totalBytes: number;
+      }>;
+      abortBackup: (token: string) => Promise<{ ok: boolean }>;
+      openRestore: (moduleId: StudioModuleRuntimeItem["id"]) => Promise<{
+        ok: boolean;
+        cancelled?: boolean;
+        token?: string;
+        moduleId?: StudioModuleRuntimeItem["id"];
+        appVersion?: string;
+        createdAt?: string;
+        fileCount?: number;
+        totalBytes?: number;
+        browserEntries?: string[];
+        nativeEntries?: string[];
+      }>;
+      readRestoreEntry: (
+        token: string,
+        relativePath: string,
+      ) => Promise<{
+        path: string;
+        contents: string;
+        size: number;
+        sha256: string;
+      }>;
+      beginRestoreRollback: (token: string) => Promise<{
+        ok: boolean;
+        token: string;
+        moduleId: StudioModuleRuntimeItem["id"];
+        nativeFileCount: number;
+        nativeBytes: number;
+      }>;
+      activateRollback: (token: string) => Promise<{
+        ok: boolean;
+        moduleId: StudioModuleRuntimeItem["id"];
+        browserEntries: string[];
+        nativeEntries: string[];
+      }>;
+      applyNativeRestore: (token: string) => Promise<{
+        ok: boolean;
+        moduleId: StudioModuleRuntimeItem["id"];
+        [key: string]: unknown;
+      }>;
+      finishRestore: (token: string) => Promise<{ ok: boolean }>;
+      abortRestore: (token: string) => Promise<{ ok: boolean }>;
+    };
+  }
+}

@@ -1,69 +1,112 @@
 # KatZ Studio
 
-**DRAW • ANIMATE • EDIT • COMPOSE**
+**Draw · Animate · Edit · Compose**
 
-A local-first creative workspace for music composition, vector drawing, 2D animation, and multitrack video and audio editing.
+KatZ Studio is a local-first creative desktop workspace for making artwork, building traditional 2D animation, composing music, and editing video. The studios share a home, while projects and media stay on your computer.
 
-**Application version: 0.5.5 — AVAILABLE NOW** · [Download KatZ Studio 0.5.5](https://github.com/KatCodes420/katz-studio/releases/tag/v0.5.5) · [Release notes](RELEASE_NOTES_0.5.5.md)
+**Application version: 0.6.0 — release preparation**
 
-## What's New in 0.5.5
+The 0.6.0 release notes are ready. Desktop installers are produced by the tagged GitHub Actions release workflow and attached to the GitHub release. Check [GitHub Releases](https://github.com/KatCodes420/katz-studio/releases) for publication status and downloads.
 
-- **Music Studio audio clips:** Add audio clips to arrangements with non-destructive movement, trimming, splitting, gain and fades.
-- **Dedicated mixer channel:** Route Audio Clips through their own channel with volume, pan, mute, solo, effects sends and independent metering.
-- **Automation and exports:** Automate Audio Clips volume and pan; export full songs, selected bars, instrument stems and Audio Clips stems.
-- **VST3 workflows:** Discover installed plugins, automate live parameters and use offline plugin rendering.
-- **Encrypted Music Vault:** Protect project autosaves, portable backups and authenticated audio-asset chunks using ML-KEM-1024, HKDF-SHA-512 and AES-256-GCM.
-- **Video Studio:** Improve shared asset handling, proxies, preview, media relinking, scopes and persistent workspace preferences.
-- **Linux storage:** Use XDG directories and copy existing application and Video Studio data without deleting the original directories.
-- **Localization:** Update the catalogue to 236 unique phrases across 29 languages.
+- [What's new in 0.6.0](RELEASE_NOTES_0.6.0.md)
+- [Project website](https://katcodes420.github.io/katz-studio/)
+- [Source code](https://github.com/KatCodes420/katz-studio)
+- [Report a problem](https://github.com/KatCodes420/katz-studio/issues)
 
-## Other creative tools
+## What's new in 0.6.0
 
-- **2D Animation Studio:** Vector, text, and image layers; keyframed transforms and opacity; easing; Bezier motion paths; onion skin; GIF, animated WebP, APNG, H.264 MP4, PNG sequence ZIP, and Lottie exports.
-- **Drawing and brushes:** Pressure-, tilt-, and speed-aware dynamics for supported pens; stabilization; taper; calligraphy; symmetry; custom brush presets with import/export.
-- **Layers and gradients:** Layer groups; per-layer opacity and blend modes; linear and radial gradients; draggable on-canvas gradient handles, including rotated objects.
-- **Video and audio:** Multitrack timeline; split, trim, ripple edit; snapping; track locking; paired A/V edge snapping; FFmpeg export.
+This release focuses on a fuller animation-production workflow and a more modular creative workspace.
 
-## Desktop downloads — 0.5.5
+- **Traditional 2D animation:** work with editable cels, exposure sheets, frame timing, onion skinning, and light-table views.
+- **Shot-based animation:** link drawings to storyboard shots, move between key poses, scrub a shot across its full duration, and preview the transitions between successive poses.
+- **Production stages:** organize key drawings and generated in-betweens through the Genga, second-key, Douga, and cleanup stages.
+- **Character development:** build character sheets with turnarounds, poses, expressions, and viseme artwork.
+- **Animation tools:** create smear frames, adjust cartoon timing, and work with rigging, skinning, mesh deformation, and inverse-kinematics controls.
+- **Color workflows:** use palette-linked regions and masks for more controlled coloring.
+- **Modular studios:** manage Drawing, Animation, Music, and Video studio modules, with backup-aware removal and restoration workflows.
+- **Shared creative workspace:** move between studio tools and shared assets without splitting the work across unrelated applications.
 
-All five official KatZ Studio 0.5.5 desktop builds are available now:
+The release also carries forward the Music Studio, Video Studio, encrypted Music Vault, VST3, automation, and Linux storage improvements introduced in the 0.5.x series. See the [complete 0.6.0 release notes](RELEASE_NOTES_0.6.0.md).
 
-| Platform | Download |
+## The creative studios
+
+### Drawing
+
+Create artwork with a canvas, brushes, layers, and color tools. Drawing assets can also be used by the animation and other studio workflows.
+
+### 2D Animation
+
+Build animation with cels, exposures, key poses, storyboard shots, in-between generation, onion skinning, and production-oriented timeline tools. Character artwork, smears, color regions, rigs, and skinning tools support more involved animation work.
+
+### Music
+
+Compose and arrange music with audio clips, a mixer, automation, stem exports, and VST3 plugin workflows. The Music Vault provides encrypted storage for supported project data and backups.
+
+### Video
+
+Organize media, edit on a multitrack timeline, preview projects, and work with proxy media and relinking tools. FFmpeg and ffprobe are used by supported media workflows.
+
+## Modular workspace
+
+KatZ Studio supports optional studio modules. Use the module manager to enable or disable studios and manage installed modules. The uninstall workflow verifies a backup before removal; supported reinstall flows can restore backed-up module data.
+
+## Desktop downloads
+
+The 0.6.0 desktop release is built for five distribution targets. The release workflow creates a draft release when the `v0.6.0` tag is pushed. Installers become publicly downloadable once that release is published.
+
+| Platform | Package |
 | --- | --- |
-| Windows x64 | [Installer (NSIS)](https://github.com/KatCodes420/katz-studio/releases/download/v0.5.5/KatZ.Studio.Setup.0.5.5.exe) · [Portable EXE](https://github.com/KatCodes420/katz-studio/releases/download/v0.5.5/KatZ.Studio.0.5.5.exe) |
-| Linux x64 | [AppImage](https://github.com/KatCodes420/katz-studio/releases/download/v0.5.5/KatZ.Studio-0.5.5.AppImage) |
-| macOS Intel x64 | [DMG](https://github.com/KatCodes420/katz-studio/releases/download/v0.5.5/KatZ.Studio-0.5.5-x64.dmg) |
-| macOS Apple Silicon ARM64 | [DMG](https://github.com/KatCodes420/katz-studio/releases/download/v0.5.5/KatZ.Studio-0.5.5-arm64.dmg) |
+| Windows x64 | `KatZ.Studio.Setup.0.6.0.exe` |
+| Windows x64 portable | `KatZ.Studio.0.6.0.exe` |
+| Linux x64 | `KatZ.Studio-0.6.0.AppImage` |
+| macOS Intel x64 | `KatZ.Studio-0.6.0-x64.dmg` |
+| macOS Apple Silicon ARM64 | `KatZ.Studio-0.6.0-arm64.dmg` |
 
-[View KatZ Studio 0.5.5 on GitHub](https://github.com/KatCodes420/katz-studio/releases/tag/v0.5.5) for release notes and asset details.
+[Check GitHub Releases](https://github.com/KatCodes420/katz-studio/releases) for the published assets.
 
-Builds are not code-signed or notarized. Windows may show a SmartScreen warning; macOS may require approval in Privacy & Security. Review `THIRD_PARTY_NOTICES.md` and bundled licence files.
+**First-launch note:** Desktop packages are not code-signed or notarized. Windows may show a SmartScreen warning; macOS may require approval in Privacy & Security. On Linux, make the AppImage executable before launching it.
 
 ## Requirements
 
-- Node.js and npm for development
-- FFmpeg and ffprobe for media probing and video export
-- Compatible NVIDIA hardware for optional NVENC encoding
+- A supported desktop environment for the target operating system.
+- Node.js and npm for development from source.
+- FFmpeg and ffprobe for supported media import, processing, and export workflows.
+- Compatible VST3 plugins for optional plugin workflows in Music Studio.
+- An NVIDIA GPU and compatible NVENC support only when using the optional hardware-accelerated encoding path.
 
-## Getting started
+## Run from source
 
 ```bash
-git clone https://github.com/KatCodes420/katz-studio.git
-cd katz-studio
 npm install
 npm run dev:studio
 ```
 
-Open http://localhost:5173.
+The Vite development server is normally available at `http://localhost:5173`.
 
-## Development
+To build the application:
 
-`npm run build` · `npm run test:animation` · `npm run test:drawing` · `npm run test:gradient` · `npm run test:gradient-handles` · `npm run test:appearance` · `npm run test:layers` · `npm run test:brush-presets` · `npm run lint`
+```bash
+npm run build
+```
 
-## Local data
+## Development checks
 
-Projects, local media and exports are stored outside the repository. On Linux, KatZ Studio uses the XDG configuration, data, state and cache directories. The 0.5.5 migration copies the existing Electron profile and Video Studio data into their new locations without deleting the legacy source directories. Keep separate backups of important projects and media.
+The repository includes focused checks for the animation systems, studio modules, drawing, music, video, and desktop packaging. The main checks used while preparing 0.6.0 include:
+
+```bash
+npm run lint
+npm run build
+npm run test:animation-e2e
+```
+
+Desktop packaging also has a dedicated artifact validation script used by the release workflow.
+
+## Local data and backups
+
+Projects, local media, and exports are stored outside the source repository. On Linux, KatZ Studio uses the XDG configuration, data, state, and cache directories. The 0.5.5 storage migration was designed to copy existing profile and Video Studio data into the new locations without deleting the legacy source directories.
+
+Keep separate backups of important projects and media. Module backup and restore features do not replace a regular backup strategy.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+KatZ Studio is distributed under the MIT license. See [LICENSE](LICENSE) and the project notices for details.
