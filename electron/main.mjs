@@ -2,9 +2,13 @@ import { app, BrowserWindow, Menu, dialog, ipcMain, shell } from "electron";
 import { once } from "node:events";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { mkdir } from "node:fs/promises";
 import { configureLinuxXdgDirectories } from "./xdg-directories.mjs";
 import { assertTrustedRendererFrame } from "./ipc-security.mjs";
 import { createMusicVault } from "./music-vault.mjs";
+import { createStudioModuleManager } from "./studio-module-manager.mjs";
+import { createStudioModuleBackupManager } from "./studio-module-backup.mjs";
+import { resolveVideoStorageRoot } from "../server/video-storage.mjs";
 import {
   getVst3Status,
   loadVst3Host,
@@ -31,6 +35,19 @@ const vaultE2EDir =
     ? path.resolve(process.env.KATZ_STUDIO_VAULT_E2E_DIR)
     : null;
 
+const studioModuleBackupE2E =
+  !app.isPackaged &&
+  Boolean(vaultE2EDir) &&
+  process.env.KATZ_STUDIO_MODULE_BACKUP_E2E === "1";
+
+const studioModulesE2EPackage =
+  !app.isPackaged &&
+  Boolean(vaultE2EDir) &&
+  process.env.KATZ_STUDIO_MODULES_E2E === "1" &&
+  process.env.KATZ_STUDIO_MODULES_E2E_PACKAGE
+    ? path.resolve(process.env.KATZ_STUDIO_MODULES_E2E_PACKAGE)
+    : null;
+
 
 
 
@@ -40,6 +57,30 @@ function assertTrustedVst3Sender(event) {
 
 let musicVault;
 let musicVaultFilePath;
+let studioModuleManager;
+let studioModuleBackupManager;
+
+function getStudioModuleManager() {
+  if (!studioModuleManager) {
+    studioModuleManager = createStudioModuleManager({
+      modulesRoot: path.join(app.getPath("userData"), "studio-modules"),
+      appVersion: app.getVersion(),
+    });
+  }
+
+  return studioModuleManager;
+}
+
+function getStudioModuleBackupManager() {
+  if (!studioModuleBackupManager) {
+    studioModuleBackupManager = createStudioModuleBackupManager({
+      appVersion: app.getVersion(),
+      videoStorageRoot: resolveVideoStorageRoot(),
+      musicVaultFile: musicVaultFilePath,
+    });
+  }
+  return studioModuleBackupManager;
+}
 
 function getMusicVault() {
   if (!musicVault) {
@@ -294,6 +335,256 @@ if (vaultE2EDir) {
 }
 Menu.setApplicationMenu(null);
 
+function assertTrustedStudioModulesSender(event) {
+  assertTrustedRendererFrame(
+    event,
+    mainWindow,
+    appUrl,
+    "Studio module manager",
+  );
+}
+
+ipcMain.handle("katz:studio-modules:status", event => {
+  assertTrustedStudioModulesSender(event);
+  return getStudioModuleManager().getStatus();
+});
+
+ipcMain.handle("katz:studio-modules:install", async event => {
+  assertTrustedStudioModulesSender(event);
+
+  // The automated test path is only enabled for an isolated,
+  // unpackaged test profile. The renderer never supplies this path.
+  if (studioModulesE2EPackage) {
+    return getStudioModuleManager().installFromArchive(
+      studioModulesE2EPackage,
+    );
+  }
+
+  const selection = await dialog.showOpenDialog(mainWindow, {
+    title: "Install KatZ Studio module",
+    properties: ["openFile"],
+    filters: [
+      { name: "KatZ Studio module packages", extensions: ["katzmodule"] },
+    ],
+  });
+
+  if (selection.canceled || !selection.filePaths[0]) {
+    return { ok: false, cancelled: true };
+  }
+
+  return getStudioModuleManager().installFromArchive(
+    selection.filePaths[0],
+  );
+});
+
+
+ipcMain.handle("katz:studio-modules:uninstall", async (event, moduleId) => {
+  assertTrustedStudioModulesSender(event);
+
+  let backupDirectory;
+
+  // Isolated E2E mode selects the one test backup for this module.
+  // Normal app sessions always use the native folder picker.
+  if (studioModuleBackupE2E) {
+    if (
+      typeof moduleId !== "string" ||
+      !["animating", "video", "music"].includes(moduleId)
+    ) {
+      throw new Error("The isolated uninstall test only supports optional modules.");
+    }
+
+    const backupParent = path.join(vaultE2EDir, "module-backups");
+    const { readdir } = await import("node:fs/promises");
+    const candidates = (await readdir(backupParent, { withFileTypes: true }))
+      .filter(entry =>
+        entry.isDirectory() &&
+        entry.name.startsWith(`KatZ-Studio-${moduleId}-`) &&
+        entry.name.endsWith(".katzbackup")
+      );
+
+    if (candidates.length !== 1) {
+      throw new Error(
+        `Expected exactly one ${moduleId} backup for the isolated uninstall test; found ${candidates.length}.`,
+      );
+    }
+
+    backupDirectory = path.join(backupParent, candidates[0].name);
+  } else {
+    const selection = await dialog.showOpenDialog(mainWindow, {
+      title: `Select a verified ${String(moduleId)} module backup`,
+      properties: ["openDirectory"],
+    });
+
+    if (selection.canceled || !selection.filePaths[0]) {
+      return { ok: false, cancelled: true };
+    }
+
+    backupDirectory = selection.filePaths[0];
+  }
+
+  return getStudioModuleManager().uninstallWithBackup(
+    moduleId,
+    backupDirectory,
+  );
+});
+
+
+ipcMain.handle("katz:studio-modules:backup-begin", async (event, moduleId) => {
+  assertTrustedStudioModulesSender(event);
+
+  let parentDirectory;
+
+  if (studioModuleBackupE2E) {
+    parentDirectory = path.join(vaultE2EDir, "module-backups");
+    await mkdir(parentDirectory, { recursive: true, mode: 0o700 });
+  } else {
+    const selection = await dialog.showOpenDialog(mainWindow, {
+      title: `Choose a folder for the ${String(moduleId)} module backup`,
+      properties: ["openDirectory", "createDirectory"],
+    });
+
+    if (selection.canceled || !selection.filePaths[0]) {
+      return { ok: false, cancelled: true };
+    }
+
+    parentDirectory = selection.filePaths[0];
+  }
+
+  return getStudioModuleBackupManager().beginBackup(
+    moduleId,
+    parentDirectory,
+    event.sender.id,
+  );
+});
+
+ipcMain.handle(
+  "katz:studio-modules:backup-write",
+  async (event, token, relativePath, contents) => {
+    assertTrustedStudioModulesSender(event);
+    return getStudioModuleBackupManager().writeBrowserEntry(
+      token,
+      relativePath,
+      contents,
+      event.sender.id,
+    );
+  },
+);
+
+ipcMain.handle("katz:studio-modules:backup-finish", async (event, token) => {
+  assertTrustedStudioModulesSender(event);
+  return getStudioModuleBackupManager().finalizeBackup(token, event.sender.id);
+});
+
+ipcMain.handle("katz:studio-modules:backup-abort", async (event, token) => {
+  assertTrustedStudioModulesSender(event);
+  return getStudioModuleBackupManager().abortBackup(token, event.sender.id);
+});
+
+ipcMain.handle("katz:studio-modules:restore-open", async (event, moduleId) => {
+  assertTrustedStudioModulesSender(event);
+
+  // The E2E-only picker is restricted to the isolated Drawing test profile.
+  // Normal application sessions always use Electron's native folder picker.
+  if (studioModuleBackupE2E) {
+    if (moduleId !== "drawing") {
+      throw new Error("The isolated restore E2E only supports Drawing.");
+    }
+
+    const backupParent = path.join(vaultE2EDir, "module-backups");
+    const { readdir } = await import("node:fs/promises");
+    const candidates = (await readdir(backupParent, { withFileTypes: true }))
+      .filter(entry =>
+        entry.isDirectory() &&
+        entry.name.startsWith("KatZ-Studio-drawing-") &&
+        entry.name.endsWith(".katzbackup")
+      );
+
+    if (candidates.length !== 1) {
+      throw new Error(
+        `Expected exactly one original Drawing backup before restore; found ${candidates.length}.`,
+      );
+    }
+
+    return getStudioModuleBackupManager().openRestore(
+      moduleId,
+      path.join(backupParent, candidates[0].name),
+      event.sender.id,
+    );
+  }
+
+  const selection = await dialog.showOpenDialog(mainWindow, {
+    title: `Select a ${String(moduleId)} KatZ Studio backup`,
+    properties: ["openDirectory"],
+  });
+
+  if (selection.canceled || !selection.filePaths[0]) {
+    return { ok: false, cancelled: true };
+  }
+
+  return getStudioModuleBackupManager().openRestore(
+    moduleId,
+    selection.filePaths[0],
+    event.sender.id,
+  );
+});
+
+ipcMain.handle(
+  "katz:studio-modules:restore-read",
+  async (event, token, relativePath) => {
+    assertTrustedStudioModulesSender(event);
+    return getStudioModuleBackupManager().readRestoreEntry(
+      token,
+      relativePath,
+      event.sender.id,
+    );
+  },
+);
+
+ipcMain.handle(
+  "katz:studio-modules:restore-rollback-begin",
+  async (event, token) => {
+    assertTrustedStudioModulesSender(event);
+    return getStudioModuleBackupManager().beginRestoreRollback(
+      token,
+      event.sender.id,
+    );
+  },
+);
+
+ipcMain.handle(
+  "katz:studio-modules:restore-rollback-activate",
+  async (event, token) => {
+    assertTrustedStudioModulesSender(event);
+    return getStudioModuleBackupManager().activateRollback(
+      token,
+      event.sender.id,
+    );
+  },
+);
+
+ipcMain.handle(
+  "katz:studio-modules:restore-native",
+  async (event, token) => {
+    assertTrustedStudioModulesSender(event);
+    return getStudioModuleBackupManager().applyNativeRestore(
+      token,
+      event.sender.id,
+      sourcePath => getMusicVault().restoreBackup(sourcePath),
+    );
+  },
+);
+
+ipcMain.handle("katz:studio-modules:restore-finish", async (event, token) => {
+  assertTrustedStudioModulesSender(event);
+  return getStudioModuleBackupManager().finishRestore(token, event.sender.id);
+});
+
+ipcMain.handle("katz:studio-modules:restore-abort", async (event, token) => {
+  assertTrustedStudioModulesSender(event);
+  return getStudioModuleBackupManager().abortRestore(token, event.sender.id);
+});
+
+
 function resolveMediaTools() {
   if (app.isPackaged) {
     const binaryDir = path.join(process.resourcesPath, "bin");
@@ -313,11 +604,13 @@ function resolveMediaTools() {
 function createMainWindow() {
   mainWindow = new BrowserWindow({
     title: "KatZ Studio",
-    width: 1440,
-    height: 960,
+    x: 50,
+    y: 50,
+    width: 1280,
+    height: 800,
     minWidth: 1024,
     minHeight: 700,
-    show: true,
+    show: false,
     autoHideMenuBar: true,
     backgroundColor: "#111116",
     webPreferences: {
@@ -444,9 +737,25 @@ function createMainWindow() {
     mainWindow = null;
   });
 
-  mainWindow.center();
-  mainWindow.show();
-  mainWindow.focus();
+  mainWindow.once("ready-to-show", () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+
+    // Use fixed WSLg-friendly coordinates instead of screen.center(),
+    // which can select an inaccessible virtual desktop position.
+    mainWindow.setBounds({
+      x: 50,
+      y: 50,
+      width: 1280,
+      height: 800,
+    });
+
+    mainWindow.show();
+    mainWindow.focus();
+
+    console.log(
+      `[KatZ] Window shown: ${JSON.stringify(mainWindow.getBounds())}`,
+    );
+  });
 
   console.log(`[KatZ] Opening desktop interface: ${appUrl}`);
 
@@ -464,7 +773,18 @@ async function startApp() {
     process.env.KATZ_API_PORT && process.env.KATZ_API_PORT !== "0"
       ? process.env.KATZ_API_PORT
       : "4318";
-  process.env.KATZ_WEB_ROOT = path.join(app.getAppPath(), "dist");
+  process.env.KATZ_WEB_ROOT = path.join(app.getAppPath(), "desktop-dist");
+  if (vaultE2EDir) {
+    process.env.KATZ_STUDIO_VIDEO_STORAGE_ROOT = path.join(
+      vaultE2EDir,
+      "video-studio",
+    );
+  }
+  process.env.KATZ_STUDIO_MODULES_ROOT = path.join(
+    app.getPath("userData"),
+    "studio-modules",
+  );
+  process.env.KATZ_STUDIO_APP_VERSION = app.getVersion();
 
   const mediaTools = resolveMediaTools();
   if (!mediaTools.ffmpeg || !mediaTools.ffprobe) {

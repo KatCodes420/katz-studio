@@ -2,6 +2,20 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const ts = require("typescript");
 
+const cartoonSource = fs.readFileSync("src/animation/cartoon.ts", "utf8");
+const cartoonCompiled = ts.transpileModule(cartoonSource, {
+  compilerOptions: {
+    module: ts.ModuleKind.CommonJS,
+    target: ts.ScriptTarget.ES2022
+  }
+}).outputText;
+
+const cartoonInstance = { exports: {} };
+new Function("module", "exports", cartoonCompiled)(
+  cartoonInstance,
+  cartoonInstance.exports
+);
+
 const source = fs.readFileSync("src/animation/model.ts", "utf8");
 const compiled = ts.transpileModule(source, {
   compilerOptions: {
@@ -11,9 +25,13 @@ const compiled = ts.transpileModule(source, {
 }).outputText;
 
 const moduleInstance = { exports: {} };
-new Function("module", "exports", compiled)(
+new Function("module", "exports", "require", compiled)(
   moduleInstance,
-  moduleInstance.exports
+  moduleInstance.exports,
+  specifier => {
+    if (specifier === "./cartoon") return cartoonInstance.exports;
+    throw new Error(`Unexpected model test dependency: ${specifier}`);
+  }
 );
 
 const {
@@ -299,7 +317,152 @@ test("Animation time is clamped to valid project bounds", () => {
   assert.equal(clampAnimationTime(Number.NaN, 4), 0);
 });
 
-console.log(`\n${passed}/18 animation model tests passed.`);
+
+test("Anticipation moves the object backward before forward travel", () => {
+  const animated = {
+    ...object,
+    keyframes: [
+      {
+        time: 0,
+        x: 100, y: 100, width: 100, height: 80,
+        rotation: 0, opacity: 1,
+        cartoonMotion: {
+          anticipation: 1, overshoot: 0, followThrough: 0
+        }
+      },
+      {
+        time: 2,
+        x: 300, y: 100, width: 100, height: 80,
+        rotation: 0, opacity: 1
+      }
+    ]
+  };
+
+  const result = evaluateAnimationTransform(animated, 0.2);
+  assert.ok(result.x < 100, `Expected anticipation before x=100, received ${result.x}`);
+});
+
+test("Overshoot passes the destination and settles at the final keyframe", () => {
+  const animated = {
+    ...object,
+    keyframes: [
+      {
+        time: 0,
+        x: 100, y: 100, width: 100, height: 100,
+        rotation: 0, opacity: 1,
+        cartoonMotion: {
+          anticipation: 0, overshoot: 1, followThrough: 0
+        }
+      },
+      {
+        time: 2,
+        x: 300, y: 100, width: 100, height: 100,
+        rotation: 0, opacity: 1
+      }
+    ]
+  };
+
+  const duringOvershoot = evaluateAnimationTransform(animated, 1.88);
+  const atDestination = evaluateAnimationTransform(animated, 2);
+
+  assert.ok(
+    duringOvershoot.x > 300,
+    `Expected overshoot beyond x=300, received ${duringOvershoot.x}`
+  );
+  assert.equal(atDestination.x, 300);
+});
+
+test("Follow-through adds trailing translation and rotation", () => {
+  const animated = {
+    ...object,
+    keyframes: [
+      {
+        time: 0,
+        x: 100, y: 100, width: 100, height: 100,
+        rotation: 0, opacity: 1,
+        cartoonMotion: {
+          anticipation: 0, overshoot: 0, followThrough: 1
+        }
+      },
+      {
+        time: 2,
+        x: 200, y: 200, width: 100, height: 100,
+        rotation: 60, opacity: 1
+      }
+    ]
+  };
+
+  const result = evaluateAnimationTransform(animated, 1.65);
+
+  assert.ok(result.rotation > 49.5);
+  assert.ok(result.x < 182.5);
+  assert.ok(result.y > 182.5);
+});
+
+test("Inserted keyframes inherit the outgoing cartoon motion profile", () => {
+  const profile = {
+    anticipation: 0.4,
+    overshoot: 0.7,
+    followThrough: 0.25
+  };
+  const animated = {
+    ...object,
+    keyframes: [
+      {
+        time: 0,
+        x: 100, y: 100, width: 100, height: 80,
+        rotation: 0, opacity: 1,
+        cartoonMotion: profile
+      },
+      {
+        time: 2,
+        x: 300, y: 200, width: 100, height: 80,
+        rotation: 30, opacity: 1
+      }
+    ]
+  };
+
+  const inserted = upsertAnimationKeyframe(animated, 1);
+  const insertedFrame = inserted.keyframes.find(frame => frame.time === 1);
+
+  assert.deepEqual(insertedFrame.cartoonMotion, profile);
+
+  const replaced = upsertAnimationKeyframe(inserted, 1, {
+    x: 250, y: 150, width: 100, height: 80, rotation: 15, opacity: 1
+  });
+  const replacedFrame = replaced.keyframes.find(frame => frame.time === 1);
+
+  assert.deepEqual(replacedFrame.cartoonMotion, profile);
+});
+
+test("Legacy keyframes without cartoon profiles retain linear interpolation", () => {
+  const animated = {
+    ...object,
+    keyframes: [
+      {
+        time: 0,
+        x: 100, y: 100, width: 100, height: 80,
+        rotation: 0, opacity: 1
+      },
+      {
+        time: 2,
+        x: 300, y: 200, width: 300, height: 180,
+        rotation: 90, opacity: 0.5
+      }
+    ]
+  };
+
+  const middle = evaluateAnimationTransform(animated, 1);
+
+  assert.equal(middle.x, 200);
+  assert.equal(middle.y, 150);
+  assert.equal(middle.width, 200);
+  assert.equal(middle.height, 130);
+  assert.equal(middle.rotation, 45);
+  assert.equal(middle.opacity, 0.75);
+});
+
+console.log(`\n${passed}/23 animation model tests passed.`);
 
 if (failures.length) {
   process.exitCode = 1;

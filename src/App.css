@@ -3139,3 +3139,129 @@
 .mask-control-danger {
   color: var(--danger, #dc6b6b);
 }
+
+
+/* Optional workspace module manager */
+.module-manager-menu {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.module-manager-menu > summary {
+  list-style: none;
+  cursor: pointer;
+}
+
+.module-manager-menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+.module-manager-popover {
+  width: min(360px, calc(100vw - 28px));
+  max-height: min(70vh, 620px);
+  overflow-y: auto;
+}
+
+.module-manager-intro,
+.module-manager-note {
+  margin: 10px 0;
+  font-size: 12px;
+  line-height: 1.5;
+  opacity: 0.78;
+}
+
+.module-manager-list {
+  display: grid;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.module-manager-item {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+  padding: 9px;
+  border: 1px solid var(--border-color, rgba(128, 128, 128, 0.25));
+  border-radius: 8px;
+}
+
+.module-manager-item input {
+  margin-top: 3px;
+}
+
+.module-manager-item span {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.module-manager-item small {
+  font-size: 11px;
+  line-height: 1.4;
+  opacity: 0.75;
+}
+
+
+/* Module-specific, verified project backups. */
+.module-manager-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+
+.module-manager-row .module-manager-item {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.module-backup-button {
+  flex: 0 0 auto;
+  border: 1px solid var(--kc-border, rgba(255, 255, 255, 0.16));
+  border-radius: 8px;
+  padding: 7px 10px;
+  color: inherit;
+  background: rgba(255, 255, 255, 0.06);
+  font: inherit;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.module-backup-button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.module-backup-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+
+.module-manager-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.module-restore-button {
+  flex: 0 0 auto;
+  border: 1px solid var(--kc-border, rgba(255, 255, 255, 0.16));
+  border-radius: 8px;
+  padding: 7px 10px;
+  color: inherit;
+  background: rgba(255, 255, 255, 0.035);
+  font: inherit;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.module-restore-button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.module-restore-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}

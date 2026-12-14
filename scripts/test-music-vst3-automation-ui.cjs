@@ -61,7 +61,7 @@ test("Active VST3 plugin class IDs are normalized consistently", () => {
 });
 
 test("Roadmap distinguishes live VST3 automation from offline rendering", () => {
-  const roadmap = fs.readFileSync("MUSIC_STUDIO_ROADMAP.md", "utf8");
+  const roadmap = fs.readFileSync("ROADMAP.md", "utf8");
   assert.match(roadmap, /\[x\] Live VST3 parameter automation/);
   assert.match(roadmap, /\[x\] Offline VST3 rendering/);
   assert.match(roadmap, /Completed milestone — Offline VST3 rendering/);

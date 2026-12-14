@@ -14,6 +14,15 @@ export function resolveVideoStorageRoot({
   home = os.homedir(),
   env = process.env,
 } = {}) {
+  const explicitRoot = env.KATZ_STUDIO_VIDEO_STORAGE_ROOT;
+  if (
+    typeof explicitRoot === "string" &&
+    explicitRoot.length > 0 &&
+    path.isAbsolute(explicitRoot)
+  ) {
+    return path.normalize(explicitRoot);
+  }
+
   if (platform !== "linux") {
     return path.join(home, ".katz-studio", "video-studio");
   }

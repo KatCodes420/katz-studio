@@ -3,6 +3,23 @@ const fs = require("node:fs");
 const path = require("node:path");
 const ts = require("typescript");
 
+const cartoonSource = fs.readFileSync(
+  path.join(__dirname, "../src/animation/cartoon.ts"),
+  "utf8"
+);
+const cartoonCode = ts.transpileModule(cartoonSource, {
+  compilerOptions: {
+    module: ts.ModuleKind.CommonJS,
+    target: ts.ScriptTarget.ES2020
+  }
+}).outputText;
+
+const cartoonLoaded = { exports: {} };
+new Function("module", "exports", cartoonCode)(
+  cartoonLoaded,
+  cartoonLoaded.exports
+);
+
 const source = fs.readFileSync(
   path.join(__dirname, "../src/animation/model.ts"),
   "utf8"
@@ -15,8 +32,13 @@ const code = ts.transpileModule(source, {
 }).outputText;
 
 const loaded = { exports: {} };
+const localRequire = id => {
+  if (id === "./cartoon") return cartoonLoaded.exports;
+  return require(id);
+};
+
 new Function("require", "module", "exports", code)(
-  require, loaded, loaded.exports
+  localRequire, loaded, loaded.exports
 );
 
 const { isValidAnimationCanvasSize } = loaded.exports;

@@ -25,7 +25,11 @@ function loadTypeScript(file, imports = {}) {
 }
 
 const root = path.resolve(__dirname, "..");
-const model = loadTypeScript(path.join(root, "src/animation/model.ts"));
+const cartoon = loadTypeScript(path.join(root, "src/animation/cartoon.ts"));
+const model = loadTypeScript(
+  path.join(root, "src/animation/model.ts"),
+  { "./cartoon": cartoon }
+);
 const lottie = loadTypeScript(
   path.join(root, "src/animation/lottie.ts"),
   { "./model": model }

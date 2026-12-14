@@ -49,6 +49,11 @@ export interface FillGradient {
   stops: GradientStop[];
 }
 
+export interface RigSkinWeight {
+  boneId: string;
+  weight: number;
+}
+
 export type Point = {
   x: number;
   y: number;
@@ -57,6 +62,11 @@ export type Point = {
   tiltY?: number;
   twist?: number;
   speed?: number;
+  /** Optional normalized linear-blend skin weights. */
+  skinWeights?: RigSkinWeight[];
+  /** Original normalized drawing-space position used for skinning. */
+  skinBindX?: number;
+  skinBindY?: number;
 };
 
 export type LayerMaskColor = "black" | "white";
@@ -120,6 +130,10 @@ export interface CanvasShape {
 
   brushType?: BrushType;
   points?: Point[];
+  /** Geometry used by point-backed cel vector artwork. */
+  pointGeometry?: "stroke" | "line" | "polygon" | "bezier";
+  /** Rig used to deform weighted freehand points. */
+  skinRigId?: string;
   inputDevice?: "mouse" | "pen" | "touch";
   pressureSizeSensitivity?: number;
   pressureOpacitySensitivity?: number;

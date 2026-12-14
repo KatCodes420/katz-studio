@@ -1,46 +1,32 @@
 # KatZ Studio website
 
-This bundle adds a static product website under `site/` and a separate GitHub Actions workflow at `.github/workflows/pages.yml`.
+The public project website is a small, static site kept separately from the Vite/Electron application.
 
-## What is included
+- Website source: `site/index.html`
+- Styles: `site/assets/styles.css`
+- Small navigation script: `site/assets/site.js`
+- Not-found page: `site/404.html`
 
-- Responsive KatZ Studio landing page and custom timeline illustration
-- Feature overview based on the current video timeline tools
-- Downloads for all five files in the public `v0.1.0` GitHub release
-- First-launch notes for unsigned desktop builds
-- Custom 404 page and SVG favicon
-- GitHub Pages workflow that deploys `site/` on pushes to `main`
+## Publishing
 
-The website is static HTML, CSS and JavaScript. It does not change the Electron application or its desktop-release workflow.
+The GitHub Pages workflow is `.github/workflows/pages.yml`. It deploys the contents of `site/` when changes to that directory or the workflow itself are pushed to `main`. It can also be started manually with the Actions workflow-dispatch control.
 
-## Install into the repository
+The expected project URL is:
 
-From the repository root, copy the contents of this bundle so that `site/` and `.github/` merge into the existing repository. Do not replace `.github/workflows/desktop-release.yml`.
+https://katcodes420.github.io/katz-studio/
 
-Then:
+The static site does not contain the desktop installers. It links to the GitHub Releases page, where the release workflow attaches the platform packages.
 
-```bash
-git status --short
-git diff --check
-git add site .github/workflows/pages.yml README-GITHUB-PAGES.md
-git commit -m "Add KatZ Studio website"
-git push origin main
-```
+## Updating release information
 
-## Enable GitHub Pages once
+The site and README are maintained alongside the application release. Before announcing a new version, check the version text and release status in:
 
-In the GitHub repository:
+- `site/index.html`
+- `README.md`
+- The corresponding `RELEASE_NOTES_<version>.md` file
 
-1. Open **Settings → Pages**.
-2. Under **Build and deployment**, set **Source** to **GitHub Actions**.
-3. Save if GitHub presents a Save button.
+The desktop workflow uses the matching release-notes file as the GitHub release description. A tag push creates a **draft** release; publish that draft after checking the generated assets.
 
-The `Deploy KatZ Studio website` workflow then publishes the site after the push to `main`. You can monitor it from the repository's **Actions** tab.
+## Local preview
 
-Expected URL:
-
-`https://katcodes420.github.io/katz-studio/`
-
-## Update release downloads
-
-The five download links currently point to the exact assets from the public `v0.1.0` release. When a new release is published, update the filenames and version in `site/index.html`.
+The site is plain HTML, CSS, and JavaScript. It can be opened directly in a browser or served from the repository root with a local static-file server. No frontend build step is required for the website itself.
