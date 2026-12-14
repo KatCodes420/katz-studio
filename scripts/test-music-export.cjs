@@ -29,7 +29,7 @@ const {
 const studio = fs.readFileSync("src/components/MusicStudio.tsx", "utf8");
 const worker = fs.readFileSync("public/flac-encoder.worker.js", "utf8");
 const preferences = fs.readFileSync("src/music/preferences.ts", "utf8");
-const roadmap = fs.readFileSync("MUSIC_STUDIO_ROADMAP.md", "utf8");
+const roadmap = fs.readFileSync("ROADMAP.md", "utf8");
 
 let passed = 0;
 
