@@ -1,10 +1,10 @@
 # KatZ Studio 0.6.0
 
-**Release preparation — 14 December 2026**
+**Released — 14 December 2026**
 
 KatZ Studio 0.6.0 expands the traditional 2D animation workflow and introduces a more flexible modular studio experience. It also carries forward the Music Studio, Video Studio, and desktop improvements from the 0.5.x series.
 
-> **Publication status:** These notes are prepared for the `v0.6.0` release. The desktop release workflow creates a draft GitHub release when the tag is pushed. The installers become publicly available after the draft is published.
+> **Availability:** KatZ Studio 0.6.0 is now released. The Windows, macOS and Linux installers are available from the [GitHub release page](https://github.com/KatCodes420/katz-studio/releases/tag/v0.6.0).
 
 ## Highlights
 
@@ -74,7 +74,7 @@ The release workflow is configured to build the following artifacts:
 | macOS Intel x64 | `KatZ.Studio-0.6.0-x64.dmg` |
 | macOS Apple Silicon ARM64 | `KatZ.Studio-0.6.0-arm64.dmg` |
 
-The GitHub Actions workflow creates a draft release from these artifacts. Publish the draft to make the downloads available to everyone.
+The published v0.6.0 GitHub release includes all five downloadable desktop packages.
 
 ## Platform notes
 
@@ -84,7 +84,7 @@ The GitHub Actions workflow creates a draft release from these artifacts. Publis
 
 ## Validation
 
-The local validation completed during release preparation included:
+Release validation included:
 
 - `npx eslint src/components/AnimationStudio.tsx`
 - `npm run lint`

@@ -4,7 +4,7 @@
 
 KatZ Studio is a local-first creative desktop workspace for making artwork, building traditional 2D animation, composing music, and editing video. The studios share a home, while projects and media stay on your computer.
 
-**Application version: 0.6.0 release preparation**
+**Application version: 0.6.0 — released 14 December 2026**
 
 The 0.6.0 release notes are ready. Desktop installers are produced by the tagged GitHub Actions release workflow and attached to the GitHub release. Check [GitHub Releases](https://github.com/KatCodes420/katz-studio/releases) for publication status and downloads.
 
@@ -52,7 +52,7 @@ KatZ Studio supports optional studio modules. Use the module manager to enable o
 
 ## Desktop downloads
 
-The 0.6.0 desktop release is built for five distribution targets. The release workflow creates a draft release when the `v0.6.0` tag is pushed. Installers become publicly downloadable once that release is published.
+KatZ Studio 0.6.0 is now available for Windows, macOS (Intel and Apple Silicon), and Linux. Choose your platform in the downloads section below, or visit [GitHub Releases](https://github.com/KatCodes420/katz-studio/releases/tag/v0.6.0).
 
 | Platform | Package |
 | --- | --- |
